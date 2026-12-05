@@ -558,7 +558,7 @@ class RowStore {
  public:
   RowStore(std::vector<std::string> paths, std::vector<int64_t> extent_file,
            std::vector<int64_t> extent_base, int64_t rows_per_extent, int64_t row_bytes,
-           int64_t row_stride, bool use_io_uring)
+           int64_t row_stride, bool use_io_uring, int64_t cache_mb = 0)
       : row_bytes_(row_bytes), row_stride_(row_stride), rows_per_extent_(rows_per_extent) {
     if (row_bytes_ <= 0 || row_stride_ < row_bytes_ || rows_per_extent_ <= 0)
       throw std::runtime_error("row store geometry: want row_bytes > 0, row_stride >= row_bytes, rows_per_extent > 0");
@@ -581,6 +581,18 @@ class RowStore {
     }
     reader_ = make_batch_reader(use_io_uring);
     bounce_ = page_aligned_alloc((size_t)reader_->capacity() * kSpanMax);
+    if (cache_mb > 0) {
+      const uint64_t budget = (uint64_t)cache_mb * 1024ULL * 1024ULL;
+      const uint64_t per_slot = (uint64_t)row_bytes_ + 16ULL;
+      size_t total_slots = 1;
+      while ((total_slots * 2ULL) * per_slot <= budget) total_slots *= 2ULL;
+      if (total_slots >= 2) {
+        num_sets_ = total_slots / 2;
+        cache_keys_.assign(num_sets_ * 2, 0);
+        cache_vals_.resize(num_sets_ * 2 * (size_t)row_bytes_);
+        cache_lru_.assign(num_sets_, 0);
+      }
+    }
   }
 
   // reader first: a still-running read must not land in freed bounce memory
@@ -594,6 +606,13 @@ class RowStore {
 
   int64_t row_bytes() const { return row_bytes_; }
   int64_t total_rows() const { return (int64_t)extents_.size() * rows_per_extent_; }
+  uint64_t cache_hits() const { return cache_hits_; }
+  uint64_t cache_misses() const { return cache_misses_; }
+  int64_t cache_slots() const { return (int64_t)(num_sets_ * 2); }
+  void reset_cache_stats() {
+    cache_hits_ = 0;
+    cache_misses_ = 0;
+  }
 
   // Queue n row ids (int64 at rows_addr); row i lands at staging_addr + i * dst_stride
   // (dst_stride = 0 packs rows back to back). Out-of-range ids throw before any I/O is
@@ -631,6 +650,24 @@ class RowStore {
  protected:
   // Queue dst on this fill's pending batch; duplicate rows fan out from one read.
   void request_row(int64_t row_id, uint8_t *dst) {
+    if (num_sets_ > 0) {
+      const size_t set = cache_set(row_id);
+      const int64_t tag = row_id + 1;
+      const size_t base = set * 2;
+      if (cache_keys_[base] == tag) {
+        std::memcpy(dst, &cache_vals_[base * (size_t)row_bytes_], (size_t)row_bytes_);
+        cache_lru_[set] = 1;
+        cache_hits_++;
+        return;
+      }
+      if (cache_keys_[base + 1] == tag) {
+        std::memcpy(dst, &cache_vals_[(base + 1) * (size_t)row_bytes_], (size_t)row_bytes_);
+        cache_lru_[set] = 0;
+        cache_hits_++;
+        return;
+      }
+      cache_misses_++;
+    }
     auto pit = pending_index_.find(row_id);
     if (pit != pending_index_.end()) {
       pending_[pit->second].dsts.push_back(dst);
@@ -638,7 +675,7 @@ class RowStore {
     }
     const Extent &ext = extents_[row_id / rows_per_extent_];
     const int64_t off = ext.base + (row_id % rows_per_extent_) * row_stride_;
-    Pending p{ext.file, off, row_bytes_, 0, {dst}};
+    Pending p{ext.file, row_id, off, row_bytes_, 0, {dst}};
     if (ext.file->direct_io()) {
       // full aligned span even past EOF; truncating would break direct-I/O alignment
       p.read_off = off & ~(kPage - 1);
@@ -652,11 +689,17 @@ class RowStore {
  private:
   struct Pending {
     const TableFile *file;
+    int64_t row_id;
     int64_t read_off;
     int64_t read_len;
     int64_t row_off;  // row payload start inside the read buffer
     std::vector<uint8_t *> dsts;
   };
+
+  size_t cache_set(int64_t row_id) const {
+    const uint64_t h = (uint64_t)row_id * 0x9e3779b97f4a7c15ULL;
+    return (size_t)((h >> 32) & (num_sets_ - 1));
+  }
 
   // Read every pending row in reader-capacity batches and fan out the copies.
   void flush_pending() {
@@ -686,6 +729,14 @@ class RowStore {
         const Pending &p = pending_[tag_pending[tag]];
         const uint8_t *row = bounce_ + (size_t)tag * kSpanMax + p.row_off;
         for (uint8_t *dst : p.dsts) std::memcpy(dst, row, row_bytes_);
+        if (num_sets_ > 0) {
+          const size_t set = cache_set(p.row_id);
+          const size_t way = cache_lru_[set] & 1u;
+          const size_t slot = set * 2 + way;
+          cache_keys_[slot] = p.row_id + 1;
+          std::memcpy(&cache_vals_[slot * (size_t)row_bytes_], row, (size_t)row_bytes_);
+          cache_lru_[set] = (uint8_t)(way ^ 1u);
+        }
         p.file->discard_cache(p.read_off, p.read_len);
         if (next < total) submit_slot(tag);
       }
@@ -703,6 +754,13 @@ class RowStore {
 
   std::vector<Pending> pending_;
   std::unordered_map<int64_t, size_t> pending_index_;
+
+  size_t num_sets_ = 0;
+  std::vector<int64_t> cache_keys_;
+  std::vector<uint8_t> cache_vals_;
+  std::vector<uint8_t> cache_lru_;
+  uint64_t cache_hits_ = 0;
+  uint64_t cache_misses_ = 0;
 };
 
 // The Qwen3.8-Flash-Next PLE table: RowStore plus the checkpoint's n-gram hash, so a fill
@@ -712,9 +770,10 @@ class PleStore final : public RowStore {
   PleStore(std::vector<std::string> paths, std::vector<int64_t> extent_file,
            std::vector<int64_t> extent_base, int64_t rows_per_extent, int64_t row_bytes,
            int64_t row_stride, std::vector<int64_t> multipliers, std::vector<int64_t> head_vocab_sizes,
-           std::vector<int64_t> head_offsets, int64_t eos_token_id, bool use_io_uring)
+           std::vector<int64_t> head_offsets, int64_t eos_token_id, bool use_io_uring,
+           int64_t cache_mb = 0)
       : RowStore(std::move(paths), std::move(extent_file), std::move(extent_base), rows_per_extent,
-                 row_bytes, row_stride, use_io_uring),
+                 row_bytes, row_stride, use_io_uring, cache_mb),
         mult_(std::move(multipliers)),
         sizes_(std::move(head_vocab_sizes)),
         offsets_(std::move(head_offsets)),
@@ -757,27 +816,31 @@ class PleStore final : public RowStore {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<RowStore>(m, "RowStore")
       .def(py::init<std::vector<std::string>, std::vector<int64_t>, std::vector<int64_t>,
-                    int64_t, int64_t, int64_t, bool>(),
+                    int64_t, int64_t, int64_t, bool, int64_t>(),
            py::arg("paths"), py::arg("extent_file"), py::arg("extent_base"),
            py::arg("rows_per_extent"), py::arg("row_bytes"), py::arg("row_stride"),
-           py::arg("use_io_uring") = true)
+           py::arg("use_io_uring") = true, py::arg("cache_mb") = 0)
       .def("stage_rows", &RowStore::stage_rows, py::arg("rows_addr"), py::arg("n"),
            py::arg("staging_addr"), py::arg("dst_stride") = 0,
            py::call_guard<py::gil_scoped_release>())
       .def("flush", &RowStore::flush, py::arg("signal_addr") = 0,
            py::call_guard<py::gil_scoped_release>())
       .def("io_backend", &RowStore::io_backend)
+      .def("reset_cache_stats", &RowStore::reset_cache_stats)
       .def_property_readonly("row_bytes", &RowStore::row_bytes)
-      .def_property_readonly("total_rows", &RowStore::total_rows);
+      .def_property_readonly("total_rows", &RowStore::total_rows)
+      .def_property_readonly("cache_hits", &RowStore::cache_hits)
+      .def_property_readonly("cache_misses", &RowStore::cache_misses)
+      .def_property_readonly("cache_slots", &RowStore::cache_slots);
   py::class_<PleStore, RowStore>(m, "PleStore")
       .def(py::init<std::vector<std::string>, std::vector<int64_t>, std::vector<int64_t>,
                     int64_t, int64_t, int64_t, std::vector<int64_t>,
-                    std::vector<int64_t>, std::vector<int64_t>, int64_t, bool>(),
+                    std::vector<int64_t>, std::vector<int64_t>, int64_t, bool, int64_t>(),
            py::arg("paths"), py::arg("extent_file"), py::arg("extent_base"),
            py::arg("rows_per_extent"), py::arg("row_bytes"), py::arg("row_stride"),
            py::arg("multipliers"),
            py::arg("head_vocab_sizes"), py::arg("head_offsets"), py::arg("eos_token_id"),
-           py::arg("use_io_uring") = true)
+           py::arg("use_io_uring") = true, py::arg("cache_mb") = 0)
       .def("stage", &PleStore::stage, py::arg("tokens_addr"), py::arg("n"),
            py::arg("staging_addr"), py::call_guard<py::gil_scoped_release>());
   m.def("memop_write", &memop_write, py::arg("stream"), py::arg("addr"), py::arg("value"));

@@ -7,6 +7,7 @@ gpt-oss files carry per-expert gate / up / down biases; every layer then also ge
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import os
 
@@ -86,7 +87,10 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
     sources: dict[str, list[torch.Tensor]] = {role: [] for role in roles}
     tails: dict[str, list[int]] = {role: [] for role in roles}
     tags = []
-    with PinPipeline() if device is None else contextlib.nullcontext() as pins:
+    workers = min(8, os.cpu_count() or 4) if (device is None and not dummy) else 1
+    with (PinPipeline() if device is None else contextlib.nullcontext()) as pins, (
+        ThreadPoolExecutor(max_workers=workers) if workers > 1 else contextlib.nullcontext()
+    ) as copy_pool:
         for layer in range(num_layers):
             blk = f"blk.{first_layer + layer}"
             down = index[f"{blk}.ffn_down_exps.weight"]
@@ -152,11 +156,28 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                     banks["gate_up_bias"].zero_()
                     banks["down_bias"].zero_()
             else:
-                start = 0
-                for r in rows:
-                    banks["gate_up"][:, start : start + r.shape[1]].copy_(r)
-                    start += r.shape[1]
-                banks["down"].copy_(d)
+                if copy_pool is not None and experts >= workers * 2:
+                    step = (experts + workers - 1) // workers
+
+                    def _copy_chunk(e0: int, e1: int) -> None:
+                        col = 0
+                        for r in rows:
+                            banks["gate_up"][e0:e1, col : col + r.shape[1]].copy_(r[e0:e1])
+                            col += r.shape[1]
+                        banks["down"][e0:e1].copy_(d[e0:e1])
+
+                    futures = [
+                        copy_pool.submit(_copy_chunk, e0, min(e0 + step, experts))
+                        for e0 in range(0, experts, step)
+                    ]
+                    for fut in futures:
+                        fut.result()
+                else:
+                    start = 0
+                    for r in rows:
+                        banks["gate_up"][:, start : start + r.shape[1]].copy_(r)
+                        start += r.shape[1]
+                    banks["down"].copy_(d)
                 for info in (*parts, down):
                     _drop_page_cache(info)
             if device is None:
