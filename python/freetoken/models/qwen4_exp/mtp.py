@@ -106,6 +106,8 @@ def _pack_quant(model_path: str):
 def draft_config(config: ModelConfig) -> ModelConfig:
     """The target config cut to one QSA layer (layer id 0) without PLE."""
     group = next(g for g in config.attention_groups if isinstance(g, FullAttentionGroupConfig) and g.index_ratio > 1)
+    mtp_top_k = int(os.getenv("FREETOKEN_MTP_TOP_K", "0"))
+    extra = {"num_experts_per_tok": mtp_top_k} if 0 < mtp_top_k < config.num_experts_per_tok else {}
     return dataclasses.replace(
         config,
         num_layers=1,
@@ -113,6 +115,7 @@ def draft_config(config: ModelConfig) -> ModelConfig:
         qwen4_args=dataclasses.replace(config.qwen4_args, ple_layer_ids=()),
         slot_states=(),
         vision_config=None,
+        **extra,
     )
 
 
@@ -126,15 +129,39 @@ class Qwen4ExpMTPDraft(BaseOP):
 
     @staticmethod
     def check_source(path: str, target_path: str) -> None:
-        from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
+        from freetoken.models.gguf.reader import gguf_architecture, gguf_tensor_index, is_gguf_path, load_gguf_metadata
         from freetoken.models.loader import safetensors_weight_map
 
         if is_gguf_path(path):
-            if not any(name.startswith("mtp.") for name in gguf_tensor_index(path)):
-                raise ValueError(f"{path} has no mtp.* tensors; pass a GGUF that carries them (a Strata MTP pack) with --speculative-draft-model-path")
+            index = gguf_tensor_index(path)
+            if any(name.startswith("mtp.") for name in index):
+                if not is_gguf_path(target_path):
+                    raise ValueError(f"Strata MTP pack {path} requires a GGUF target")
+                return
+            if not is_gguf_path(target_path):
+                raise ValueError(f"the Qwen4 MTP draft loads from safetensors mtp.* tensors, not GGUF {path}")
+            from .gguf import nextn_block_index
+
+            blk = nextn_block_index(path)
+            if f"blk.{blk}.nextn.eh_proj.weight" not in index:
+                raise ValueError(f"{path}: blk.{blk} carries no nextn tensors; pass a Strata mtp.* pack or convert with MTP")
+            if os.path.abspath(path) != os.path.abspath(target_path):
+                blocks = {name.split(".")[1] for name in index if name.startswith("blk.")}
+                if blocks != {str(blk)} or gguf_architecture(path) != gguf_architecture(target_path):
+                    raise ValueError(
+                        f"the MTP draft of a GGUF target is the trunk's own nextn block, an mtp-*.gguf sidecar "
+                        f"of the same model, or a Strata MTP pack, not {path}"
+                    )
+                side_hidden = load_gguf_metadata(path).get(f"{gguf_architecture(path)}.embedding_length")
+                target_hidden = load_gguf_metadata(target_path).get(f"{gguf_architecture(target_path)}.embedding_length")
+                if side_hidden is not None and target_hidden is not None and int(side_hidden) != int(target_hidden):
+                    raise ValueError(
+                        f"{path}: mtp-*.gguf sidecar has hidden size {int(side_hidden)}, but target {target_path} "
+                        f"has {int(target_hidden)}"
+                    )
         elif is_gguf_path(target_path):
             # a draft read from a folder takes the target's quant config, which for a GGUF target describes GGUF tensors
-            raise ValueError(f"a GGUF target needs a GGUF draft that carries mtp.* tensors (a Strata MTP pack), not {path}")
+            raise ValueError(f"a GGUF target needs a GGUF draft (trunk nextn block, mtp-*.gguf, or Strata MTP pack), not {path}")
         elif os.path.isdir(path) and not any(name.startswith("mtp.") for name in safetensors_weight_map(path)):
             raise ValueError(f"{path} has no mtp.* tensors")
 
@@ -155,15 +182,32 @@ class Qwen4ExpMTPDraft(BaseOP):
 
     @classmethod
     def load(cls, config: ModelConfig, target_model, model_path: str, device: torch.device, dtype: torch.dtype) -> Qwen4ExpMTPDraft:
-        from freetoken.models.gguf.reader import is_gguf_path
+        from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
         from freetoken.moe.expert_banks import attach_resident_banks, build_expert_banks
 
-        pack = is_gguf_path(model_path)
+        gguf = is_gguf_path(model_path)
+        strata_pack = gguf and any(name.startswith("mtp.") for name in gguf_tensor_index(model_path))
+        if gguf:
+            if strata_pack:
+                quant = _pack_quant(model_path)
+            else:
+                from .gguf import nextn_quant
+
+                quant = nextn_quant(model_path)
+        else:
+            quant = None
         with torch.device("meta"), torch_dtype(dtype):
-            draft = cls(config, target_model, _pack_quant(model_path) if pack else None)
+            draft = cls(config, target_model, quant)
         expected = draft.state_dict()
         loaded = {}
-        weights = _iter_pack_weights(model_path, draft.config) if pack else iter_mtp_weights(model_path, device)
+        if strata_pack:
+            weights = _iter_pack_weights(model_path, draft.config)
+        elif gguf:
+            from .gguf import iter_nextn_weights
+
+            weights = iter_nextn_weights(model_path, draft.config)
+        else:
+            weights = iter_mtp_weights(model_path, device)
         for name, tensor in weights:
             if name not in expected:
                 raise ValueError(f"{model_path}: unexpected MTP tensor {name!r}")
@@ -173,8 +217,12 @@ class Qwen4ExpMTPDraft(BaseOP):
         draft.load_state_dict(loaded)
         # packed by the layer's own expert method, as the target's resident layers are
         moe = draft.layers.op_list[0].mlp.experts
-        if pack:
+        if strata_pack:
             banks = _pack_expert_banks(model_path, device)
+        elif gguf:
+            from .gguf import nextn_expert_banks
+
+            banks = nextn_expert_banks(model_path, device)
         else:
             pieces = iter_mtp_expert_pieces(model_path)
             banks = build_expert_banks(moe.quant_method, 1, pieces, device=device, resident=True)

@@ -777,11 +777,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint8_t * sc8 = (const uint8_t *) &sc32;
             const uint8_t *  m8 = (const uint8_t *)  &m32;
 
-            const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
+            const float2 dm = __half22float2(bxi->dm);
 
     #pragma unroll
             for (int l = 0; l < int(sizeof(int)); ++l) {
-                x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm*make_half2(sc8[l], m8[l]);
+                x_dm[i*sram_stride + sizeof(int)*ksc + l] = make_half2(dm.x * float(sc8[l]), -dm.y * float(m8[l]));
             }
         }
     }
@@ -900,11 +900,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint8_t * sc8 = (const uint8_t *) &sc32;
             const uint8_t *  m8 = (const uint8_t *)  &m32;
 
-            const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
+            const float2 dm = __half22float2(bxi->dm);
 
 #pragma unroll
             for (int l = 0; l < int(sizeof(int)); ++l) {
-                x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm*make_half2(sc8[l], m8[l]);
+                x_dm[i*sram_stride + sizeof(int)*ksc + l] = make_half2(dm.x * float(sc8[l]), -dm.y * float(m8[l]));
             }
         }
     }

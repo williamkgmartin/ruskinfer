@@ -209,10 +209,12 @@ void ggml_cuda_launch_mm_ids_helper(
     const size_t max_shared    = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo - mm_ids_nthreads/32*sizeof(int);
     const size_t nbytes_shared = n_experts*sizeof(int);
     GGML_ASSERT(nbytes_shared <= max_shared && "mm_ids_helper keeps one int per expert in shared memory");
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_sort_one_block, max_shared);
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_count, max_shared);
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_bounds, max_shared);
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_scatter, max_shared);
+    if (nbytes_shared > 48*1024) {
+        CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_sort_one_block, nbytes_shared);
+        CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_count, nbytes_shared);
+        CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_bounds, nbytes_shared);
+        CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_scatter, nbytes_shared);
+    }
 
     if (nblocks == 1) {
         mm_ids_sort_one_block<<<1, mm_ids_nthreads, nbytes_shared, stream>>>(
