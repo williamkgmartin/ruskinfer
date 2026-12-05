@@ -7,12 +7,18 @@ So the verify samples each row as decode would and compares prefixes; greedy row
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
 
 if TYPE_CHECKING:
     from freetoken.engine.sample import BatchSamplingArgs, Sampler
+
+# Near-lossless relaxed greedy verification (opt-in, default 0.0 = exact lossless):
+# accept a draft token d on greedy rows whenever log p_target(argmax) - log p_target(d) <= eps
+# (equivalently max_logit - draft_logit <= eps, exact without softmax).
+_SPEC_RELAX_LOGP = float(os.getenv("FREETOKEN_SPEC_RELAX_LOGP", "0.0"))
 
 
 def reject(
@@ -24,6 +30,20 @@ def reject(
     """(out [bs, k+1], emitted [bs]): emitted counts the accepted drafts (0..k); a request commits ``out[i, : emitted[i] + 1]``."""
     bs, k = drafts.shape
     target = sampler.sample_verify(logits, args, drafts).view(bs, k + 1).to(torch.int64)
+    if _SPEC_RELAX_LOGP > 0.0:
+        lg = logits.view(bs, k + 1, -1)[:, :k]
+        max_l = lg.max(dim=-1).values.float()
+        draft_l = lg.gather(-1, drafts.unsqueeze(-1)).squeeze(-1).float()
+        near_tie = (max_l - draft_l) <= _SPEC_RELAX_LOGP
+        if args.greedy_mask is not None:
+            near_tie = near_tie & args.greedy_mask.view(bs, 1)
+        accept = (drafts == target[:, :k]) | near_tie
+        emitted = accept.to(torch.int64).cumprod(dim=1).sum(dim=1)
+        out = target.clone()
+        # Keep the accepted draft token at every accepted prefix position
+        prefix_ok = accept.to(torch.int64).cumprod(dim=1).bool()
+        out[:, :k] = torch.where(prefix_ok, drafts, target[:, :k])
+        return out, emitted
     emitted = (drafts == target[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
     return target, emitted
 

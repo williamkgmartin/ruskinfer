@@ -106,7 +106,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         assert args is not None, "qsa_sparse backend needs ModelConfig.qwen4_args"
         self.head_dim = config.head_dim
         self.index_heads = args.index_n_heads
-        self.token_topk = args.index_budget
+        qsa_topk_env = int(os.getenv("FREETOKEN_QSA_TOPK", "0"))
+        self.token_topk = qsa_topk_env if qsa_topk_env > 0 else args.index_budget
         self.kvcache = get_global_ctx().kv_cache
         assert isinstance(self.kvcache, QSAKVCache), (
             f"qsa_sparse backend needs a QSA pool, got {type(self.kvcache).__name__}"

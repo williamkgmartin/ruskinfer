@@ -355,8 +355,9 @@ def _ensure_experts_hybrid_kernel(
     e_mask = off_e < num_experts
     off_a = tl.arange(0, BLOCK_A)
     a_mask = off_a < num_active
-    e_vec = tl.load(expert_ids_ptr + off_a, mask=a_mask, other=0)
-    is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) > 0
+    e_vec = tl.load(expert_ids_ptr + off_a, mask=a_mask, other=-1)
+    valid_a = a_mask & (e_vec >= 0)
+    is_active = tl.histogram(tl.where(valid_a, e_vec, 0), BLOCK_E, mask=valid_a) > 0
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
@@ -438,11 +439,11 @@ def _ensure_experts_hybrid_kernel(
 
     # ---- Phase 3: rewrite expert_ids -> slot id (hit/fetched) or -1 (overflow -> CPU) ----
     # e_vec is the pre-rewrite routing: Phase 2 only mutates slot state, and all routes
-    # are read below before the in-place store.
-    s_vec = tl.load(slot_for_id_ptr + base + e_vec, mask=a_mask, other=-1)
+    # are read below before the in-place store. Pruned routes (e_vec < 0) stay inactive on both GPU and CPU.
+    s_vec = tl.load(slot_for_id_ptr + base + tl.where(valid_a, e_vec, 0), mask=valid_a, other=-1)
     w_vec = tl.load(weights_ptr + off_a, mask=a_mask, other=0.0)
-    on_gpu = s_vec >= 0
-    tl.store(cpu_ids_ptr + off_a, tl.where(on_gpu, -1, e_vec), mask=a_mask)
+    on_gpu = valid_a & (s_vec >= 0)
+    tl.store(cpu_ids_ptr + off_a, tl.where(on_gpu | (~valid_a), -1, e_vec), mask=a_mask)
     tl.store(gpu_w_ptr + off_a, tl.where(on_gpu, w_vec, 0.0), mask=a_mask)
     if CLAMP:
         s_vec = tl.maximum(s_vec, 0)

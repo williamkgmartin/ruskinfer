@@ -25,6 +25,21 @@ TopK = Tuple[torch.Tensor, torch.Tensor]
 # GPU work) -- a measurement-only escape hatch to A/B the overlap benefit.
 _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 
+# Sparse short-prompt prefill: for prompts with at most this many tokens, load only the
+# missing active experts into the LRU slot cache instead of streaming all num_experts over
+# PCIe and invalidating the 2*num_experts prefill staging slots. Set to 0 to disable.
+_SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "64"))
+
+# Near-lossless cache-biased routing & hit-preserving cold-miss pruning (opt-in, default 0.0 = exact lossless):
+# - FREETOKEN_MOE_CACHE_BIAS: selection-only logit bonus for GPU-resident experts during decode/verify
+#   while keeping unbiased softmax routing weights.
+# - FREETOKEN_MOE_MISS_PRUNE_W: drop non-resident tail misses with weight < threshold (keeping all
+#   GPU hits and top MIN_K experts), renormalizing surviving weights.
+_MOE_CACHE_BIAS = float(os.getenv("FREETOKEN_MOE_CACHE_BIAS", "0.0"))
+_MOE_CACHE_BIAS_PROTECT_ENDS = int(os.getenv("FREETOKEN_MOE_CACHE_BIAS_PROTECT_ENDS", "0"))
+_MOE_MISS_PRUNE_W = float(os.getenv("FREETOKEN_MOE_MISS_PRUNE_W", "0.0"))
+_MOE_MISS_PRUNE_MIN_K = int(os.getenv("FREETOKEN_MOE_MISS_PRUNE_MIN_K", "2"))
+
 
 class MoELayer(BaseOP):
     """Resident routed experts.
@@ -228,11 +243,31 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
     ):
+        slot_row = None
+        bias = 0.0
+        prune_w = 0.0
+        if (
+            (_MOE_CACHE_BIAS > 0.0 or _MOE_MISS_PRUNE_W > 0.0)
+            and self.offload_cache is not None
+            and self.offload_cache.decode_target in ("gpu", "hybrid")
+            and not self.offload_cache.is_cpu_layer(self.layer_id)
+            and (
+                _MOE_CACHE_BIAS_PROTECT_ENDS <= 0
+                or _MOE_CACHE_BIAS_PROTECT_ENDS <= self.layer_id < self.offload_cache.num_layers - _MOE_CACHE_BIAS_PROTECT_ENDS
+            )
+        ):
+            slot_row = self.offload_cache.slot_for_id[self.layer_id]
+            bias = _MOE_CACHE_BIAS
+            prune_w = _MOE_MISS_PRUNE_W
         topk_weights, topk_ids = fused_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,
             topk=self.top_k,
             renormalize=self.renormalize,
+            slot_row=slot_row,
+            cache_bias=bias,
+            miss_prune_w=prune_w,
+            miss_prune_min_k=_MOE_MISS_PRUNE_MIN_K,
         )
         return self._decode_routed(hidden_states, topk_weights, topk_ids)
 
@@ -354,6 +389,26 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        if (
+            _SPARSE_PREFILL_MAX_TOKENS > 0
+            and hidden_states.shape[0] <= _SPARSE_PREFILL_MAX_TOKENS
+            and cache.decode_target in ("gpu", "hybrid")
+            and not cache._unpinned_layers
+            and min(cache.pool_sizes) >= self.num_experts
+            and topk_ids.numel() <= cache.evict_slots.numel()
+        ):
+            cache.ensure_experts(self.layer_id, topk_ids)
+            cache.copy_missing()
+            return self._expert_gemm(
+                cache,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                views=cache.pool_bank_views(self.layer_id),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=True,
+            )
         step = cache.prefill_step(self.layer_id)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache, step)

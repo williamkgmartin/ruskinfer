@@ -50,11 +50,14 @@ def _keep_top_groups(ranked, offs_n, N_GROUP: tl.constexpr, TOPK_GROUP: tl.const
 def _router_triton_kernel(
     scores_ptr,
     bias_ptr,
+    slot_row_ptr,
     out_weights_ptr,
     out_indices_ptr,
     num_token_non_padded_ptr,
     M,
     routed_scale,
+    cache_bias,
+    miss_prune_w,
     stride_sm,
     stride_sn,
     stride_wm,
@@ -72,6 +75,9 @@ def _router_triton_kernel(
     BLOCK_G: tl.constexpr,
     RENORMALIZE: tl.constexpr,
     HAS_TOKEN_LIMIT: tl.constexpr,
+    HAS_CACHE_BIAS: tl.constexpr,
+    HAS_MISS_PRUNE: tl.constexpr,
+    MISS_PRUNE_MIN_K: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     # Row-tiled: each program handles BLOCK_M rows; all reductions run along the
@@ -105,6 +111,10 @@ def _router_triton_kernel(
     # Map NaN -> a finite floor
     ranked = tl.where(ranked == ranked, ranked, -1e30)
 
+    if HAS_CACHE_BIAS:
+        is_res = tl.load(slot_row_ptr + offs_n, mask=mask_n, other=-1) >= 0
+        ranked = ranked + tl.where(is_res[None, :], cache_bias, 0.0)
+
     if N_GROUP > 1:
         ranked = _keep_top_groups(ranked, offs_n, N_GROUP, TOPK_GROUP, N // N_GROUP, BLOCK_G)
 
@@ -135,6 +145,16 @@ def _router_triton_kernel(
             selected_vals = tl.div_rn(selected_vals, routed_sum + 1e-20)
         else:
             selected_vals = selected_vals / tl.where(routed_sum > 0.0, routed_sum, 1.0)
+    if HAS_MISS_PRUNE:
+        valid_idx = mask_k[None, :] & (selected_idx >= 0)
+        safe_idx = tl.where(valid_idx, selected_idx, 0)
+        is_res_k = tl.load(slot_row_ptr + safe_idx, mask=valid_idx, other=-1) >= 0
+        keep_k = is_res_k | (offs_k[None, :] < MISS_PRUNE_MIN_K) | (selected_vals >= miss_prune_w)
+        selected_vals = tl.where(keep_k & mask_k[None, :], selected_vals, 0.0)
+        selected_idx = tl.where(keep_k & mask_k[None, :], selected_idx, -1)
+        if RENORMALIZE:
+            kept_sum = tl.sum(tl.where(mask_k[None, :], selected_vals, 0.0), axis=1)[:, None]
+            selected_vals = selected_vals / tl.where(kept_sum > 0.0, kept_sum, 1.0)
     if SIGMOID:
         selected_vals = selected_vals * routed_scale
 
@@ -158,6 +178,10 @@ def _launch_router(
     n_group: int,
     topk_group: int,
     num_token_non_padded: torch.Tensor | None,
+    slot_row: torch.Tensor | None = None,
+    cache_bias: float = 0.0,
+    miss_prune_w: float = 0.0,
+    miss_prune_min_k: int = 2,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert gating_output.ndim == 2, "gating_output must be 2D"
     M, N = gating_output.shape
@@ -174,15 +198,20 @@ def _launch_router(
     # For wide rows the K sequential argmax passes dominate and benefit from more
     # warps despite the cross-warp reduction cost.
     num_warps = 1 if BLOCK_N <= 512 else 4
+    has_cache_bias = slot_row is not None and cache_bias != 0.0
+    has_miss_prune = slot_row is not None and miss_prune_w > 0.0
 
     _router_triton_kernel[(triton.cdiv(M, BLOCK_M),)](
         gating_output,
         bias,
+        slot_row,
         weights,
         indices,
         num_token_non_padded,
         M,
         routed_scale,
+        float(cache_bias),
+        float(miss_prune_w),
         gating_output.stride(0),
         gating_output.stride(1),
         weights.stride(0),
@@ -200,6 +229,9 @@ def _launch_router(
         BLOCK_G=triton.next_power_of_2(n_group),
         RENORMALIZE=renormalize,
         HAS_TOKEN_LIMIT=num_token_non_padded is not None,
+        HAS_CACHE_BIAS=has_cache_bias,
+        HAS_MISS_PRUNE=has_miss_prune,
+        MISS_PRUNE_MIN_K=max(1, int(miss_prune_min_k)),
         launch_pdl=_pdl_supported(),
         num_warps=num_warps,
     )
@@ -211,12 +243,25 @@ def fused_topk_softmax(
     topk: int,
     renormalize: bool,
     num_token_non_padded: torch.Tensor | None = None,
+    slot_row: torch.Tensor | None = None,
+    cache_bias: float = 0.0,
+    miss_prune_w: float = 0.0,
+    miss_prune_min_k: int = 2,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Softmax over all experts, top-k, then renormalize; ties keep the lowest expert id.
 
     ``num_token_non_padded`` is a device scalar; rows at or past it get expert id -1.
+    When ``slot_row`` and nonzero ``cache_bias`` are given, GPU-resident experts
+    (``slot_row[e] >= 0``) receive a selection-only logit bonus while weights remain
+    the unbiased softmax probabilities. When ``miss_prune_w > 0``, non-resident
+    tail misses (rank >= ``miss_prune_min_k`` and weight < ``miss_prune_w``) are
+    dropped (index = -1, weight = 0) and surviving weights are renormalized.
     """
-    return _launch_router(gating_output, None, topk, renormalize, 1.0, 1, 1, num_token_non_padded)
+    return _launch_router(
+        gating_output, None, topk, renormalize, 1.0, 1, 1, num_token_non_padded,
+        slot_row=slot_row, cache_bias=cache_bias,
+        miss_prune_w=miss_prune_w, miss_prune_min_k=miss_prune_min_k,
+    )
 
 
 def fused_topk_sigmoid(
