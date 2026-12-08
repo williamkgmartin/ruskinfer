@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """ggml type facts shared by the GGUF dialect, its methods and the GGUF weight readers."""
 
 from __future__ import annotations
@@ -89,8 +90,8 @@ def segment_param(index: int) -> str:
 
 NVFP4 = int(gguf.GGMLQuantizationType.NVFP4)
 
-# per-expert fp32 weight scales llama.cpp reads next to separate gate / up / down expert tensors (llama-model.cpp ffn_*_exps_s)
-_EXPERT_SCALE_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down)_exps\.scale$")
+# per-expert fp32 weight scales llama.cpp reads next to separate gate / up / down or merged gate_up expert tensors (e.g. Inkling 2 Mini)
+_EXPERT_SCALE_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.scale$")
 
 
 def scale_name(tensor: str) -> str:
@@ -99,17 +100,14 @@ def scale_name(tensor: str) -> str:
 
 
 def has_weight_scale(tensor_types: dict[str, int], tensor: str) -> bool:
-    """Whether llama.cpp's converter stored an NVFP4 tensor's weight_scale_2 as ``<name>.scale``; other types keep no weight scale."""
+    """Whether a quantized GGUF tensor carries a per-tensor/per-expert ``<name>.scale`` (NVFP4 or requantized Unsloth UD quants)."""
     weight = tensor if tensor.endswith(".weight") else f"{tensor}.weight"
-    return tensor_types.get(weight, tensor_types.get(tensor)) == NVFP4 and scale_name(tensor) in tensor_types
+    t = tensor_types.get(weight, tensor_types.get(tensor, -1))
+    return t >= 0 and is_quantized(t) and scale_name(tensor) in tensor_types
 
 
 def has_expert_scales(tensor_types: dict[str, int]) -> bool:
     """Whether any NVFP4 expert tensor of the file carries per-expert scales, which then take a scale bank in every MoE layer."""
-    merged = [n for n in tensor_types if n.endswith("ffn_gate_up_exps.scale") and tensor_types.get(n.replace(".scale", ".weight")) == NVFP4]
-    if merged:
-        # llama.cpp scales only separate gate / up expert tensors and would drop this one
-        raise NotImplementedError(f"per-expert scales of merged gate_up NVFP4 experts are not supported (e.g. {merged[0]})")
     return any(_EXPERT_SCALE_RE.match(n) and has_weight_scale(tensor_types, n.removesuffix(".scale")) for n in tensor_types)
 
 

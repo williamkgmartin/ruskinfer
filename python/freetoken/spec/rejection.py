@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Rejection sampling for a speculative verify.
 
 With argmax drafts the draft distribution q is one-hot at the drafted id. Chain rejection with a one-hot q accepts d with probability p(d) and on a reject samples p with d removed.
@@ -30,7 +31,7 @@ def reject(
     """(out [bs, k+1], emitted [bs]): emitted counts the accepted drafts (0..k); a request commits ``out[i, : emitted[i] + 1]``."""
     bs, k = drafts.shape
     target = sampler.sample_verify(logits, args, drafts).view(bs, k + 1).to(torch.int64)
-    if _SPEC_RELAX_LOGP > 0.0:
+    if _SPEC_RELAX_LOGP > 0.0 and (args.temperatures is None or args.greedy_mask is not None):
         lg = logits.view(bs, k + 1, -1)[:, :k]
         max_l = lg.max(dim=-1).values.float()
         draft_l = lg.gather(-1, drafts.unsqueeze(-1)).squeeze(-1).float()

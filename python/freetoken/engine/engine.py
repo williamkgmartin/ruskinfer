@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import collections
@@ -544,6 +545,12 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
+        if config.lora_paths:
+            from freetoken.lora import load_adapters
+
+            max_verify = config.max_running_req * (max(1, config.speculative_num_steps) + 1)
+            rows = max(config.max_extend_tokens, max_verify, 4096)
+            load_adapters(self.model, config.model_config, list(config.lora_paths), self.device, rows, config.dtype)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 

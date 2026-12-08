@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import copy
@@ -127,6 +128,10 @@ class EngineConfig:
     num_token_override: int | None = None
     # Runtime knobs of the multimodal path; the architecture side (vision_config, mrope) lives in ModelConfig.
     mm: MultimodalConfig = field(default_factory=MultimodalConfig)
+    # Per-request GGUF LoRA adapters (freetoken/lora.py)
+    lora_paths: tuple = ()
+    lora_names: tuple = ()
+    lora_init_without_apply: bool = False
 
     @property
     def kv_format(self) -> KVFormat:

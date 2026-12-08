@@ -1,8 +1,10 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """GGUF tensors as state-dict entries: float tensors in torch order, quantized ones as packed ggml rows grouped into the GGUF Linear's per-type segments."""
 
 from __future__ import annotations
 
 from typing import Iterator
+import warnings
 
 import numpy as np
 import torch
@@ -12,6 +14,12 @@ from freetoken.layers.quantization.ggml_types import NVFP4, is_quantized, pad_ro
 from .reader import GgufTensorInfo, gguf_tensor_index
 
 _FLOAT_DTYPES = {0: torch.float32, 1: torch.float16, 30: torch.bfloat16}
+
+def _from_readonly_numpy(arr: np.ndarray) -> torch.Tensor:
+    """Zero-copy view of a read-only mmap-backed NumPy array without PyTorch's writability warning."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The given NumPy array is not writable", category=UserWarning)
+        return torch.from_numpy(arr)
 
 
 def float_tensor(info: GgufTensorInfo) -> torch.Tensor:
@@ -38,7 +46,7 @@ def dequantized_tensor(info: GgufTensorInfo) -> torch.Tensor:
 def packed_rows(info: GgufTensorInfo) -> torch.Tensor:
     """Packed ggml rows ``[rows, row_bytes]`` of a quantized tensor."""
     rows = int(np.prod(info.ne[1:]))
-    return torch.from_numpy(info.data()).view(rows, info.nbytes // rows)
+    return _from_readonly_numpy(info.data()).view(rows, info.nbytes // rows)
 
 
 def matrix(info: GgufTensorInfo) -> torch.Tensor:
@@ -49,30 +57,34 @@ def table_matrix(info: GgufTensorInfo) -> torch.Tensor:
     """``matrix`` for a table too large to copy first: float rows stay a read-only view of the mapped file, and the loader's copy to the table's final place is the only one."""
     if is_quantized(info.ggml_type):
         return packed_rows(info)
-    return torch.from_numpy(info.data()).view(_FLOAT_DTYPES[info.ggml_type]).view(*reversed(info.ne))
+    return _from_readonly_numpy(info.data()).view(_FLOAT_DTYPES[info.ggml_type]).view(*reversed(info.ne))
 
 
 def check_scales(model_path: str, *, nvfp4: bool = True, known: tuple[str, ...] = ()) -> None:
     """Refuse ``.scale`` / ``.input_scale`` tensors that nothing reads.
 
-    With ``nvfp4``, an NVFP4 tensor's ``.scale`` (its weight_scale_2) is read and its ``.input_scale`` goes unused, as in llama.cpp.
+    With ``nvfp4``, quantized tensors' ``.scale`` (weight_scale_2, preserved across NVFP4 and requantized
+    dynamic quants like Inkling 2 Mini ``UD-Q3_K_XL``) is read and ``.input_scale`` goes unused, as in llama.cpp.
     ``known`` lists tensor-name suffixes the family's loader reads itself."""
     types = {name: info.ggml_type for name, info in gguf_tensor_index(model_path).items()}
     unread = []
     for name in types:
-        weight = name.removesuffix(".input_scale") if name.endswith(".input_scale") else name.removesuffix(".scale")
+        is_input_scale = name.endswith(".input_scale")
+        weight = name.removesuffix(".input_scale") if is_input_scale else name.removesuffix(".scale")
         if weight == name or name.endswith(known):
             continue
-        if not (nvfp4 and types.get(f"{weight}.weight", types.get(weight)) == NVFP4):
+        wtype = types.get(f"{weight}.weight", types.get(weight, -1))
+        ok = nvfp4 and wtype >= 0 and (wtype == NVFP4 if is_input_scale else is_quantized(wtype))
+        if not ok:
             unread.append(name)
     if unread:
-        what = "scale tensors outside NVFP4 weights" if nvfp4 else "tensors with per-tensor scales"
+        what = "scale tensors outside quantized weights" if nvfp4 else "tensors with per-tensor scales"
         raise NotImplementedError(f"{model_path}: GGUF {what} are not supported (e.g. {sorted(unread)[0]})")
 
 
 def weight_scale(info: GgufTensorInfo) -> torch.Tensor | None:
-    """The fp32 weight_scale_2 llama.cpp's converter writes next to an NVFP4 tensor as ``<name>.scale`` (one value, or one per expert); None if there is none."""
-    if info.ggml_type != NVFP4:
+    """The fp32 weight_scale_2 stored next to a quantized tensor as ``<name>.scale`` (one value, or one per expert); None if there is none."""
+    if not is_quantized(info.ggml_type):
         return None
     scale = gguf_tensor_index(info.root or info.path).get(scale_name(info.name))
     return None if scale is None else float_tensor(scale).float().reshape(-1)

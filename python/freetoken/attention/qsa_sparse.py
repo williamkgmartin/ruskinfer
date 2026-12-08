@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Qwen3.8-Flash-Next QSA compressed-block sparse attention backend.
 
 Serves ``AttnType.QSA`` over ``kvcache/qsa_pool.py``: paged GQA K/V for the 12 full-attention

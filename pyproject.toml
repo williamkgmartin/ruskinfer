@@ -7,15 +7,18 @@ requires = ["setuptools>=77", "torch>=2.14,<2.15", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "freetoken"
+name = "ruskin-infer"
 # Single source of truth: python/freetoken/version.py (read via the attr directive below).
 dynamic = ["version"]
-description = "Local MoE-offload LLM inference runtime with OpenAI- and Anthropic-compatible APIs"
+description = "Low-VRAM MoE inference engine with native GGUF LoRA serving for Qwen4, Inkling 2, and Qwen3.5 (fork of FreeToken)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{ name = "FlashML Team" }]
+authors = [
+    { name = "William Martin" },
+    { name = "FlashML Team (upstream FreeToken)" },
+]
 # No License:: classifier: setuptools>=77 rejects mixing one with the SPDX string above.
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -56,7 +59,7 @@ dependencies = [
     "torch>=2.14,<2.15",
     "torchvision>=0.29,<0.30",
     "tqdm>=4.66,<5",
-    "transformers>=5.18,<5.19",
+    "transformers>=5.18,<6",
     # CUDA torch 2.14 resolves Triton 3.8; AMD's ROCm 7.14 image supplies its
     # gfx1201-enabled Triton 3.7 build. Keep both supported without replacing the
     # runtime-specific wheel selected by the PyTorch distribution.
@@ -65,22 +68,24 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/FlashML-org/FreeToken"
-Repository = "https://github.com/FlashML-org/FreeToken"
-Issues = "https://github.com/FlashML-org/FreeToken/issues"
+Homepage = "https://github.com/williamkgmartin/ruskin-infer"
+Repository = "https://github.com/williamkgmartin/ruskin-infer"
+Issues = "https://github.com/williamkgmartin/ruskin-infer/issues"
 
 [project.scripts]
+ruskin-serve = "freetoken.ruskin_serve:main"
+ruskin-infer = "freetoken.ruskin_serve:main"
 ft = "freetoken.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=6.0"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
-# `freetoken[accel]` for the full native fast path.
+# `ruskin-infer[accel]` for the full native fast path.
 fi = ["flashinfer-python[cu13]==0.6.18.post1"]
 # renamed from sgl-kernel at 0.4; still imports as `sgl_kernel`, so never co-install both
 sgl = ["sglang-kernel==0.4.9"]
-accel = ["freetoken[fi,sgl]"]
+accel = ["ruskin-infer[fi,sgl]"]
 # NOTE: the Marlin W4A16 NVFP4 expert-GEMM path (sm_80-99) borrows vLLM's AOT wheel
 # (vllm>=0.14,<0.15), which pins transformers>=4.56,<5 and so is INCOMPATIBLE with the
 # core transformers>=5.5 requirement. It is therefore not a lockable extra and is left

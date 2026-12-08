@@ -1,7 +1,9 @@
-# Reporting Security Issues
+# Security Policy
 
-To report a security issue, please use the GitHub Security Advisory ["Report a Vulnerability"](https://github.com/FlashML-org/FreeToken/security/advisories/new) tab. Please do not report security issues as public issues or pull requests.
+## Reporting a Vulnerability
 
-We will send a response indicating the next steps in handling your report. After the initial reply to your report, the maintainers will keep you informed of the progress towards a fix and full announcement, and may ask for additional information or guidance.
+To report a security issue in **ruskin-infer**, please use the GitHub Security Advisory ["Report a Vulnerability"](https://github.com/williamkgmartin/ruskin-infer/security/advisories/new) page rather than opening a public issue or pull request.
 
-Report security bugs in third-party dependencies to the person or team maintaining the dependency.
+We will acknowledge your report promptly and coordinate a fix and disclosure timeline with you.
+
+For vulnerabilities in third-party dependencies or upstream [FreeToken](https://github.com/FlashML-org/FreeToken), please report them to the respective upstream maintainers as appropriate.

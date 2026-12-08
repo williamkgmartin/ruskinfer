@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -29,6 +30,8 @@ class SamplingParams:
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
+    # Per-request LoRA adapters: [[adapter_id, scale], ...] (freetoken/lora.py)
+    lora: list = field(default_factory=list)
 
     @property
     def is_greedy(self) -> bool:

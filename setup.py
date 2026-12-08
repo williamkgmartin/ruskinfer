@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import importlib.util
@@ -16,12 +17,16 @@ ROOT = Path(__file__).parent
 KERNEL_INCLUDE = str(ROOT / "python" / "freetoken" / "kernel" / "csrc" / "include")
 
 
-def _check_toolchain() -> None:
+def _load_toolchain():
     path = ROOT / "python" / "freetoken" / "kernel" / "_toolchain.py"
     spec = importlib.util.spec_from_file_location("_freetoken_toolchain", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.check_nvcc_matches_torch()
+    return module
+
+
+def _check_toolchain() -> None:
+    _load_toolchain().check_nvcc_matches_torch()
 
 
 def _is_rocm() -> bool:
@@ -62,15 +67,28 @@ def _rocm_paths() -> tuple[list[str], list[str], str]:
 
 
 def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
-    if CUDA_HOME is None:
+    cuda_home_str = CUDA_HOME
+    if cuda_home_str is None:
+        # Auto-discover pip-installed CUDA 13 toolkit inside the active venv (nvidia-cuda-nvcc-cu13)
+        cu13 = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages" / "nvidia" / "cu13"
+        if cu13.is_dir():
+            cuda_home_str = str(cu13)
+            os.environ.setdefault("CUDA_HOME", cuda_home_str)
+            os.environ["PATH"] = f"{cu13 / 'bin'}:{os.environ.get('PATH', '')}"
+    if cuda_home_str is None:
         raise RuntimeError(
-            "CUDA_HOME is required to build freetoken.kernel._pinned_tensor "
-            "because it links against the CUDA runtime API."
+            "CUDA_HOME / nvcc is required to build ruskin-infer's C++/CUDA extensions. "
+            "Install the CUDA toolkit matching your PyTorch build (e.g. `pip install nvidia-cuda-nvcc-cu13` "
+            "for CUDA 13, or system `nvidia-cuda-toolkit` / CUDA 12.6+ for CUDA 12) and ensure `nvcc` is on PATH."
         )
-    cuda_home = Path(CUDA_HOME)
-    library_dirs = [str(cuda_home / "lib64")]
-    if (cuda_home / "lib").exists():
-        library_dirs.append(str(cuda_home / "lib"))
+    cuda_home = Path(cuda_home_str)
+    library_dirs = []
+    for sub in ("lib64", "lib", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu"):
+        d = cuda_home / sub
+        if d.exists():
+            library_dirs.append(str(d))
+    if not library_dirs:
+        library_dirs.append(str(cuda_home / "lib64"))
     return [str(cuda_home / "include")], library_dirs
 
 
@@ -93,8 +111,21 @@ else:
     # Device sources (.cu, built by nvcc): SASS for each major arch, which also runs on the newer minors of that major,
     # plus PTX for the oldest arch nvcc 13 supports, which the driver builds for any other GPU at load.
     # Naming archs also stops torch from picking them, which fails on a build machine without a GPU.
-    device_compile = ["-O3", "-std=c++20"] + [f"-gencode=arch=compute_{a},code=sm_{a}" for a in (75, 80, 90, 100, 120)]
-    device_compile.append("-gencode=arch=compute_75,code=compute_75")
+    _tc = _load_toolchain()
+    _nvcc_rel = _tc.nvcc_release(_tc._nvcc_path()) if _tc._nvcc_path() else None
+    _native = os.environ.get("RUSKIN_NATIVE_ARCH", "").strip().lower() in ("1", "true", "yes")
+    _archs = None
+    if _native:
+        import torch
+        if torch.cuda.is_available():
+            _maj, _min = torch.cuda.get_device_capability()
+            _archs = (_maj * 10 + _min,)
+    if _archs is None:
+        # Blackwell (sm_100 / sm_120) requires nvcc >= 12.8; CUDA 12.0-12.7 builds Turing/Ampere/Ada/Hopper cleanly.
+        _archs = (75, 80, 90, 100, 120) if (_nvcc_rel is None or _nvcc_rel >= (12, 8)) else (75, 80, 89, 90)
+    device_compile = ["-O3", "-std=c++20"] + [f"-gencode=arch=compute_{a},code=sm_{a}" for a in _archs]
+    _ptx_arch = _archs[0] if (_native and len(_archs) == 1) else 75
+    device_compile.append(f"-gencode=arch=compute_{_ptx_arch},code=compute_{_ptx_arch}")
 
 _check_toolchain()
 
@@ -153,6 +184,48 @@ def _ggml_variant_flags(feats: tuple[str, ...]) -> tuple[list[str], list[str]]:
     return flags, macros
 
 
+_CPUINFO_FLAGS = {
+    "SSE42": ("sse4_2",),
+    "AVX": ("avx",),
+    "F16C": ("f16c",),
+    "FMA": ("fma",),
+    "AVX2": ("avx2",),
+    "BMI2": ("bmi2",),
+    "AVX_VNNI": ("avx_vnni",),
+    "AVX512": ("avx512f", "avx512cd", "avx512vl", "avx512dq", "avx512bw"),
+    "AVX512_VBMI": ("avx512_vbmi",),
+    "AVX512_VNNI": ("avx512_vnni",),
+    "AVX512_BF16": ("avx512_bf16",),
+    "AMX_TILE": ("amx_tile",),
+    "AMX_INT8": ("amx_int8",),
+}
+
+
+def _select_native_ggml_cpu_variants(variants: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+    """When RUSKIN_NATIVE_ARCH=1 on Linux, build only the host's best x86 ISA variant + x64 fallback."""
+    if sys.platform != "linux":
+        return variants
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return variants
+    host_flags: set[str] = set()
+    for line in text.splitlines():
+        if line.startswith("flags"):
+            host_flags.update(line.partition(":")[2].split())
+            break
+    if not host_flags:
+        return variants
+    best_name, best_feats = "x64", ()
+    for name, feats in variants.items():
+        if all(all(f in host_flags for f in _CPUINFO_FLAGS[feat]) for feat in feats):
+            if len(feats) >= len(best_feats):
+                best_name, best_feats = name, feats
+    selected = {"x64": ()}
+    selected[best_name] = best_feats
+    return selected
+
+
 def _ggml_cpu_targets() -> tuple[list, list, dict[str, list[str]]]:
     """(build_clib libraries, variant modules, the static libraries each module links in link order)."""
     if not GGML_CPU:
@@ -164,6 +237,8 @@ def _ggml_cpu_targets() -> tuple[list, list, dict[str, list[str]]]:
     else:
         cflags, c_std, cxx_std, define = ["-O3", "-fPIC", "-fvisibility=hidden", "-DNDEBUG"], "-std=c11", "-std=c++20", "-D"
         variants = GGML_CPU_VARIANTS
+        if os.environ.get("RUSKIN_NATIVE_ARCH", "").strip().lower() in ("1", "true", "yes"):
+            variants = _select_native_ggml_cpu_variants(variants)
     build = {
         "include_dirs": [f"{GGML_DIR}/include", f"{GGML_DIR}/src", f"{GGML_DIR}/ggml-cpu", GGML_DIR],
         "obj_deps": {"": sorted(str(p.relative_to(ROOT)) for d in ("include", "src", "ggml-cpu", "freetoken") for p in (ROOT / GGML_DIR / d).rglob("*.h"))},

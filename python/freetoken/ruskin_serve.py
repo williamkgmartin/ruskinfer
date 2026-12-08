@@ -1,0 +1,393 @@
+"""``ruskin-serve``: hardware-aware CLI for serving GGUF MoE models (Qwen4-35B, Inkling 2 Mini, Qwen3.5/3.6) with LoRA.
+
+Inspects the model GGUF and local GPU/RAM (respecting cgroup limits) to choose optimal VRAM residency vs
+hybrid/offload caching, PLE RAM cache size, native MTP speculative decoding, and unified presets
+(``exact``, ``fast``, ``turbo``) matching ``ruskin`` across 8 GB -> 80+ GB GPUs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+
+GiB = 1 << 30
+
+# Map legacy --quality names to the unified ruskin preset vocabulary
+_PRESET_ALIASES = {
+    "lossless": "exact",
+    "tight": "fast",
+    "exact": "exact",
+    "fast": "fast",
+    "turbo": "turbo",
+}
+
+
+@dataclass(frozen=True)
+class ServeHardware:
+    gpu_name: str
+    vram_total_gb: float
+    vram_free_gb: float
+    ram_total_gb: float
+    ram_avail_gb: float
+
+
+def _read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
+    for lim_p, cur_p in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            raw = open(lim_p).read().strip()
+            if raw.isdigit():
+                lim = int(raw)
+                if 0 < lim < (1 << 50):
+                    cur = None
+                    try:
+                        c_raw = open(cur_p).read().strip()
+                        if c_raw.isdigit():
+                            cur = int(c_raw)
+                    except OSError:
+                        pass
+                    return lim, cur
+        except OSError:
+            pass
+    return None, None
+
+
+def detect_serve_hardware(device: int = 0) -> ServeHardware:
+    ram_total = ram_avail = 0.0
+    try:
+        with open("/proc/meminfo") as f:
+            info = {}
+            for line in f:
+                k, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts:
+                    info[k] = int(parts[0]) * 1024
+        ram_total = info.get("MemTotal", 0) / GiB
+        ram_avail = info.get("MemAvailable", 0) / GiB
+    except OSError:
+        pass
+    cg_lim, cg_cur = _read_cgroup_memory_bytes()
+    if cg_lim is not None:
+        ram_total = min(ram_total, cg_lim / GiB) if ram_total > 0 else cg_lim / GiB
+        if cg_cur is not None:
+            ram_avail = min(ram_avail, max(0.0, (cg_lim - cg_cur) / GiB))
+        else:
+            ram_avail = min(ram_avail, ram_total)
+    if not torch.cuda.is_available():
+        return ServeHardware("CPU", 0.0, 0.0, ram_total, ram_avail)
+    props = torch.cuda.get_device_properties(device)
+    free_b, total_b = torch.cuda.mem_get_info(device)
+    return ServeHardware(props.name, total_b / GiB, free_b / GiB, ram_total, ram_avail)
+
+
+@dataclass(frozen=True)
+class ModelSummary:
+    arch: str
+    total_gb: float
+    expert_gb: float
+    dense_gb: float
+    ple_gb: float
+    has_nextn_mtp: bool
+    has_expert_lora: bool
+
+
+def _split_lora_spec(spec: str) -> tuple[str | None, str]:
+    if "=" in spec and not os.path.exists(os.path.expanduser(spec)):
+        name, path = spec.split("=", 1)
+        return name.strip(), os.path.abspath(os.path.expanduser(path))
+    return None, os.path.abspath(os.path.expanduser(spec))
+
+
+def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None) -> ModelSummary:
+    from freetoken.models.gguf.reader import gguf_architecture, gguf_tensor_index, is_gguf_path
+
+    has_expert_lora = False
+    for spec in lora_paths or ():
+        _, lp = _split_lora_spec(spec)
+        idx = gguf_tensor_index(lp)
+        if any("_exps.weight.lora_" in k for k in idx):
+            has_expert_lora = True
+            break
+
+    if not is_gguf_path(model_path):
+        return ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, has_expert_lora)
+
+    arch = gguf_architecture(model_path)
+    idx = gguf_tensor_index(model_path)
+    total_b = sum(info.nbytes for info in idx.values())
+    expert_b = sum(info.nbytes for name, info in idx.items() if "_exps." in name)
+    ple_b = idx["per_layer_token_embd.weight"].nbytes if "per_layer_token_embd.weight" in idx else 0
+    dense_b = total_b - expert_b - ple_b
+    has_nextn = any(".nextn.eh_proj.weight" in name for name in idx)
+    return ModelSummary(
+        arch=arch,
+        total_gb=total_b / GiB,
+        expert_gb=expert_b / GiB,
+        dense_gb=dense_b / GiB,
+        ple_gb=ple_b / GiB,
+        has_nextn_mtp=has_nextn,
+        has_expert_lora=has_expert_lora,
+    )
+
+
+def _has_ggml_cpu() -> bool:
+    try:
+        from freetoken.kernel import ggml_cpu
+
+        return ggml_cpu.select() is not None
+    except Exception:
+        return False
+
+
+@dataclass
+class ServePlan:
+    args: list[str]
+    env: dict[str, str]
+    summary: str
+
+
+def plan_serve(
+    model_path: str,
+    hw: ServeHardware,
+    ms: ModelSummary,
+    *,
+    lora_paths: list[str] | None = None,
+    lora_init_without_apply: bool = False,
+    preset: str = "exact",
+    quality: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    max_seq_len: int = 16640,
+    mtp: bool | None = None,
+    kv_dtype: str = "auto",
+    extra_args: list[str] | None = None,
+) -> ServePlan:
+    if quality is not None:
+        # Backward-compat mapping: lossless -> exact, tight -> fast, fast -> turbo
+        preset = {"lossless": "exact", "tight": "fast", "fast": "turbo"}.get(quality, quality)
+    preset = _PRESET_ALIASES.get(preset, preset)
+    assert preset in ("exact", "fast", "turbo"), f"unknown preset {preset!r}"
+    lora_paths = list(lora_paths or ())
+
+    # 1. Decide MoE strategy & memory budget across 8 GB -> 80+ GB GPUs
+    vram_avail = hw.vram_free_gb if hw.vram_free_gb > 0 else hw.vram_total_gb
+    memory_ratio = 0.90 if vram_avail <= 10.0 else 0.92
+    max_extend = 2048 if vram_avail <= 10.0 else 4096
+    usable_vram = (
+        min(vram_avail, hw.vram_total_gb * memory_ratio)
+        if hw.vram_total_gb > 0
+        else vram_avail * memory_ratio
+    )
+
+    # 2. Speculative MTP (native blk.40 on Qwen4)
+    use_mtp = False
+    mtp_steps = 1
+    if mtp is not False and ms.arch == "qwen4exp" and ms.has_nextn_mtp:
+        if (vram_avail - ms.dense_gb) >= 3.0:
+            use_mtp = True
+            mtp_steps = 2 if preset == "turbo" else 1
+
+    kv_floor_gb = 1.6 if ms.arch in ("qwen4exp", "qwen35moe") else 1.5
+    extra_gb = 1.5 + (0.6 if use_mtp else 0.0) + (0.3 * len(lora_paths))
+    fits_resident = (ms.expert_gb > 0) and ((ms.dense_gb + ms.expert_gb + kv_floor_gb + extra_gb) <= usable_vram)
+
+    if ms.expert_gb == 0.0:
+        moe_strategy = None
+    elif fits_resident:
+        moe_strategy = "fused"
+    elif ms.has_expert_lora:
+        # Routed-expert LoRA runs on GPU offload decode so every route gets its exact LoRA delta
+        moe_strategy = "offload"
+    else:
+        moe_strategy = "hybrid" if _has_ggml_cpu() else "offload"
+
+    # 3. Build server CLI args
+    args = [
+        "--model-path", os.path.abspath(os.path.expanduser(model_path)),
+        "--host", host,
+        "--port", str(port),
+        "--memory-ratio", f"{memory_ratio:.2f}",
+        "--max-prefill-length", str(max_extend),
+        "--max-seq-len-override", str(max_seq_len),
+        "--enable-timings-report",
+    ]
+    if vram_avail <= 10.0:
+        args += ["--max-running-requests", "1", "--cuda-graph-max-bs", "1"]
+    elif vram_avail <= 18.0:
+        args += ["--max-running-requests", "4", "--cuda-graph-max-bs", "4"]
+
+    resolved_kv = kv_dtype
+    if kv_dtype and kv_dtype != "auto":
+        args += ["--kv-cache-dtype", kv_dtype]
+    elif ms.arch == "inkling2_loop" and vram_avail <= 12.0 and preset != "exact":
+        # Inkling 2 Mini has 48 KV visits; int8 KV keeps long context spacious in fast/turbo on 8-12 GB GPUs
+        resolved_kv = "int8_per_token_head"
+        args += ["--kv-cache-dtype", resolved_kv]
+    else:
+        resolved_kv = "bf16"
+
+    if moe_strategy is not None:
+        args += ["--moe-strategy", moe_strategy]
+        if moe_strategy in ("hybrid", "offload"):
+            args += ["--moe-cache-auto"]
+            if vram_avail >= 7.0:
+                args += ["--moe-prefill-hit-d2d"]
+
+    if use_mtp:
+        args += ["--speculative-algorithm", "mtp", "--speculative-num-steps", str(mtp_steps)]
+
+    for spec in lora_paths:
+        name, lp = _split_lora_spec(spec)
+        args += ["--lora", f"{name}={lp}" if name else lp]
+    if lora_init_without_apply and lora_paths:
+        args += ["--lora-init-without-apply"]
+
+    # 4. Environment variables (PLE cache + unified presets)
+    env: dict[str, str] = {"FREETOKEN_DISABLE_KERNEL_CACHE": "1"}
+    if moe_strategy in ("hybrid", "offload"):
+        env["FREETOKEN_SPARSE_PREFILL_MAX_TOKENS"] = "64"
+
+    if ms.ple_gb > 0:
+        ram_after = hw.ram_avail_gb - (0.0 if fits_resident else ms.expert_gb) - 3.0
+        if ram_after < ms.ple_gb + 4.0:
+            args += ["--ple-backend", "disk"]
+            env["FREETOKEN_PLE_CACHE_MB"] = "256" if hw.ram_total_gb >= 28.0 else "128"
+    if vram_avail <= 12.0 and not fits_resident:
+        args += ["--embed-weights", "host"]
+
+    if extra_args:
+        args += list(extra_args)
+
+    if preset == "fast" and moe_strategy in ("hybrid", "offload"):
+        env["FREETOKEN_MOE_CACHE_BIAS"] = "0.30"
+        if use_mtp:
+            env["FREETOKEN_MTP_TOP_K"] = "4"
+    elif preset == "turbo":
+        if moe_strategy in ("hybrid", "offload"):
+            env["FREETOKEN_MOE_CACHE_BIAS"] = "0.50"
+            env["FREETOKEN_MOE_MISS_PRUNE_W"] = "0.12"
+            env["FREETOKEN_MOE_MISS_PRUNE_MIN_K"] = "2"
+        if use_mtp:
+            env["FREETOKEN_MTP_TOP_K"] = "4"
+            env["FREETOKEN_SPEC_RELAX_LOGP"] = "0.35"
+        if ms.arch == "qwen4exp":
+            env["FREETOKEN_QSA_TOPK"] = "1024"
+
+    lora_note = ""
+    if lora_paths:
+        kind = "routed+dense (forces offload)" if ms.has_expert_lora else "dense"
+        lora_note = f" | lora={len(lora_paths)} ({kind})"
+
+    summary = (
+        f"Hardware : {hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, "
+        f"{hw.ram_avail_gb:.1f}/{hw.ram_total_gb:.1f} GiB RAM)\n"
+        f"Model    : arch={ms.arch} | total={ms.total_gb:.1f} GiB (experts={ms.expert_gb:.1f}, "
+        f"dense={ms.dense_gb:.1f}" + (f", PLE={ms.ple_gb:.1f}" if ms.ple_gb else "") + ")\n"
+        f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | kv={resolved_kv} | "
+        f"mtp={'K=' + str(mtp_steps) if use_mtp else 'off'}{lora_note}\n"
+        f"Endpoint : http://{host}:{port}/v1"
+    )
+    return ServePlan(args=args, env=env, summary=summary)
+
+
+def _format_cmd(plan: ServePlan) -> str:
+    env_str = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(plan.env.items()))
+    arg_str = " ".join(shlex.quote(a) for a in plan.args)
+    return f"{env_str} ruskin-serve {arg_str}".strip()
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(
+        prog="ruskin-serve",
+        description="Hardware-aware low-VRAM MoE inference server with GGUF LoRA support (Qwen4-35B, Inkling 2 Mini, Qwen3.5)",
+    )
+    ap.add_argument("model", help="Path to GGUF file (shard 1 for split GGUFs) or Hugging Face checkpoint")
+    ap.add_argument("--lora", action="append", default=[], help="GGUF LoRA adapter path or 'name=path' (repeatable)")
+    ap.add_argument("--lora-init-without-apply", action="store_true", help="Serve base model by default; activate adapters via OpenAI model name or 'lora' field")
+    ap.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
+                    help="exact (lossless), fast (near-lossless exact verify), turbo (max decode tok/s)")
+    ap.add_argument("--quality", default=None, choices=["lossless", "tight", "fast"],
+                    help=argparse.SUPPRESS)  # legacy alias for --preset
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--max-seq-len", type=int, default=16640)
+    ap.add_argument("--kv-cache-dtype", default="auto")
+    ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable native MTP speculative decoding")
+    ap.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Print resolved plan and exit without serving")
+    ns, extra = ap.parse_known_args(argv)
+
+    hw = detect_serve_hardware()
+    ms = inspect_model_for_serve(ns.model, ns.lora)
+    plan = plan_serve(
+        ns.model,
+        hw,
+        ms,
+        lora_paths=ns.lora,
+        lora_init_without_apply=ns.lora_init_without_apply,
+        preset=ns.preset,
+        quality=ns.quality,
+        host=ns.host,
+        port=ns.port,
+        max_seq_len=ns.max_seq_len,
+        mtp=ns.mtp,
+        kv_dtype=ns.kv_cache_dtype,
+        extra_args=extra,
+    )
+    print(plan.summary, flush=True)
+    if ns.dry_run:
+        print(f"Command  : {_format_cmd(plan)}")
+        return
+
+    for k, v in plan.env.items():
+        os.environ.setdefault(k, v)
+    # Auto-discover pip-installed CUDA toolkit inside the active venv (cu13 or cuda_nvcc for cu12)
+    venv_bin = Path(sys.prefix) / "bin"
+    if venv_bin.is_dir():
+        os.environ["PATH"] = f"{venv_bin}:{os.environ.get('PATH', '')}"
+    sp_nvidia = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages" / "nvidia"
+    torch_cuda = getattr(torch.version, "cuda", None) or ""
+    torch_major = torch_cuda.split(".")[0] if torch_cuda else "13"
+    if torch_major == "13":
+        cu_dir = sp_nvidia / "cu13"
+        if cu_dir.is_dir() and "CUDA_HOME" not in os.environ:
+            os.environ["CUDA_HOME"] = str(cu_dir)
+            os.environ["PATH"] = f"{cu_dir / 'bin'}:{os.environ.get('PATH', '')}"
+    elif torch_major == "12":
+        nvcc_dir = sp_nvidia / "cuda_nvcc"
+        if (nvcc_dir / "bin" / "nvcc").is_file() and not shutil.which("nvcc"):
+            os.environ["PATH"] = f"{nvcc_dir / 'bin'}:{os.environ.get('PATH', '')}"
+
+    if os.environ.get("FREETOKEN_DISABLE_KERNEL_CACHE") == "1":
+        nvcc = shutil.which("nvcc")
+        if nvcc:
+            print(f"Note     : JIT-compiling custom CUDA kernels on first launch (~2-7 min using {nvcc}; cached afterward).", flush=True)
+        else:
+            install_hint = (
+                "`pip install nvidia-cuda-nvcc-cu13` or system CUDA 13"
+                if torch_major == "13"
+                else "system `nvidia-cuda-toolkit` / CUDA 12.x toolkit"
+            )
+            print(
+                f"WARNING  : `nvcc` (CUDA {torch_major} toolkit) was not found on PATH. First-launch kernel JIT compilation "
+                f"requires a CUDA {torch_major} toolkit matching PyTorch CUDA {torch_cuda or torch_major} ({install_hint}).",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    from freetoken.server import launch_server
+
+    launch_server(argv=plan.args, prog="ruskin-serve")
+
+
+if __name__ == "__main__":
+    main()

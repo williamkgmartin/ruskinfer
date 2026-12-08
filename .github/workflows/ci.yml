@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax-and-planner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Syntax check ruskin-infer modules
+        run: |
+          uv venv --python 3.12
+          .venv/bin/python -m py_compile \
+            python/freetoken/ruskin_serve.py \
+            python/freetoken/lora.py \
+            python/freetoken/server/args.py \
+            python/freetoken/server/openai_api.py \
+            python/freetoken/scheduler/cache.py \
+            python/freetoken/engine/config.py

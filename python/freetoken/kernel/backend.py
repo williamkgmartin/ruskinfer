@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Availability probes for the optional native kernel packages.
 
 When flashinfer / sgl_kernel are installed the call-sites use their fused CUDA
@@ -28,12 +29,16 @@ def _importable(name: str) -> bool:
 def is_flashinfer_installed() -> bool:
     if is_rocm():
         return False
+    if torch.cuda.is_available() and device_capability() < (8, 0):
+        return False
     return _importable("flashinfer")
 
 
 @functools.cache
 def is_sgl_kernel_installed() -> bool:
     if is_rocm():
+        return False
+    if torch.cuda.is_available() and device_capability() < (8, 0):
         return False
     return _importable("sgl_kernel")
 

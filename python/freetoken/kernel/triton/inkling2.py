@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Triton kernels of Inkling 2 Mini (``models/inkling2``).
 
 * ``extend_attention`` / ``decode_attention``: causal GQA over the paged KV cache with two
@@ -43,8 +44,8 @@ _DECODE_STAGE2_ELEMS = 2048
 
 @triton.jit
 def _gate_bf16(out, gate_ptr, mask):
-    """``round(round(out) * sigmoid(gate))``: the reference gates the bf16 attention output in fp32."""
-    o = out.to(tl.bfloat16).to(tl.float32)
+    """``round(round(out) * sigmoid(gate))``: the reference gates the 16-bit attention output in fp32."""
+    o = out.to(gate_ptr.dtype.element_ty).to(tl.float32)
     g = tl.load(gate_ptr, mask=mask, other=0.0).to(tl.float32)
     return o * tl.sigmoid(g)
 
@@ -168,7 +169,7 @@ def _extend_attend_tile(
         p = p * sv[None, :]
     else:
         p = p * sv
-    acc = tl.dot(p.to(tl.bfloat16), v, acc * alpha[:, None])
+    acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
     return m_new, l_i, acc
 
 
@@ -405,7 +406,7 @@ def _extend_attention_split_kernel(
         row_last, row_lo, bias_ptr, stride_bt, stride_bh,
         False, 2, BLOCK_NE, 1, "none", BIT_DECODE, GROUP, BLOCK_M, D, SLIDING_WINDOW, REL_EXTENT)
 
-    o = (acc / (l_i * E_V)[:, None]).to(tl.bfloat16).to(tl.float32)
+    o = (acc / (l_i * E_V)[:, None]).to(o_ptr.dtype.element_ty).to(tl.float32)
     zero = tl.load(zero_ptr, volatile=True) - q_start
     r = tl.arange(0, BLOCK_M) + zero
     tok = first + r // GROUP
@@ -455,9 +456,14 @@ def extend_attention(
     assert gate.shape == out.shape == (T, Hq * D) and gate.stride(-1) == 1 and out.stride(-1) == 1
     assert k_extend.shape == v_extend.shape == (T, Hkv, D) and k_extend.stride(-1) == v_extend.stride(-1) == 1
     # 128 rows = 42 tokens x 3 heads; 64-key tiles out of the bias extent, 32 in it, 16 at the masked edges (sm_120).
-    # three stages on the far keys spill next to an 8-bit cache decode
-    block_m, block_n, block_nb, block_ne = 128, 64, 32, 16
-    far_stages = 1 if kv_format.quantized else 3
+    # 64 KiB parts (Turing sm_75) need smaller tiles / single-stage pipelines to stay within shared memory.
+    smem_limit = torch.cuda.get_device_properties(q.device).shared_memory_per_block_optin
+    if smem_limit < 80000:
+        block_m, block_n, block_nb, block_ne = 64, 32, 32, 16
+        far_stages, band_stages, n_warps = 1, 1, 4
+    else:
+        block_m, block_n, block_nb, block_ne = 128, 64, 32, 16
+        far_stages, band_stages, n_warps = (1 if kv_format.quantized else 3), 3, 8
     grid = (triton.cdiv(max_q_len, block_m // G), Hkv, qo_indptr.numel() - 1)
     k_scale, v_scale, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
     _extend_attention_split_kernel[grid](
@@ -468,9 +474,9 @@ def extend_attention(
         k_cache.stride(0), k_cache.stride(1), v_cache.stride(0), v_cache.stride(1), stride_kss, stride_vss,
         out.stride(0), gate.stride(0), bias.stride(0), bias.stride(1), sinks.stride(0),
         GROUP=G, D=D, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_NB=block_nb, BLOCK_NE=block_ne,
-        FAR_STAGES=far_stages, BAND_STAGES=3, SLIDING_WINDOW=sliding_window or 0, REL_EXTENT=rel_extent,
-        KV_FMT=kv_format.name, BIT_DECODE=torch.version.hip is None,
-        num_warps=8, num_stages=1,
+        FAR_STAGES=far_stages, BAND_STAGES=band_stages, SLIDING_WINDOW=sliding_window or 0, REL_EXTENT=rel_extent,
+        KV_FMT=kv_format.name, BIT_DECODE=(torch.version.hip is None and q.dtype == torch.bfloat16),
+        num_warps=n_warps, num_stages=1,
     )
     return out
 
@@ -753,10 +759,10 @@ def decode_attention(
 
 
 @triton.jit
-def _clip_rows(x, threshold):
-    """Per-row L2 clip of a ``[1, N]`` fp32 row, rounded to bf16 like the reference."""
+def _clip_rows(x, threshold, OUT_DT):
+    """Per-row L2 clip of a ``[1, N]`` fp32 row, rounded to ``OUT_DT`` like the reference."""
     norm = tl.sqrt(tl.sum(x * x, axis=1))[:, None]
-    return (x * tl.minimum(threshold / (norm + 1e-6), 1.0)).to(tl.bfloat16)
+    return (x * tl.minimum(threshold / (norm + 1e-6), 1.0)).to(OUT_DT)
 
 
 @triton.jit
@@ -785,14 +791,15 @@ def _q_prep_kernel(
     offs_d = tl.arange(0, D)[None, :]
     offs_r = tl.arange(0, DR)[None, :]
     row = qs_ptr + t * stride_qs
+    out_dt = q_out_ptr.dtype.element_ty
     q = tl.load(row + h * D + offs_d).to(tl.float32) * tl.load(q_scale_ptr + h * D + offs_d).to(tl.float32)
     rel = tl.load(row + rel_off + h * DR + offs_r).to(tl.float32) * tl.load(rel_scale_ptr + h * DR + offs_r).to(tl.float32)
-    q = _clip_rows(q, q_clip)
-    rel = _clip_rows(rel, rel_clip)
+    q = _clip_rows(q, q_clip, out_dt)
+    rel = _clip_rows(rel, rel_clip, out_dt)
     if LOG_SCALE:
         tau = 1.0 + alpha * tl.log(tl.maximum((tl.load(pos_ptr + t).to(tl.float32) + 1.0) / n_floor, 1.0))
-        q = (q.to(tl.float32) * tau).to(tl.bfloat16)
-        rel = (rel.to(tl.float32) * tau).to(tl.bfloat16)
+        q = (q.to(tl.float32) * tau).to(out_dt)
+        rel = (rel.to(tl.float32) * tau).to(out_dt)
     tl.store(q_out_ptr + (t * HQ + h) * D + offs_d, q)
     tl.store(rel_out_ptr + (t * HQ + h) * DR + offs_r, rel)
     tl.store(sink_out_ptr + t * HQ + h, tl.load(row + sink_off + h).to(tl.float32))
@@ -810,14 +817,14 @@ def q_prep(
     rel_clip: float,
     log_scaling: tuple[float, float] | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(q [T, Hq, D] bf16, rel [T, Hq, DR] bf16, sinks [T, Hq] fp32)`` from the fused q-side
+    """``(q [T, Hq, D], rel [T, Hq, DR], sinks [T, Hq] fp32)`` from the fused q-side
     projection: per-head ``l2clip(x * scale)``, then ``* log_scale(pos)`` when ``log_scaling``
     is ``(n_floor, alpha)``."""
     T = q_side.shape[0]
     Hq, D = q_scale.shape
     DR = rel_scale.shape[1]
-    q = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=q_side.device)
-    rel = torch.empty((T, Hq, DR), dtype=torch.bfloat16, device=q_side.device)
+    q = torch.empty((T, Hq, D), dtype=q_side.dtype, device=q_side.device)
+    rel = torch.empty((T, Hq, DR), dtype=q_side.dtype, device=q_side.device)
     sinks = torch.empty((T, Hq), dtype=torch.float32, device=q_side.device)
     if T == 0:
         return q, rel, sinks
@@ -911,8 +918,8 @@ def _short_conv_kernel(
     row = tl.load(row_map_ptr + slot, mask=mask_t, other=0)
     tl.store(rows_ptr + row[:, None] * stride_row + offs_c[None, :], x_raw.to(rows_ptr.dtype.element_ty), mask=mask & (row > 0)[:, None])
 
-    # the reference rounds the convolution to bf16 before anything reads it
-    y = (acc * scale).to(tl.bfloat16).to(tl.float32)
+    # round the convolution to the input compute dtype before epilogue reads it
+    y = (acc * scale).to(x_ptr.dtype.element_ty).to(tl.float32)
     if EPI == 1:
         heads = tl.reshape(y, (BLOCK_T, BLOCK_C // HEAD_DIM, HEAD_DIM))
         norm = tl.sqrt(tl.sum(heads * heads, axis=2))[:, :, None]
@@ -1104,14 +1111,15 @@ def _gate_inputs_kernel(
     x = tl.load(x_ptr + g * stride_xg + t * stride_xt + offs, mask=mask, other=0.0).to(tl.float32)
     m = tl.load(m_ptr + g * stride_mg + t * stride_mt + offs, mask=mask, other=0.0).to(tl.float32)
     row = out_ptr + g * stride_og + t * stride_ot
-    tl.store(row + offs, (x / tl.sqrt(tl.sum(x * x, axis=0) / H + eps)).to(tl.bfloat16), mask=mask)
-    tl.store(row + H + offs, (m / tl.sqrt(tl.sum(m * m, axis=0) / H + eps)).to(tl.bfloat16), mask=mask)
+    out_dt = out_ptr.dtype.element_ty
+    tl.store(row + offs, (x / tl.sqrt(tl.sum(x * x, axis=0) / H + eps)).to(out_dt), mask=mask)
+    tl.store(row + H + offs, (m / tl.sqrt(tl.sum(m * m, axis=0) / H + eps)).to(out_dt), mask=mask)
 
 
-def gate_inputs(x: torch.Tensor, m: torch.Tensor, eps: float) -> torch.Tensor:
-    """``[G, T, 2H]`` bf16 ``[rmsnorm(x), rmsnorm(m)]`` (no weights) of ``x`` / ``m`` ``[G, T, H]``."""
+def gate_inputs(x: torch.Tensor, m: torch.Tensor, eps: float, *, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """``[G, T, 2H]`` ``out_dtype`` ``[rmsnorm(x), rmsnorm(m)]`` (no weights) of ``x`` / ``m`` ``[G, T, H]``."""
     G, T, H = m.shape
-    out = torch.empty((G, T, 2 * H), dtype=torch.bfloat16, device=m.device)
+    out = torch.empty((G, T, 2 * H), dtype=out_dtype, device=m.device)
     if T == 0:
         return out
     _gate_inputs_kernel[(G, T)](

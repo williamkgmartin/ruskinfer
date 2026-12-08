@@ -26,6 +26,8 @@ GSM8K_URL = "https://raw.githubusercontent.com/openai/grade-school-math/master/g
 def parse_args(argv: list[str], prog: str) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog=prog, description=__doc__)
     p.add_argument("--base-url", default="http://127.0.0.1:1919")
+    p.add_argument("--model", default=None,
+                   help="Model or LoRA adapter id to send in requests (default: first entry from /v1/models)")
     p.add_argument("--backend", choices=BACKENDS, default="openai",
                    help="openai: raw prompt on /v1/completions; openai-chat: /v1/chat/completions, chat template")
     p.add_argument("--workload", choices=WORKLOADS, default="aime",
@@ -157,20 +159,30 @@ def request(args: argparse.Namespace, model: str, prompt: str, max_tokens: int) 
     if not stamps or last is None:
         raise RuntimeError("never received a valid chunk with output and usage")
     usage, timings = last["usage"], last.get("timings")
-    if timings is None:
-        raise RuntimeError("server has no timings; launch ft serve with --enable-timings-report")
+    ttft = stamps[0] - t0
+    latency = stamps[-1] - t0
+    out_toks = usage["completion_tokens"]
+    if timings is not None:
+        cached_tokens = timings["cache_n"]
+        prefill_tok_s = timings["prompt_per_second"]
+        decode_tok_s = timings["predicted_per_second"]
+    else:
+        # Fallback to client-side SSE timing when server was started without --enable-timings-report
+        cached_tokens = 0
+        prefill_tok_s = usage["prompt_tokens"] / max(1e-6, ttft)
+        decode_tok_s = ((out_toks - 1) / max(1e-6, latency - ttft)) if out_toks > 1 else 0.0
     row = {
         "input_tokens": usage["prompt_tokens"],
-        "cached_tokens": timings["cache_n"],
-        "output_tokens": usage["completion_tokens"],
+        "cached_tokens": cached_tokens,
+        "output_tokens": out_toks,
         "start": t0,
-        "ttft": stamps[0] - t0,
-        "latency": stamps[-1] - t0,
+        "ttft": ttft,
+        "latency": latency,
         "itls": [b - a for a, b in itertools.pairwise(stamps)],
-        "prefill_tok_s": timings["prompt_per_second"],
-        "decode_tok_s": timings["predicted_per_second"],
+        "prefill_tok_s": prefill_tok_s,
+        "decode_tok_s": decode_tok_s,
     }
-    if timings.get("draft_n"):
+    if timings and timings.get("draft_n"):
         row["draft_tokens"] = timings["draft_n"]
         row["accepted_tokens"] = timings["draft_n_accepted"]
     return row
@@ -286,7 +298,7 @@ def report(args: argparse.Namespace, s: dict, warnings: list[str]) -> None:
 def main(argv: list[str], prog: str = "ft bench serve") -> int:
     args = parse_args(argv, prog)
     model_card = get_json(f"{args.base_url}/v1/models")["data"][0]
-    model = model_card["id"]
+    model = args.model or model_card["id"]
     stats = get_json(f"{args.base_url}/v1/stats")
     prompts = build_prompts(args, model_card["root"])
     rows = run(args, model, prompts)

@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import asyncio
@@ -59,11 +60,38 @@ def _thinking_type(req: Any) -> str | None:
 
 
 
+def _with_lora(req: Any, sp: SamplingParams, state: Any = None) -> SamplingParams:
+    cfg = getattr(state, "config", None) if state is not None else None
+    paths = getattr(cfg, "lora_paths", ()) or ()
+    names = getattr(cfg, "lora_names", ()) or ()
+    extra = getattr(req, "model_extra", None) or {}
+    value = extra.get("lora") if "lora" in extra else getattr(req, "lora", None)
+    if not paths:
+        if value:
+            raise ValueError("lora requested, but the server was started without --lora")
+        return sp
+    from freetoken.lora import parse_request_lora
+
+    # Standard OpenAI / vLLM convention: route by `model: "<adapter-name>"` when explicit `lora` field is omitted
+    if value is None:
+        req_model = getattr(req, "model", None) or ""
+        if req_model in names:
+            sp.lora = ((names.index(req_model), 1.0),)
+            return sp
+        if req_model == "base":
+            sp.lora = ()
+            return sp
+
+    sp.lora = parse_request_lora(value, len(paths), not getattr(cfg, "lora_init_without_apply", False))
+    return sp
+
+
 def chat_request_to_genspec(
     req: ChatCompletionRequest,
     model_sampling: dict[str, Any],
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     timings_per_token: bool = False,
+    state: Any = None,
 ) -> GenSpec:
     """OpenAI ChatCompletionRequest -> GenSpec (the OpenAI 'to_sampling_params')."""
     from .model_meta import effort_toggle_kwargs
@@ -74,18 +102,22 @@ def chat_request_to_genspec(
         ctk = effort_toggle_kwargs(req.reasoning_effort, ctk, thinking_type=thinking_type)
     return GenSpec(
         messages=render_messages([m.model_dump(exclude_none=True) for m in req.messages]),
-        sampling_params=resolve_sampling(
-            temperature=req.temperature,
-            top_k=req.top_k,
-            top_p=req.top_p,
-            max_tokens=req.max_tokens,
-            ignore_eos=req.ignore_eos,
-            model_sampling=model_sampling,
-            stop=req.stop,
-            default_max_tokens=default_max_tokens,
-            presence_penalty=req.presence_penalty,
-            frequency_penalty=req.frequency_penalty,
-            timings_per_token=timings_per_token,
+        sampling_params=_with_lora(
+            req,
+            resolve_sampling(
+                temperature=req.temperature,
+                top_k=req.top_k,
+                top_p=req.top_p,
+                max_tokens=req.max_tokens,
+                ignore_eos=req.ignore_eos,
+                model_sampling=model_sampling,
+                stop=req.stop,
+                default_max_tokens=default_max_tokens,
+                presence_penalty=req.presence_penalty,
+                frequency_penalty=req.frequency_penalty,
+                timings_per_token=timings_per_token,
+            ),
+            state,
         ),
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
@@ -110,7 +142,8 @@ def _maintenance_gate(state: Any) -> JSONResponse | None:
         msg = "server unavailable: maintenance failed (restart required)"
     else:
         msg = "server unavailable: cache rebuild in progress"
-    return JSONResponse({"error": msg}, status_code=503)
+    headers = {"Retry-After": "5"} if mstate in ("loading", "rebuilding") else None
+    return JSONResponse({"error": msg}, status_code=503, headers=headers)
 
 
 def register_openai_routes(
@@ -141,17 +174,30 @@ def register_openai_routes(
     @app.get("/v1/models")
     async def v1_models():
         state = get_state()
+        if (gate := _maintenance_gate(state)) is not None:
+            return gate
         model_id = _served_model_name(state)
         ctx = _model_context_length(state)
         efforts, default_effort = await _effort_fields(state)
-        return ModelList(data=[ModelCard(
+        cards = [ModelCard(
             id=model_id,
             root=state.config.model_path,
             max_model_len=ctx,
             context_length=ctx,
             supported_reasoning_efforts=efforts,
             default_reasoning_effort=default_effort,
-        )])
+        )]
+        for name, lp in zip(getattr(state.config, "lora_names", ()) or (), getattr(state.config, "lora_paths", ()) or ()):
+            if name and name != model_id:
+                cards.append(ModelCard(
+                    id=name,
+                    root=lp,
+                    max_model_len=ctx,
+                    context_length=ctx,
+                    supported_reasoning_efforts=efforts,
+                    default_reasoning_effort=default_effort,
+                ))
+        return ModelList(data=cards)
 
 
 async def handle_chat_completion(
@@ -203,6 +249,7 @@ async def handle_chat_completion(
                 and req.timings_per_token
                 and getattr(state.config, "enable_timings_report", False)
             ),
+            state=state,
         )
     except ValueError as exc:
         return create_error_response(str(exc))
@@ -435,7 +482,7 @@ async def handle_completion(
         default_max_tokens = (
             getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
         )
-        _resolve_sampling(req, model_sampling, default_max_tokens=default_max_tokens)
+        _resolve_sampling(req, model_sampling, default_max_tokens=default_max_tokens, state=state)
     except ValueError as exc:
         return create_error_response(str(exc), param="max_tokens")
 
@@ -457,7 +504,7 @@ async def handle_completion(
         await state.send_one(
             TokenizeMsg(uid=uid, text=prompts[0], sampling_params=_resolve_sampling(
                 req, model_sampling, default_max_tokens=default_max_tokens,
-                timings_per_token=timings_pt,
+                timings_per_token=timings_pt, state=state,
             ))
         )
         chunks = stream_completion_chunks(uid, req, state)
@@ -481,7 +528,7 @@ async def handle_completion(
                 text=prompt,
                 sampling_params=_resolve_sampling(
                     req, model_sampling, default_max_tokens=default_max_tokens,
-                    timings_per_token=timings_pt,
+                    timings_per_token=timings_pt, state=state,
                 ),
             )
         )
@@ -625,19 +672,24 @@ def _resolve_sampling(
     model_sampling: dict[str, Any],
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     timings_per_token: bool = False,
+    state: Any = None,
 ) -> SamplingParams:
-    return resolve_sampling(
-        temperature=req.temperature,
-        top_k=req.top_k,
-        top_p=req.top_p,
-        max_tokens=req.max_tokens,
-        ignore_eos=req.ignore_eos,
-        model_sampling=model_sampling,
-        stop=req.stop,
-        default_max_tokens=default_max_tokens,
-        presence_penalty=req.presence_penalty,
-        frequency_penalty=req.frequency_penalty,
-        timings_per_token=timings_per_token,
+    return _with_lora(
+        req,
+        resolve_sampling(
+            temperature=req.temperature,
+            top_k=req.top_k,
+            top_p=req.top_p,
+            max_tokens=req.max_tokens,
+            ignore_eos=req.ignore_eos,
+            model_sampling=model_sampling,
+            stop=req.stop,
+            default_max_tokens=default_max_tokens,
+            presence_penalty=req.presence_penalty,
+            frequency_penalty=req.frequency_penalty,
+            timings_per_token=timings_per_token,
+        ),
+        state,
     )
 
 

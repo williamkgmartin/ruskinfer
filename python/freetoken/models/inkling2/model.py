@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import math
@@ -39,8 +40,8 @@ class Inkling2MessageGates(BaseOP):
         self.up = torch.empty(num, 2 * H, args.gate_rank)
 
     def forward(self, x: torch.Tensor, m: torch.Tensor, norm_weight: torch.Tensor, norm_eps: float) -> torch.Tensor:
-        """``x`` / ``m`` ``[num, T, H]``; the gated rows, RMS-normalized with ``norm_weight`` ``[num, H]``, in bf16."""
-        z = torch.bmm(gate_inputs(x, m, self.eps), self.down.transpose(1, 2))
+        """``x`` / ``m`` ``[num, T, H]``; the gated rows, RMS-normalized with ``norm_weight`` ``[num, H]``, in compute dtype."""
+        z = torch.bmm(gate_inputs(x, m, self.eps, out_dtype=self.down.dtype), self.down.transpose(1, 2))
         forget_gain = torch.bmm(z, self.up.transpose(1, 2), out_dtype=torch.float32)
         return gate_combine(forget_gain, x, m, norm_weight=norm_weight, norm_eps=norm_eps, out_dtype=self.down.dtype)
 
@@ -52,7 +53,7 @@ class Inkling2MessageGates(BaseOP):
         out = self.down.new_empty((G, T, H))
         for g in range(G):
             xg, mg = x(g), m(g)
-            z = torch.bmm(gate_inputs(xg, mg, self.eps), self.down[g : g + 1].transpose(1, 2))
+            z = torch.bmm(gate_inputs(xg, mg, self.eps, out_dtype=self.down.dtype), self.down[g : g + 1].transpose(1, 2))
             forget_gain = torch.bmm(z, self.up[g : g + 1].transpose(1, 2), out_dtype=torch.float32)
             del z
             gate_combine(forget_gain, xg, mg, norm_weight=norm_weight[g : g + 1], norm_eps=norm_eps, out=out[g : g + 1])
@@ -136,7 +137,7 @@ class Inkling2DecoderLayer(BaseOP):
         self.mlp_norm = torch.empty(1, H)
         self.attn_conv = torch.empty(H, args.conv_kernel, dtype=torch.float32)
         self.mlp_conv = torch.empty(H, args.conv_kernel, dtype=torch.float32)
-        self.self_attn = Inkling2Attention(args, layer_id, prefix=f"{prefix}.self_attn")
+        self.self_attn = Inkling2Attention(args, layer_id, quant_config=config.quant, prefix=f"{prefix}.self_attn")
         self.mlp = Inkling2MoE(config, args, layer_id, prefix=f"{prefix}.mlp")
         if self.is_loop:
             self.attn_gates = Inkling2MessageGates(args, 3)
@@ -196,7 +197,7 @@ class Inkling2Model(BaseOP):
         args: Inkling2Args = config.inkling2_args
         self.args = args
         H = args.hidden_size
-        self.embed_tokens = VocabParallelEmbedding(num_embeddings=args.vocab_size, embedding_dim=H, prefix=f"{prefix}.embed_tokens")
+        self.embed_tokens = VocabParallelEmbedding(num_embeddings=args.vocab_size, embedding_dim=H, quant_config=config.quant, prefix=f"{prefix}.embed_tokens")
         self.embed_norm = RMSNorm(H, args.rms_norm_eps)
         self._normed_embedding = _NormedEmbedding(self.embed_tokens, self.embed_norm)
         self.layers = OPList([Inkling2DecoderLayer(config, args, i, prefix=f"{prefix}.layers.{i}") for i in range(args.num_layers)])
@@ -224,7 +225,8 @@ class Inkling2Model(BaseOP):
         batch = get_global_ctx().batch
         x = embed_input_ids(self._normed_embedding, input_ids, batch)
         # the attention-residual sources: [embedding, prelude out, loop block, loop out]
-        blocks = torch.empty((x.shape[0], 4, x.shape[1]), dtype=x.dtype, device=x.device)
+        max_blocks = max(4, (args.num_layers + args.block_size - 1) // args.block_size + 1)
+        blocks = torch.empty((x.shape[0], max_blocks, x.shape[1]), dtype=x.dtype, device=x.device)
         x, nb = self._run(range(args.loop_start), x, blocks, 0, 0, None)
         pre_x, pre_nb = x, nb
         loop = range(args.loop_start, args.loop_end)
@@ -259,7 +261,7 @@ class Inkling2LoopForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig):
         self.model = Inkling2Model(config)
         args: Inkling2Args = config.inkling2_args
-        self.lm_head = ParallelLMHead(num_embeddings=args.unpadded_vocab_size, embedding_dim=args.hidden_size, prefix="lm_head")
+        self.lm_head = ParallelLMHead(num_embeddings=args.unpadded_vocab_size, embedding_dim=args.hidden_size, quant_config=config.quant, prefix="lm_head")
         self._softcap = args.final_logit_softcap
         super().__init__()
 

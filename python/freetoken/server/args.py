@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import argparse
@@ -1032,6 +1033,21 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--lora",
+        action="append",
+        default=[],
+        dest="lora_paths",
+        help="GGUF LoRA adapter path or 'name=path' (repeatable; route via OpenAI model name or 'lora' field).",
+    )
+
+    parser.add_argument(
+        "--lora-init-without-apply",
+        action="store_true",
+        default=ServerArgs.lora_init_without_apply,
+        help="Load --lora adapters without applying them by default; requests opt in via '\"lora\": [{\"id\": 0, \"scale\": 1.0}]'.",
+    )
+
+    parser.add_argument(
         "--cors-origins",
         type=str,
         default=ServerArgs.cors_origins,
@@ -1141,6 +1157,7 @@ def parse_args(
     # hybrid configs (e.g. Qwen3.5-MoE) keep it under ``text_config`` and use the newer
     # ``dtype`` key rather than top-level ``torch_dtype``, so check both; default bf16.
     if (dtype_str := kwargs["dtype"]) in ("auto", None):
+        from freetoken.kernel.backend import device_capability
         from freetoken.utils import cached_load_hf_config
 
         cfg = cached_load_hf_config(kwargs["model_path"]).to_dict()
@@ -1149,6 +1166,8 @@ def parse_args(
             cfg.get("torch_dtype") or cfg.get("dtype")
             or text_cfg.get("torch_dtype") or text_cfg.get("dtype") or "bfloat16"
         )
+        if dtype_str == "bfloat16" and torch.cuda.is_available() and device_capability() < (8, 0):
+            dtype_str = "float16"
 
     DTYPE_MAP = {
         "float16": torch.float16,
@@ -1172,6 +1191,24 @@ def parse_args(
         image_max_tokens=image_max_tokens,
         processor_kwargs=kwargs.pop("mm_processor_kwargs") or {},
     )
+    parsed_paths = []
+    parsed_names = []
+    for raw_spec in kwargs["lora_paths"]:
+        if "=" in raw_spec and not os.path.exists(os.path.expanduser(raw_spec)):
+            name, path = raw_spec.split("=", 1)
+            name = name.strip()
+        else:
+            path = raw_spec
+            p_obj = os.path.abspath(os.path.expanduser(path))
+            stem = os.path.splitext(os.path.basename(p_obj))[0]
+            if stem in ("adapter", "adapter_sparse") and os.path.basename(os.path.dirname(p_obj)):
+                name = os.path.basename(os.path.dirname(p_obj))
+            else:
+                name = stem
+        parsed_paths.append(os.path.abspath(os.path.expanduser(path)))
+        parsed_names.append(name)
+    kwargs["lora_paths"] = tuple(parsed_paths)
+    kwargs["lora_names"] = tuple(parsed_names)
     kwargs["hf_overrides"] = kwargs["hf_overrides"] or {}
     result = ServerArgs(**kwargs)
     logger.info(f"Parsed arguments:\n{result}")

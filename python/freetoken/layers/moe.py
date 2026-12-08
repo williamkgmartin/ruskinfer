@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 import os
 from typing import TYPE_CHECKING, Iterator, Tuple
 
@@ -114,10 +115,17 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
-        return self.quant_method.apply(
-            hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self),
-            layer=self, is_prefill=get_global_ctx().batch.is_prefill,
-        )
+        has_el = self.__dict__.get("_expert_lora") is not None
+        if has_el:
+            self._cur_expert_ids = topk_ids
+        try:
+            return self.quant_method.apply(
+                hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self),
+                layer=self, is_prefill=get_global_ctx().batch.is_prefill,
+            )
+        finally:
+            if has_el:
+                self._cur_expert_ids = None
 
     def routed_forward(
         self,
@@ -259,16 +267,24 @@ class OffloadMoELayer(MoELayer):
             slot_row = self.offload_cache.slot_for_id[self.layer_id]
             bias = _MOE_CACHE_BIAS
             prune_w = _MOE_MISS_PRUNE_W
-        topk_weights, topk_ids = fused_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=self.top_k,
-            renormalize=self.renormalize,
-            slot_row=slot_row,
-            cache_bias=bias,
-            miss_prune_w=prune_w,
-            miss_prune_min_k=_MOE_MISS_PRUNE_MIN_K,
-        )
+        if slot_row is not None:
+            topk_weights, topk_ids = fused_topk(
+                hidden_states=hidden_states,
+                gating_output=router_logits,
+                topk=self.top_k,
+                renormalize=self.renormalize,
+                slot_row=slot_row,
+                cache_bias=bias,
+                miss_prune_w=prune_w,
+                miss_prune_min_k=_MOE_MISS_PRUNE_MIN_K,
+            )
+        else:
+            topk_weights, topk_ids = fused_topk(
+                hidden_states=hidden_states,
+                gating_output=router_logits,
+                topk=self.top_k,
+                renormalize=self.renormalize,
+            )
         return self._decode_routed(hidden_states, topk_weights, topk_ids)
 
     def prefill_forward(
@@ -310,24 +326,41 @@ class OffloadMoELayer(MoELayer):
         ids), so no ``ensure_experts``/``copy_missing`` here."""
         cache = self.offload_cache
         assert cache is not None
+        has_el = self.__dict__.get("_expert_lora") is not None
         if cache.is_cpu_layer(self.layer_id):
+            if has_el:
+                raise NotImplementedError(
+                    f"Layer {self.layer_id} has routed-expert LoRA, which requires GPU offload decode (--moe-strategy offload)"
+                )
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
-        if cache.decode_target == "hybrid":
+        if cache.decode_target == "hybrid" and not has_el:
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+        orig_ids = topk_ids.clone() if has_el else None
+        if _MOE_MISS_PRUNE_W > 0.0:
+            # flashlib.lru_ensure requires non-negative expert ids; map pruned routes (-1, weight=0)
+            # onto an already-active route from the same row so no extra misses/copies are triggered.
+            fallback = topk_ids[:, :1].clamp_min(0)
+            topk_ids.copy_(torch.where(topk_ids >= 0, topk_ids, fallback))
         cache.ensure_experts(self.layer_id, topk_ids)
         cache.copy_missing()
-        return self._expert_gemm(
-            cache,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            views=cache.pool_bank_views(self.layer_id),
-            n=None,
-            alphas=cache.alphas_for_slots(self.layer_id),
-            is_prefill=False,
-        )
+        if has_el:
+            self._cur_expert_ids = orig_ids
+        try:
+            return self._expert_gemm(
+                cache,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                views=cache.pool_bank_views(self.layer_id),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=False,
+            )
+        finally:
+            if has_el:
+                self._cur_expert_ids = None
 
     def _decode_hybrid(
         self,
@@ -389,53 +422,75 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        has_el = self.__dict__.get("_expert_lora") is not None
         if (
             _SPARSE_PREFILL_MAX_TOKENS > 0
             and hidden_states.shape[0] <= _SPARSE_PREFILL_MAX_TOKENS
+            and topk_ids.is_cuda
+            and cache.device.type == "cuda"
             and cache.decode_target in ("gpu", "hybrid")
             and not cache._unpinned_layers
             and min(cache.pool_sizes) >= self.num_experts
             and topk_ids.numel() <= cache.evict_slots.numel()
         ):
+            orig_ids = topk_ids.clone() if has_el else None
             cache.ensure_experts(self.layer_id, topk_ids)
             cache.copy_missing()
-            return self._expert_gemm(
-                cache,
-                hidden_states,
-                topk_weights,
-                topk_ids,
-                views=cache.pool_bank_views(self.layer_id),
-                n=None,
-                alphas=cache.alphas_for_slots(self.layer_id),
-                is_prefill=True,
-            )
+            if has_el:
+                self._cur_expert_ids = orig_ids
+            try:
+                return self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    views=cache.pool_bank_views(self.layer_id),
+                    n=None,
+                    alphas=cache.alphas_for_slots(self.layer_id),
+                    is_prefill=True,
+                )
+            finally:
+                if has_el:
+                    self._cur_expert_ids = None
         step = cache.prefill_step(self.layer_id)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache, step)
+            if has_el:
+                self._cur_expert_ids = topk_ids
+            try:
+                out = self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    views=views,
+                    n=self.num_experts,
+                    alphas=cache.alphas_for_layer(self.layer_id),
+                    is_prefill=True,
+                )
+            finally:
+                if has_el:
+                    self._cur_expert_ids = None
+            cache.release_prefill_layer(self.layer_id, step)
+            return out
+        cache.materialize_layer(self.layer_id)
+        cache.copy_missing()
+        if has_el:
+            self._cur_expert_ids = topk_ids
+        try:
             out = self._expert_gemm(
                 cache,
                 hidden_states,
                 topk_weights,
                 topk_ids,
-                views=views,
+                views=cache.stage_views(self.layer_id, 0),
                 n=self.num_experts,
                 alphas=cache.alphas_for_layer(self.layer_id),
                 is_prefill=True,
             )
-            cache.release_prefill_layer(self.layer_id, step)
-            return out
-        cache.materialize_layer(self.layer_id)
-        cache.copy_missing()
-        out = self._expert_gemm(
-            cache,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            views=cache.stage_views(self.layer_id, 0),
-            n=self.num_experts,
-            alphas=cache.alphas_for_layer(self.layer_id),
-            is_prefill=True,
-        )
+        finally:
+            if has_el:
+                self._cur_expert_ids = None
         cache.release_prefill_layer(self.layer_id, step)
         return out
 

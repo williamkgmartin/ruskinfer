@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import math
@@ -32,7 +33,7 @@ class Inkling2Attention(BaseOP):
     on global layers, the projection of its per-token convolution taps.
     """
 
-    def __init__(self, args: Inkling2Args, layer_id: int, *, prefix: str):
+    def __init__(self, args: Inkling2Args, layer_id: int, *, quant_config=None, prefix: str):
         self.layer_id = layer_id
         self.is_swa = args.is_swa(layer_id)
         self.args = args
@@ -49,11 +50,11 @@ class Inkling2Attention(BaseOP):
         self._rel_off = qo
         self._gate_off = qo + self.num_heads * self.d_rel
         self._sink_off = self._gate_off + qo
-        self.q_side = LinearColParallelMerged(H, [qo, self.num_heads * self.d_rel, qo, self.num_heads], has_bias=False, prefix=f"{prefix}.q_side")
+        self.q_side = LinearColParallelMerged(H, [qo, self.num_heads * self.d_rel, qo, self.num_heads], has_bias=False, quant_config=quant_config, prefix=f"{prefix}.q_side")
         dyn = [] if self.is_swa else [self.num_kv_heads * self.taps]
-        self.k_side = LinearColParallelMerged(H, [kv, *dyn], has_bias=False, prefix=f"{prefix}.k_side")
-        self.v_side = LinearColParallelMerged(H, [kv, *dyn], has_bias=False, prefix=f"{prefix}.v_side")
-        self.o_proj = LinearReplicated(qo, H, has_bias=False, prefix=f"{prefix}.o_proj")
+        self.k_side = LinearColParallelMerged(H, [kv, *dyn], has_bias=False, quant_config=quant_config, prefix=f"{prefix}.k_side")
+        self.v_side = LinearColParallelMerged(H, [kv, *dyn], has_bias=False, quant_config=quant_config, prefix=f"{prefix}.v_side")
+        self.o_proj = LinearReplicated(qo, H, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.o_proj")
         # [channels, taps] fp32 indexed by backward lag (lag 0 = the current row)
         self.k_conv = torch.empty(kv, self.taps, dtype=torch.float32)
         self.v_conv = torch.empty(kv, self.taps, dtype=torch.float32)

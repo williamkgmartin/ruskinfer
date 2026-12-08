@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Inkling 2 Mini (``inkling2_loop``) hyperparameters.
 
 A 24-layer MoE decoder whose middle layers ``[loop_start, loop_end)`` run ``num_passes``
@@ -287,15 +288,18 @@ def conv_state_widths(args: Inkling2Args) -> dict[str, int]:
 
 
 def conv_state_spec(args: Inkling2Args) -> WindowStateSpec:
-    """Each visit's convolution inputs per token (bf16 projections, so bf16 is exact), one pool
+    """Each visit's convolution inputs per token (16-bit projections, exact in compute dtype), one pool
     layer per visit; a token reads those of the ``K - 1`` tokens before it. A sequence starts from
     zeros."""
+    from freetoken.kernel.backend import device_capability
+
+    dt = torch.float16 if (torch.cuda.is_available() and device_capability() < (8, 0)) else torch.bfloat16
     return WindowStateSpec(
         name=CONV_STATE,
         shape=(sum(conv_state_widths(args).values()),),
         layer_ids=tuple(range(args.num_visits)),
         window=args.conv_kernel - 1,
-        dtype=torch.bfloat16,
+        dtype=dt,
     )
 
 

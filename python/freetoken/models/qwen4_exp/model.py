@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Qwen3.8-Flash-Next decoder stack (text-only).
 
 The residual state is ``R [T, hc_count*hidden]`` end to end: the embedding is repeated over the
@@ -204,6 +205,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 max_graph_rows=engine_config.max_running_req * rows if rows > 1 else max(256, engine_config.cuda_graph_max_bs or 0),
                 # an eager decode or verify step stages max_running_req * rows tokens, which can exceed a prefill chunk
                 max_eager_tokens=max(engine_config.max_extend_tokens, engine_config.max_running_req * rows),
+                dtype=engine_config.dtype,
             )
             self._ple_table = disk_table
             for ple in ple_layers:
@@ -218,7 +220,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
         self._ple_table = table  # owns the pinned HostBank; keep it alive
         for ple in ple_layers:
             ple.ple_embedding.attach_table(
-                PinnedUVATable(table.bank.tensor, float(table.weight_scale))
+                PinnedUVATable(table.bank.tensor, float(table.weight_scale), dtype=engine_config.dtype)
             )
         return table.bank.nbytes
 

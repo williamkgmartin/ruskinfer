@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import importlib
@@ -561,6 +562,19 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_roots=(("model", "model.llm"),),
         mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
+    ),
+    "Inkling2LoopGGUFForCausalLM": ModelSpec(
+        "freetoken.models.inkling2",
+        "Inkling2LoopForCausalLM",
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
+        checkpoint_roots=(("model", "model.llm"),),
+        packed_modules_mapping=(
+            ("q_side", ("q_proj", "rel_proj", "gate_proj", "sink_proj")),
+            ("k_side", ("k_proj", "k_conv_proj")),
+            ("v_side", ("v_proj", "v_conv_proj")),
+        )
+        + _EXPERTS_PACKED,
     ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower

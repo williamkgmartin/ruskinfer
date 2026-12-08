@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 from typing import List
@@ -48,7 +49,12 @@ class _LinearTPImpl(BaseOP):
         self.quant_method.finalize(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.quant_method.apply(self, x)
+        y = self.quant_method.apply(self, x)
+        if self.__dict__.get("_lora") is not None:
+            from freetoken.lora import apply
+
+            y = apply(self, x, y)
+        return y
 
 
 class LinearReplicated(_LinearTPImpl):
@@ -151,6 +157,10 @@ class LinearOProj(_LinearTPImpl):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x)
+        if self.__dict__.get("_lora") is not None:
+            from freetoken.lora import apply
+
+            y = apply(self, x, y)
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y
@@ -178,6 +188,10 @@ class LinearRowParallel(_LinearTPImpl):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x)
+        if self.__dict__.get("_lora") is not None:
+            from freetoken.lora import apply
+
+            y = apply(self, x, y)
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y

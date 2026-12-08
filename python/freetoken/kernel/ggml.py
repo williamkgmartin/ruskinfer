@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """llama.cpp's ggml-cuda kernels (vendored under ``csrc/ggml``) as a tvm-ffi module: prebuilt in the kernel cache, else compiled on first use.
 
 Weights stay in their packed ggml blocks. ``mul_mat`` / ``mul_mat_id`` pick MMVQ or MMQ the way llama.cpp's mul_mat / mul_mat_id do.
@@ -31,8 +32,12 @@ def load_module(build_directory: str | None = None) -> Module:
     if _is_rocm():
         flags = ["-ffast-math", "-DGGML_USE_HIP"]
     else:
-        # a multi-arch kernel-cache build is ~6x smaller with compressed SASS
-        flags = ["-use_fast_math", "--extended-lambda", "--compress-mode=size"]
+        from ._toolchain import _nvcc_path, nvcc_release
+        rel = nvcc_release(_nvcc_path()) if _nvcc_path() else None
+        # a multi-arch kernel-cache build is ~6x smaller with compressed SASS (requires nvcc >= 12.8)
+        flags = ["-use_fast_math", "--extended-lambda"]
+        if rel is None or rel >= (12, 8):
+            flags.append("--compress-mode=size")
     return load_aot(
         "ggml",
         cuda_files=[str(s) for s in sources],

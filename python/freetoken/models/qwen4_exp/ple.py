@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Per-Layer Embedding (PLE) for Qwen3.8-Flash-Next: hashed n-gram features injected at layer 1.
 
 HF reference: ``Qwen4ExpTextNGramEmbedding`` (modeling_qwen4_exp.py:1018) and
@@ -137,6 +138,7 @@ class PinnedUVATable:
         *,
         device: torch.device | None = None,
         prefetch: bool = True,
+        dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         assert weight.device.type == "cpu" and weight.is_contiguous()
         assert weight.dtype in (torch.float8_e4m3fn, torch.bfloat16), weight.dtype
@@ -145,7 +147,7 @@ class PinnedUVATable:
         self.weight = weight
         self.scale = float(scale)
         self.num_rows, self.head_dim = weight.shape
-        self.dtype = torch.bfloat16
+        self.dtype = dtype
         self._is_fp8 = weight.dtype == torch.float8_e4m3fn
         self._device = device or torch.device("cuda", torch.cuda.current_device())
         # WDDM maps registered host memory at a different device address; on Linux/UVA this is data_ptr

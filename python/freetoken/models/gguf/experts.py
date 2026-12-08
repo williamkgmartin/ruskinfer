@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Routed-expert banks straight from a GGUF's ``blk.N.ffn_{gate,up,down}_exps`` tensors, in their packed ggml rows: pinned host banks for the offload cache, or device banks for resident experts.
 
 Each layer keeps its own ggml types, so each layer gets its own bank shapes: ``gate_up`` [E, 2I, row_bytes] (expert e's gate rows, then its up rows) and ``down`` [E, H, row_bytes]; a layer whose gate_up and down are both float (BF16 / F16 / F32) loads and runs bf16 ([E, 2I, H] and [E, H, I], the fused MoE's dtype), while a mixed float/quant layer keeps the float half in the file's own dtype, as main does.
@@ -160,11 +161,12 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                     step = (experts + workers - 1) // workers
 
                     def _copy_chunk(e0: int, e1: int) -> None:
-                        col = 0
-                        for r in rows:
-                            banks["gate_up"][e0:e1, col : col + r.shape[1]].copy_(r[e0:e1])
-                            col += r.shape[1]
-                        banks["down"][e0:e1].copy_(d[e0:e1])
+                        with torch.inference_mode():
+                            col = 0
+                            for r in rows:
+                                banks["gate_up"][e0:e1, col : col + r.shape[1]].copy_(r[e0:e1])
+                                col += r.shape[1]
+                            banks["down"][e0:e1].copy_(d[e0:e1])
 
                     futures = [
                         copy_pool.submit(_copy_chunk, e0, min(e0 + step, experts))

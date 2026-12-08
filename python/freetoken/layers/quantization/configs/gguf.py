@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """GGUF: every tensor carries its own ggml type, read from the file's tensor table."""
 
 from __future__ import annotations
@@ -61,6 +62,12 @@ class GGUFConfig(QuantConfig):
             return self._schemes[prefix]
         names = self.name_map.to_checkpoint(prefix)
         tensors = [() if self.unquantized(n) else self._part_tensors(n) for n in names]
+        # Drop optional parts absent on a given layer (e.g. Inkling 2 SWA layers have no k_conv_proj/v_conv_proj).
+        if len(names) > 1:
+            present = [(n, ts) for n, ts in zip(names, tensors) if ts or self.unquantized(n)]
+            if present:
+                names = [n for n, _ in present]
+                tensors = [ts for _, ts in present]
         parts = [tuple(self.tensor_types[key] for key in ts) for ts in tensors]
         quantized = [any(is_quantized(t) for t in p) for p in parts]
         if not any(quantized):

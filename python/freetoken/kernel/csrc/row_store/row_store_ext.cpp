@@ -1,3 +1,4 @@
+// Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 // Disk-backed row store: fixed-width rows read straight from checkpoint shard tensors
 // through an extent table (row i of extent e at extent_base[e] + i * row_stride).
 // Engine-thread only, no locks. Duplicate rows in one fill dedup into ONE batched read

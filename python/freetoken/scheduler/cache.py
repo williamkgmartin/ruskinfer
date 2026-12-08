@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
 import os
@@ -101,6 +102,7 @@ class CacheManager:
         # radix_lookahead keys position i by (t_i, t_{i+1}), so a hit also matches the token after it and a draft whose KV slot i depends on t_{i+1} (MTP) never reuses a slot written for a different next token
         assert not (radix_lookahead and self.is_swa), "the SWA radix cache keeps token keys"
         self.radix_lookahead = radix_lookahead
+        self._lora_tags: dict[tuple, int] = {}
 
     # ----- capability hooks (defaults; plugged-in pools may narrow them) -----
     supports_runtime_rebuild = True
@@ -139,7 +141,8 @@ class CacheManager:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
         limit = input_len - 1 if max_len is None else max(0, min(input_len - 1, max_len))
-        ids = self._keys(req.input_ids, limit)
+        lora = getattr(getattr(req, "sampling_params", None), "lora", ()) or ()
+        ids = self._keys(req.input_ids, limit, lora=lora)
         if self.is_swa:
             from freetoken.kvcache.swa_radix_cache import SWACacheHandle
             m = self.prefix_cache.match_prefix(ids)
@@ -409,7 +412,8 @@ class CacheManager:
         #                                           We should free it if the request has finished.
         page_indices = self.page_table[req.table_idx, : req.cached_len]
         old_handle = req.cache_handle
-        insert_ids = self._keys(req.input_ids, req.cached_len)
+        lora = getattr(getattr(req, "sampling_params", None), "lora", ()) or ()
+        insert_ids = self._keys(req.input_ids, req.cached_len, lora=lora)
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices[: len(insert_ids)])
         # unlock until all operations on handle is done
         self.unlock(old_handle)
@@ -459,12 +463,13 @@ class CacheManager:
             # _free_req_slots so nothing double-frees.
             free_upto = old_handle.cached_len
             L = req.mamba_last_track_seqlen
+            lora = getattr(getattr(req, "sampling_params", None), "lora", ()) or ()
             if (
                 L is not None
                 and 0 < L <= req.cached_len
                 and align_down(L, self.page_size) == L
                 and req.mamba_ping_pong is not None
-                and len(keys := self._keys(req.input_ids, L)) == L
+                and len(keys := self._keys(req.input_ids, L, lora=lora)) == L
             ):
                 frozen_idx = 1 - req.mamba_next_track_idx
                 frozen = req.mamba_ping_pong[frozen_idx]
@@ -480,7 +485,8 @@ class CacheManager:
             # remain as reuse points).
             insert_len = align_down(req.cached_len, self.page_size)
             keep_live = False
-            keys = self._keys(req.input_ids, insert_len)
+            lora = getattr(getattr(req, "sampling_params", None), "lora", ()) or ()
+            keys = self._keys(req.input_ids, insert_len, lora=lora)
             if insert_len == req.cached_len and insert_len > 0 and len(keys) == insert_len:
                 prefix_len, mamba_exist = self.prefix_cache.insert(keys, page_indices[:insert_len], req.linear_slot_idx)
                 self.unlock(old_handle)
@@ -496,7 +502,8 @@ class CacheManager:
         L = req.mamba_last_track_seqlen
         if L is None:
             return  # no ×64 boundary crossed this chunk; req keeps its pages (committed later)
-        keys = self._keys(req.input_ids, L)
+        lora = getattr(getattr(req, "sampling_params", None), "lora", ()) or ()
+        keys = self._keys(req.input_ids, L, lora=lora)
         if align_down(L, self.page_size) != L or len(keys) != L:
             # page_size>1, or a lookahead key short of the token after L: insert would attach a
             # state that encodes L tokens to a SHORTER node -- a future hit would COW-restore an
@@ -537,25 +544,18 @@ class CacheManager:
         page_indices = self.page_table[req.table_idx, : req.cached_len]
 
         insert_len = align_down(req.cached_len, self.page_size)
+        lora = getattr(getattr(req, "sampling_params", None), "lora", ()) or ()
         # with window states, the insert takes the request's live spans per tier (see _settle_windows)
         live = self._settle_windows(req, insert_len, old_handle.cached_len) if len(self.windows) > 1 else None
         if not finished and self.prefix_cache.has_locked_tombstone(
-                req.input_ids[:insert_len], old_handle.cached_len, live=live):
+                self._keys(req.input_ids, insert_len, lora=lora), old_handle.cached_len, live=live):
             # insert would free our copy of a tombstone another request still locks, and the
             # windowed re-match may stop before it (#204). Keep the pages; commit at finish.
             return
         freed = page_indices[:0]
         if insert_len > 0:
-            # insert reconciles tombstones (revives the in-window ones by ADOPTING the request's
-            # live-swa slots into node.value) and returns every full slot to reclaim: the displaced
-            # old tree slots + the request's non-adopted dups. swa_evicted_seqlen is the request's
-            # own extend/decode free frontier: insert must tombstone [.., swa_evicted_seqlen) rather
-            # than adopt those (now-sentinel) swa slots. This holds for BOTH finished and unfinished
-            # commits -- the extend driver frees out-of-window swa during chunked prefill too, so an
-            # unfinished chunk's frontier is already > 0 and must be honored (else insert adopts
-            # sentinel slots -> the request's later SWA gathers read slot 0 -> corruption).
             _, freed = self.prefix_cache.insert(
-                req.input_ids[:insert_len], page_indices[:insert_len],
+                self._keys(req.input_ids, insert_len, lora=lora), page_indices[:insert_len],
                 swa_evicted_seqlen=req.swa_evicted_seqlen,
                 update_kv_after_len=old_handle.cached_len, live=live)
         self.unlock(old_handle)
@@ -585,20 +585,14 @@ class CacheManager:
                 )
                 if keep_from > 0:
                     self._free_swa(
-                        self.prefix_cache.trim_head_swa(req.input_ids[:prompt_len], keep_from))
-                self.prefix_cache.match_prefix(req.input_ids[:prompt_len])
+                        self.prefix_cache.trim_head_swa(self._keys(req.input_ids, prompt_len, lora=lora), keep_from))
+                self.prefix_cache.match_prefix(self._keys(req.input_ids, prompt_len, lora=lora))
         else:
-            # inc_lock is node-granular, and the suffix insert just made this chunk's whole
-            # extend one node: locking it would pin the entire chunk's swa for all of decode,
-            # though the request reads only its trailing window from here on. Force a node
-            # boundary a window back (match_prefix splits) so the lock lands on that window
-            # alone. The head stays live and unlocked -- still reusable while the pool is
-            # roomy, evictable the moment it is not.
             keep_from = align_down(
                 max(insert_len - self.sliding_window_size - _SWA_RETAIN_GAP, 0), self.page_size)
             if keep_from > 0:
-                self.prefix_cache.match_prefix(req.input_ids[:keep_from])
-            m = self.prefix_cache.match_prefix(req.input_ids[:insert_len])
+                self.prefix_cache.match_prefix(self._keys(req.input_ids, keep_from, lora=lora))
+            m = self.prefix_cache.match_prefix(self._keys(req.input_ids, insert_len, lora=lora))
             # Re-point the page table to the tree's live slots for the committed region. Any dup
             # slots insert reclaimed had their full->swa mapping reset to the 0 sentinel; unlike the
             # full pool (KV survives in place until realloc), a stale swa mapping would make the
@@ -770,13 +764,28 @@ class CacheManager:
         if len(indices) > 0:
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
 
-    def _keys(self, ids: torch.Tensor, n: int) -> torch.Tensor:
-        """Radix keys of the first ``n`` positions of ``ids``; with radix_lookahead, fewer when the token after them is not known yet."""
+    def _keys(self, ids: torch.Tensor, n: int, lora: tuple = ()) -> torch.Tensor:
+        """Radix keys of the first ``n`` positions of ``ids``.
+
+        When LoRA is active, position 0 is tagged with a negative int64 discriminator derived from
+        the canonical ``lora`` tuple so different adapters (or base vs. adapter) never share KV
+        prefix nodes, while repeated turns with the same adapter get full radix prefix caching.
+        """
         if not self.radix_lookahead:
-            return ids[:n]
-        m = max(0, min(n, len(ids) - 1))
-        # ids stay below 2^31 (multimodal pseudo ids included), so a pair packs into one int64
-        return (ids[:m].to(torch.int64) << 31) | ids[1 : m + 1].to(torch.int64)
+            k = ids[:n]
+        else:
+            m = max(0, min(n, len(ids) - 1))
+            # ids stay below 2^31 (multimodal pseudo ids included), so a pair packs into one int64
+            k = (ids[:m].to(torch.int64) << 31) | ids[1 : m + 1].to(torch.int64)
+        from freetoken import lora as _lora
+        if _lora.STATE is not None or lora:
+            k = k.to(torch.int64)
+            if lora and len(k) > 0:
+                lora_key = tuple((int(pair[0]), float(pair[1])) for pair in lora)
+                tag = self._lora_tags.setdefault(lora_key, len(self._lora_tags) + 1)
+                k = k.clone()
+                k[0] = -(1 + (((tag * 0x9E3779B97F4A7C15) ^ int(k[0].item())) & ((1 << 62) - 1)))
+        return k
 
     def rollback_tail(self, req: Req, keep_len: int, drop_len: int) -> None:
         """Free the slots allocated for positions [keep_len, drop_len), rounded out to whole pages as allocate_paged allocates them.

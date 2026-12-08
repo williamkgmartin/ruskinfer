@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """GGUF experts: packed ggml rows in two banks (gate|up and down), multiplied by llama.cpp's mul_mat_id kernels; float experts run on the bf16 fused MoE."""
 
 from __future__ import annotations
@@ -131,46 +132,68 @@ class GgmlMoEKernel(MoEKernel):
             # the bf16 kernels read every route's slot: an inactive one reads slot 0 and gets weight 0
             return float_mul_mat_id(w, a, ids.clamp_min(0), topk_weights, config)
 
-        # llama.cpp's build_moe_ffn: each NVFP4 GEMM result times the expert's weight_scale_2 (before
-        # its bias), gate and up before the glu, down before the routing weight
+        # llama.cpp's build_moe_ffn: each quantized GEMM result times the expert's weight_scale_2 (before
+        # its bias), gate and up before the glu, down before the routing weight (layers without .scale hold 1.0)
         scales = view.tensors.get("global")
-        gate_up_scales = scales if scales is not None and gate_up_type == NVFP4 else None
-        down_scales = scales if scales is not None and down_type == NVFP4 else None
+        gate_up_scales = scales if scales is not None and is_quantized(gate_up_type) else None
+        down_scales = scales if scales is not None and is_quantized(down_type) else None
         # the per-expert biases (gpt-oss) add around the gated activation, as in llama.cpp's build_moe_ffn;
         # the view indexes them by slot id on the decode path and by expert id on prefill / resident
         gate_up_bias = view.tensors.get("gate_up_bias")
         down_bias = view.tensors.get("down_bias")
+        el = layer.__dict__.get("_expert_lora")
+        orig_ids = layer.__dict__.get("_cur_expert_ids") if el is not None else None
         glu = fused_glu(layer)
+        safe_ids = ids.clamp_min(0)
         small = x.shape[0] <= min(ggml.mmvq_max_tokens(t) for t in (gate_up_type, down_type) if is_quantized(t))
-        if glu is not None and small and is_quantized(gate_up_type) and gate_up_bias is None:
+        if (
+            glu is not None
+            and small
+            and is_quantized(gate_up_type)
+            and gate_up_bias is None
+            and el is None
+            and (gate_up_scales is None or gate_up_type == NVFP4)
+        ):
             gu = (None, None) if gate_up_scales is None else (gate_up_scales[:, 0], gate_up_scales[:, 1])
             inter = ggml.mul_mat_id_glu(gate_up, gate_up_type, x, ids, *glu, *gu)
         else:
             h = mul_mat_id(gate_up, gate_up_type, x)
             t, k, two_i = h.shape
             if gate_up_scales is not None:
-                h.view(t, k, 2, two_i // 2).mul_(gate_up_scales[ids, :2].unsqueeze(-1))
+                h.view(t, k, 2, two_i // 2).mul_(gate_up_scales[safe_ids, :2].unsqueeze(-1))
             if gate_up_bias is not None:
-                h.add_(gate_up_bias[ids])
+                h.add_(gate_up_bias[safe_ids])
+            if el is not None and orig_ids is not None:
+                from freetoken.lora import apply_expert_gu
+
+                apply_expert_gu(el, x, h, orig_ids, is_prefill=is_prefill)
             inter = torch.empty(t, k, two_i // 2, dtype=h.dtype, device=h.device)
             gated_act_and_mul(layer.activation, h.view(-1, two_i), inter.view(-1, two_i // 2), alpha=float(layer.alpha), limit=limit_or_inf(layer))
             del h  # free the gate_up output before the down GEMM allocates its own
-        if down_scales is not None and x.shape[0] <= ggml.mmvq_max_tokens(down_type):
+        if down_scales is not None and down_type == NVFP4 and x.shape[0] <= ggml.mmvq_max_tokens(down_type):
             y = ggml.mul_mat_id(view.tensors["down"], down_type, inter, ids, scale=down_scales[:, 2], inactive=inactive)
         else:
             y = mul_mat_id(view.tensors["down"], down_type, inter)
-            if down_scales is not None and down_bias is not None:
-                # the bias adds after weight_scale_2, so the scale cannot fold into the routing weights
-                y.mul_(down_scales[ids, 2].unsqueeze(-1))
+            if down_scales is not None and (down_bias is not None or el is not None):
+                # bias and routed-expert LoRA add after weight_scale_2, so scale cannot fold into routing weights
+                y.mul_(down_scales[safe_ids, 2].unsqueeze(-1))
             elif down_scales is not None:
-                topk_weights = topk_weights * down_scales[ids, 2]
+                topk_weights = topk_weights * down_scales[safe_ids, 2]
         if down_bias is not None:
-            y.add_(down_bias[ids])
+            y.add_(down_bias[safe_ids])
+        if el is not None and orig_ids is not None:
+            from freetoken.lora import apply_expert_down
+
+            apply_expert_down(el, inter, y, orig_ids, is_prefill=is_prefill)
         return ggml.moe_weighted_sum(y, topk_weights)
 
     @staticmethod
     def _apply_float(layer, x, topk_weights, topk_ids, view: ExpertView, ggml_type: int, *, is_prefill: bool):
         """Float experts: their bf16 banks through the bf16 fused MoE (the unquantized kernel's path)."""
+        if layer.__dict__.get("_expert_lora") is not None:
+            raise NotImplementedError(
+                f"Layer {layer.layer_id}: routed-expert LoRA is not implemented for unquantized float GGUF experts"
+            )
         from freetoken.moe.fused import fused_experts_decode_impl, fused_experts_impl
 
         gate_up, down = view.tensors["gate_up"], view.tensors["down"]
@@ -197,6 +220,6 @@ class GGUFMoEMethod(MoEMethod):
         # bf16 kernels, which use AVX512-BF16 where the CPU has it (ggml-cpu is built for AVX2 only)
         if float_dtype(gate_up) is not None and float_dtype(down) is not None:
             return "bf16", {}
-        # an NVFP4 layer of a file with weight scales reads the layout's global bank too
-        scaled = self.cfg.scheme.weight.scale is not None and NVFP4 in (gate_up, down)
+        # any quantized layer of a file with weight scales reads the layout's global bank too (1.0 if unscaled)
+        scaled = self.cfg.scheme.weight.scale is not None
         return "gguf_scaled" if scaled else "gguf", {"gate_up_type": gate_up, "down_type": down}

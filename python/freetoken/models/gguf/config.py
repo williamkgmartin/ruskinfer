@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """GGUF config shim: the object the model registry sees for a ``.gguf`` model.
 
 ``cached_load_hf_config`` returns one of these for GGUF paths instead of a HF
@@ -29,6 +30,7 @@ GGUF_ARCH_TO_REGISTRY: dict[str, str] = {
     # glm5-next: the llama.cpp spelling; glm5next: unsloth's first release
     "glm5-next": "Glm5NextGGUFForCausalLM",
     "glm5next": "Glm5NextGGUFForCausalLM",
+    "inkling2_loop": "Inkling2LoopGGUFForCausalLM",
     "llama": "LlamaGGUFForCausalLM",
     "minimax-m2": "MiniMaxM2GGUFForCausalLM",
     "minimax-m3": "MiniMaxM3GGUFForCausalLM",

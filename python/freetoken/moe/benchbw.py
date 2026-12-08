@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """``ft bench bw``: measure host RAM vs PCIe bandwidth and pick the offload-family
 MoE backend for a given model on this machine.
 
@@ -765,10 +766,13 @@ def checkpoint_layer_kinds(model_path: str, device: torch.device) -> dict[tuple,
     from freetoken.engine.engine import meta_offload_layer_methods
     from freetoken.layers import set_rope_device
 
+    from freetoken.kernel.backend import device_capability
+
     if try_get_tp_info() is None:
         set_tp_info(rank=0, size=1)
     tp = try_get_tp_info()
-    cfg = EngineConfig(model_path=model_path, tp_info=DistributedInfo(tp.rank, tp.size), dtype=torch.bfloat16, moe_strategy="hybrid")
+    dt = torch.float16 if (torch.cuda.is_available() and device_capability() < (8, 0)) else torch.bfloat16
+    cfg = EngineConfig(model_path=model_path, tp_info=DistributedInfo(tp.rank, tp.size), dtype=dt, moe_strategy="hybrid")
     if not getattr(cfg.model_config, "is_moe", False):
         raise RuntimeError(f"{model_path} has no MoE layers")
     set_rope_device(device)
