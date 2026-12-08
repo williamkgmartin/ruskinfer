@@ -237,7 +237,7 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if any(tag in marker for tag in ("qwen4_moe", "qwen4_exp", "qwen4exp", "qwen3.8-flash")):
+        if any(tag in marker for tag in ("qwen4_moe", "qwen4moe", "qwen4_exp", "qwen4exp", "qwen3.8-flash")):
             return "qwen3_coder"
         if (
             "qwen3_5" in marker
@@ -286,7 +286,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if any(tag in marker for tag in ("qwen4_moe", "qwen4_exp", "qwen4exp", "qwen3.8-flash")):
+        if any(tag in marker for tag in ("qwen4_moe", "qwen4moe", "qwen4_exp", "qwen4exp", "qwen3.8-flash")):
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"

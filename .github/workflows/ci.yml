@@ -5,21 +5,65 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  syntax-and-planner:
+  cpu-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-      - name: Syntax check ruskin-infer modules
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install CPU test dependencies
         run: |
-          uv venv --python 3.12
-          .venv/bin/python -m py_compile \
-            python/freetoken/ruskin_serve.py \
-            python/freetoken/lora.py \
-            python/freetoken/server/args.py \
-            python/freetoken/server/openai_api.py \
-            python/freetoken/scheduler/cache.py \
-            python/freetoken/engine/config.py
+          uv venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python \
+            torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv/bin/python \
+            "einops>=0.8,<1" \
+            "fastapi>=0.115,<1" \
+            "httpx" \
+            "huggingface_hub>=1.5,<2" \
+            "msgpack>=1.1,<2" \
+            "numpy>=2.0,<3" \
+            "openai>=2.0,<3" \
+            "partial-json-parser>=0.2,<1" \
+            "pillow>=10,<13" \
+            "prompt_toolkit>=3.0,<4" \
+            "pydantic>=2.9,<3" \
+            "pyzmq>=27,<28" \
+            "safetensors>=0.6,<1" \
+            "tqdm>=4.66,<5" \
+            "transformers>=5.18,<6" \
+            "uvicorn>=0.30,<1" \
+            "pytest>=8.0"
+      - name: Syntax check package
+        run: .venv/bin/python -m compileall -q python/freetoken
+      - name: Smoke-test CLI and imports
+        env:
+          PYTHONPATH: python
+        run: |
+          .venv/bin/python -c "import freetoken.ruskin_serve, freetoken.lora"
+          .venv/bin/python -m freetoken.ruskin_serve --help
+      - name: Run CPU test suite
+        env:
+          PYTHONPATH: python
+        run: |
+          .venv/bin/pytest -q -m "not slow and not needs_weights" \
+            tests/test_ruskin_infer.py \
+            tests/daemon \
+            tests/server \
+            tests/scheduler \
+            tests/kvcache/radix \
+            tests/tokenizer \
+            tests/utils
