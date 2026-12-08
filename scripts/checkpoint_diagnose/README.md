@@ -24,7 +24,7 @@ Run everything from the repo root with `PYTHONPATH=python`. Nothing here needs a
 | The checkpoint has | Go to |
 |---|---|
 | `*.gguf` files | `scripts/gguf_check/` (its README), then the GGUF section below |
-| `freetoken_weight.json` (FTW, made by `ft checkpoint`) | diagnose the HF checkpoint it was converted from; FTW repairs are in `docs/ftw-hotfix.md` |
+| `freetoken_weight.json` (FTW, made by `ft checkpoint`) | diagnose the HF checkpoint it was converted from; FTW repairs are handled by `scripts/ftw_hotfix.py` |
 | root `*.safetensors` shards | this directory, from step 2 |
 | only `*.bin` / `*.pt`, or MLX weights | not served: FreeToken reads safetensors and GGUF |
 

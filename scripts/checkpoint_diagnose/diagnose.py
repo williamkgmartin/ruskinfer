@@ -177,7 +177,7 @@ def route(path: str) -> dict | None:
     files = os.listdir(path)
     if "freetoken_weight.json" in files:
         return {"path": path, "status": "skip", "format": "ftw",
-                "hint": "an FTW checkpoint converted by `ft checkpoint`: diagnose its source HF checkpoint; docs/ftw-hotfix.md covers FTW repairs"}
+                "hint": "an FTW checkpoint converted by `ft checkpoint`: diagnose its source HF checkpoint; scripts/ftw_hotfix.py covers FTW repairs"}
     stub = _stub_record(path)
     gguf = any(f.endswith(".gguf") for f in files) or bool(stub and stub.get("gguf"))
     shards = [f for f in files if f.endswith(".safetensors")]

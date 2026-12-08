@@ -233,7 +233,7 @@ always packed into expert banks, which serve the fused and the offload
 strategies alike (DeepSeek-V4 experts serve offload only);
 `--moe-backend` is kept for compatibility. See the FTW caveats in
 [models.md](models.md#notes); FTW files from older builds can be repaired with
-[scripts/ftw_hotfix.py](ftw-hotfix.md) instead of reconverting.
+[scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py) instead of reconverting.
 
 ## ft bench bw
 

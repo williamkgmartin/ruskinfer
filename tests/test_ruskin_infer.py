@@ -636,3 +636,71 @@ def test_ruskin_serve_extra_args_override_defaults():
     q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
     p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--embed-weights", "gpu", "--ple-backend", "ram"])
     assert p.args[-4:] == ["--embed-weights", "gpu", "--ple-backend", "ram"]
+
+
+def test_ruskin_serve_vram_tier_scaling_and_l4_summary():
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    hw24 = ServeHardware("RTX 4090", 24.0, 23.4, 64.0, 56.0)
+    hw80 = ServeHardware("NVIDIA A100-SXM4-80GB", 80.0, 79.0, 128.0, 110.0)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+    ink_elora = ModelSummary("inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=True)
+
+    p8 = plan_serve("/m/q4.gguf", hw8, q4)
+    assert p8.args[p8.args.index("--max-seq-len-override") + 1] == "16640"
+    assert p8.args[p8.args.index("--max-prefill-length") + 1] == "2048"
+
+    # 22 GiB L4 auto-selects hybrid + cache-auto + prefill-hit-d2d for Qwen4-35B
+    p_l4 = plan_serve("/m/q4.gguf", hw_l4, q4, lora_paths=["qwen4-sft=/m/ad.gguf"])
+    assert p_l4.args[p_l4.args.index("--moe-strategy") + 1] == "hybrid"
+    assert "--moe-cache-auto" in p_l4.args
+    assert "--moe-prefill-hit-d2d" in p_l4.args
+    assert p_l4.args[p_l4.args.index("--max-seq-len-override") + 1] == "32768"
+
+    # 24 GiB GPU running resident fused with routed-expert LoRA should not claim "(offload)"
+    p24_el = plan_serve("/m/ink.gguf", hw24, ink_elora, lora_paths=["ink=/m/ad.gguf"])
+    assert p24_el.args[p24_el.args.index("--moe-strategy") + 1] == "fused"
+    assert p24_el.args[p24_el.args.index("--max-seq-len-override") + 1] == "32768"
+    assert "offload" not in p24_el.summary
+
+    # 80 GiB GPU scales context and prefill chunk size up cleanly
+    p80 = plan_serve("/m/q4.gguf", hw80, q4)
+    assert p80.args[p80.args.index("--moe-strategy") + 1] == "fused"
+    assert p80.args[p80.args.index("--max-seq-len-override") + 1] == "65536"
+    assert p80.args[p80.args.index("--max-prefill-length") + 1] == "8192"
+
+
+def test_anthropic_messages_lora_routing():
+    """Verify Anthropic /v1/messages routes LoRA adapters by model name or 'base'."""
+    from types import SimpleNamespace
+    from freetoken.server.anthropic_api import convert_anthropic_to_genspec
+    from freetoken.server.anthropic_models import AnthropicMessage, AnthropicMessagesRequest
+
+    state = SimpleNamespace(
+        config=SimpleNamespace(
+            lora_paths=("/tmp/a.gguf", "/tmp/b.gguf"),
+            lora_names=("qwen4-sft", "inkling-sft"),
+            lora_init_without_apply=False,
+        )
+    )
+    msg = [AnthropicMessage(role="user", content="hi")]
+    spec_a = convert_anthropic_to_genspec(
+        AnthropicMessagesRequest(model="qwen4-sft", messages=msg, max_tokens=32),
+        {},
+        state=state,
+    )
+    assert spec_a.sampling_params.lora == ((0, 1.0),)
+
+    spec_b = convert_anthropic_to_genspec(
+        AnthropicMessagesRequest(model="inkling-sft", messages=msg, max_tokens=32),
+        {},
+        state=state,
+    )
+    assert spec_b.sampling_params.lora == ((1, 1.0),)
+
+    spec_base = convert_anthropic_to_genspec(
+        AnthropicMessagesRequest(model="base", messages=msg, max_tokens=32),
+        {},
+        state=state,
+    )
+    assert spec_base.sampling_params.lora == ()

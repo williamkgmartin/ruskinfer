@@ -74,8 +74,7 @@ Issues = "https://github.com/williamkgmartin/ruskin-infer/issues"
 
 [project.scripts]
 ruskin-serve = "freetoken.ruskin_serve:main"
-ruskin-infer = "freetoken.ruskin_serve:main"
-ft = "freetoken.cli:main"
+ruskin-infer = "freetoken.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=6.0"]

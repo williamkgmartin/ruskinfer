@@ -52,16 +52,11 @@ At runtime, `freetoken.kernel.utils.load_jit()` and `load_aot()` look for
 
 ## Install
 
-`install.sh` installs both wheels. Pass both explicitly:
+Install the kernel cache wheel alongside `ruskin-infer`:
 
 ```bash
-FREETOKEN_WHEEL=dist/freetoken-0.1.1-cp312-cp312-linux_x86_64.whl \
-FREETOKEN_KERNEL_CACHE_WHEEL=dist/freetoken_kernel_cache-0.1.1+cu130-py3-none-linux_x86_64.whl \
-bash install.sh
+uv pip install dist/freetoken_kernel_cache-*.whl
 ```
-
-If the cache wheel is next to the runtime wheel, `install.sh` can auto-detect the
-sibling `freetoken_kernel_cache-*.whl` when only `FREETOKEN_WHEEL` is set.
 
 For release validation, disable runtime JIT:
 

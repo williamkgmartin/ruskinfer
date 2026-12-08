@@ -2,12 +2,14 @@
 
 **Low-VRAM Mixture-of-Experts (MoE) inference engine with native GGUF LoRA serving (dense + routed-expert adapters) for Qwen4-35B-A3B, Inkling 2 Mini, and Qwen3.5/3.6 — scaling automatically from 8 GB laptops to 24–80 GB GPUs.**
 
-`ruskin-infer` is a fork of [FreeToken](https://github.com/FlashML-org/FreeToken) built to pair seamlessly with [`ruskin`](https://github.com/williamkgmartin/ruskin) (the standalone low-VRAM MoE LoRA trainer):
+`ruskin-infer` is a focused fork of [FreeToken](https://github.com/FlashML-org/FreeToken) built as the companion serving runtime for [`ruskin`](https://github.com/williamkgmartin/ruskin) (the standalone low-VRAM MoE LoRA trainer):
 
 ```bash
 ruskin train ... --out runs/qwen4_sft        # trains & auto-exports adapter.gguf
 ruskin-serve model.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf
 ```
+
+> **Scope**: This is a purpose-built companion runtime for serving `ruskin` GGUF LoRA adapters (dense + routed-expert) and running Qwen4 / Inkling 2 smoothly on 8–24+ GB consumer GPUs—not a general-purpose replacement for upstream inference engines. For general-purpose MoE serving without `ruskin` GGUF LoRA, check out upstream [FreeToken](https://github.com/FlashML-org/FreeToken).
 
 ---
 
@@ -16,8 +18,8 @@ ruskin-serve model.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf
 - **First-class daily drivers (end-to-end with `ruskin` LoRA adapters)**:
   - **Qwen4-35B-A3B (`qwen4exp`)** — GGUF trunk + 2-way `RowStore` PLE hot-row RAM cache + parallel GGUF expert loader + sparse short-prompt prefill + native `blk.40` MTP speculative decoding + full LoRA support (`attn_qkv_gate`, `ssm_out`, `attn_{q,k,v,output}`, `ple_{key,value}`, `ffn_*_shexp`, and routed experts `ffn_*_exps`).
   - **Inkling 2 Mini (`inkling2_loop`)** — native `inkling2_loop` GGUF loader (merged `ffn_gate_up_exps` + NVFP4 `.scale` + `inkling2` tokenizer) + hybrid/offload/resident MoE + INT8/FP8 per-token-head KV cache + full LoRA support (`attn_{q,k,v,output,rel,gate}` and routed experts `ffn_gate_up_exps` + `ffn_down_exps`).
-- **Standard OpenAI / vLLM adapter routing + adapter-aware radix prefix caching**:
-  - Pass `--lora my-adapter=runs/qwen4_sft/adapter.gguf` and select it from any stock OpenAI client or agent tool (`opencode`, `pi`, Cursor) with `"model": "my-adapter"` (and `"model": "base"` for the unadapted model). Adapters are automatically advertised in `/v1/models`.
+- **Standard OpenAI / Anthropic adapter routing + adapter-aware radix prefix caching**:
+  - Pass `--lora my-adapter=runs/qwen4_sft/adapter.gguf` and select it from any stock OpenAI or Anthropic (`/v1/messages`) client or agent tool (`opencode`, `pi`, Claude Code, Cursor) with `"model": "my-adapter"` (and `"model": "base"` for the unadapted model). Adapters are automatically advertised in `/v1/models`.
   - Radix prefix caching stays **enabled** with `--lora` (isolated per adapter signature so repeated agent turns keep sub-second follow-up TTFT without cross-adapter contamination).
   - Power-user per-request mixing via `"lora": [{"id": 0, "scale": 1.0}]` (or `"lora": []`) is also supported while staying CUDA-graph capturable.
 - **Unified preset vocabulary with `ruskin`**:
@@ -42,13 +44,26 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 30 GiB incl. 11.5 GB PLE 
 
 *Desktop GPUs with 24–32+ GB VRAM automatically run with `--moe-strategy fused` (100% GPU-resident, zero PCIe expert streaming).*
 
+### Verified Performance (Google Colab L4 — 22.0 GiB VRAM, 53.0 GiB RAM, 12 vCPUs, Ada `sm_89` 72W)
+
+End-to-end LoRA serving benchmarks with `ruskin`-trained GGUF adapters (`128` output tokens, OpenAI `"model": "base"` vs `"model": "<adapter>"` routing):
+
+| Model + Adapter | Strategy | Short Prompt (`~65–72` in) | Long Prompt (`~1.8k` in) PP / Dec | Startup |
+|---|---|---|---|---|
+| **Inkling 2 Mini** (`UD-Q4_K_XL`, 16.4 GiB) + `inkling-sft` (39.1 MB) | `fused` (100% GPU, auto) | Base: `0.295 s` TTFT, **42.0 tok/s**<br>LoRA: `0.244 s` TTFT, **41.9 tok/s** | Base: **1,611 / 40.5 tok/s**<br>LoRA: **1,980 / 40.4 tok/s** | `88.1 s` warm (`~6.5 min` first-run JIT) |
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.8 GiB) + `qwen4-sft` (73.7 MB) | `hybrid` (`--moe-strategy hybrid --moe-cache-auto --moe-prefill-hit-d2d`) | Base: **37.1 tok/s**<br>LoRA: `0.983 s` TTFT, **40.8 tok/s** | Base: **723 / 49.4 tok/s**<br>LoRA: **2,347 / 57.0 tok/s** | `162.2 s` (`76.1 s` load + `86.1 s` JIT/graphs) |
+
+- **Zero LoRA decode overhead**: `Inkling-2-Mini` served base and LoRA at identical decode speed (`42.0` vs. `41.9 tok/s`).
+- **22 GiB L4 note for Qwen4-35B-A3B**: `ruskin-serve` automatically selects `hybrid` (`--moe-cache-auto --moe-prefill-hit-d2d`) on 22.0 GiB L4 since `UD-IQ4_XS` + MTP + linear-attention state + LoRA exceeds `memory_ratio=0.92` for 100% GPU-resident `fused` (24–32+ GB GPUs fit `fused` directly; pass those flags manually only if invoking `ruskin-infer serve` directly).
+- **Readiness check**: When scripting startup, poll `/health` until `status == "ok"` before sending `/v1/chat/completions` requests (`/v1/models` responds while kernel JIT is still running).
+
 ---
 
 ## Quickstart
 
 ### 1. Install
 
-Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Turing / Ampere / Ada / Hopper / Blackwell, compute capability ≥ 7.5, 8 GB+ VRAM; Turing `sm_75` uses automatic FP16 fallback)**, and a **CUDA toolkit (`nvcc`)** matching your PyTorch CUDA major version for extension builds and first-launch custom kernel JIT compilation (~1–3 min once, cached afterward).
+Requires **Linux** (or **WSL2**), **Python 3.10+** (**3.11+** when co-installed with `ruskin`), **NVIDIA GPU (Turing / Ampere / Ada / Hopper / Blackwell, compute capability ≥ 7.5, 8 GB+ VRAM; Turing `sm_75` uses automatic FP16 fallback)**, and a **CUDA toolkit (`nvcc`)** matching your PyTorch CUDA major version for extension builds and first-launch custom kernel JIT compilation (~1–3 min on fast desktop CPUs, ~3–7 min on 12-vCPU Colab L4 once, cached afterward).
 
 **CUDA 13 driver (`r580+`, including Google Colab — enables `[accel]` native kernels):**
 ```bash
@@ -67,7 +82,7 @@ git clone https://github.com/williamkgmartin/ruskin-infer.git /content/ruskin-in
 uv pip install --system -q "setuptools>=77" wheel ninja
 RUSKIN_NATIVE_ARCH=1 uv pip install --system --no-build-isolation -e "/content/ruskin-infer[accel]"
 # For non-resident RAM streaming (--moe-strategy hybrid), calibrate CPU vs PCIe split once per GPU/model:
-ft bench bw --model /path/to/model.gguf
+ruskin-infer bench bw --model /path/to/model.gguf
 ```
 
 **CUDA 12.x driver (`r550–r575`, common on Windows/WSL2 and older Linux hosts — uses pure-Triton + ggml-cuda core):**

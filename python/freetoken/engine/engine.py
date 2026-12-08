@@ -731,7 +731,7 @@ class Engine:
             raise ValueError(
                 f"{config.model_path} holds no vision encoder tensors: it was converted by a build before this "
                 "family served images. Reconvert it with `ft checkpoint`, add the encoder in place with "
-                "scripts/ftw_hotfix.py (docs/ftw-hotfix.md), or start with --text-model-only"
+                "scripts/ftw_hotfix.py, or start with --text-model-only"
             )
         resident = [layer for layer in iter_moe_layers(self.model) if not isinstance(layer, OffloadMoELayer)]
         if resident and not config.use_dummy_weight and is_ftw_checkpoint(config.model_path) and not ftw_tensor_names(config.model_path, "experts_bank"):

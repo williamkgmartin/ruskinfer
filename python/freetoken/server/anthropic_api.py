@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Anthropic Messages API (`/v1/messages`) — the endpoint Claude Code talks to.
 
 Adapted from vLLM's ``AnthropicServingMessages``. FreeToken's serving layer is
@@ -53,6 +54,7 @@ from .generation import (
     submit_generation,
     with_keepalive,
 )
+from .openai_api import _with_lora
 from .request_logger import log_request
 
 # Emit a protocol-native `ping` event after this many seconds of stream silence,
@@ -121,6 +123,7 @@ async def handle_anthropic_messages(
                 getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
             ),
             inline_system_policy=getattr(state.config, "anthropic_inline_system", "auto"),
+            state=state,
         )
         uid = await submit_generation(spec, state)
     except ValueError as exc:
@@ -318,21 +321,26 @@ def convert_anthropic_to_genspec(
     reasoning_parser: str | None = None,
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     inline_system_policy: str = "auto",
+    state: Any = None,
 ) -> GenSpec:
     messages, template_tools, parser_tools, ctk = convert_anthropic_prompt(
         req, reasoning_parser=reasoning_parser
     )
     return GenSpec(
         messages=messages,
-        sampling_params=resolve_sampling(
-            temperature=req.temperature,
-            top_k=req.top_k,
-            top_p=req.top_p,
-            max_tokens=req.max_tokens,
-            ignore_eos=False,
-            model_sampling=model_sampling,
-            stop=req.stop_sequences,
-            default_max_tokens=default_max_tokens,
+        sampling_params=_with_lora(
+            req,
+            resolve_sampling(
+                temperature=req.temperature,
+                top_k=req.top_k,
+                top_p=req.top_p,
+                max_tokens=req.max_tokens,
+                ignore_eos=False,
+                model_sampling=model_sampling,
+                stop=req.stop_sequences,
+                default_max_tokens=default_max_tokens,
+            ),
+            state,
         ),
         chat_template_kwargs=ctk,
         template_tools=template_tools,

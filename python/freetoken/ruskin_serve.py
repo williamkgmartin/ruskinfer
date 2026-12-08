@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
-
-import torch
 
 
 GiB = 1 << 30
@@ -62,6 +62,22 @@ def _read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
     return None, None
 
 
+def _cuda_available_quiet() -> tuple[bool, str]:
+    import torch
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        avail = bool(torch.cuda.is_available())
+    msgs: list[str] = []
+    for w in caught:
+        txt = str(w.message).strip()
+        if txt and ("cuda" in txt.lower() or "nvidia" in txt.lower() or "driver" in txt.lower()):
+            txt = re.sub(r"\s*\(Triggered internally at [^)]+\)\s*$", "", txt).strip()
+            if txt not in msgs:
+                msgs.append(txt)
+    return avail, " ".join(msgs)
+
+
 def detect_serve_hardware(device: int = 0) -> ServeHardware:
     ram_total = ram_avail = 0.0
     try:
@@ -83,8 +99,11 @@ def detect_serve_hardware(device: int = 0) -> ServeHardware:
             ram_avail = min(ram_avail, max(0.0, (cg_lim - cg_cur) / GiB))
         else:
             ram_avail = min(ram_avail, ram_total)
-    if not torch.cuda.is_available():
+    avail, _ = _cuda_available_quiet()
+    if not avail:
         return ServeHardware("CPU", 0.0, 0.0, ram_total, ram_avail)
+    import torch
+
     props = torch.cuda.get_device_properties(device)
     free_b, total_b = torch.cuda.mem_get_info(device)
     return ServeHardware(props.name, total_b / GiB, free_b / GiB, ram_total, ram_avail)
@@ -167,7 +186,7 @@ def plan_serve(
     quality: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
-    max_seq_len: int = 16640,
+    max_seq_len: int | None = None,
     mtp: bool | None = None,
     kv_dtype: str = "auto",
     extra_args: list[str] | None = None,
@@ -182,7 +201,21 @@ def plan_serve(
     # 1. Decide MoE strategy & memory budget across 8 GB -> 80+ GB GPUs
     vram_avail = hw.vram_free_gb if hw.vram_free_gb > 0 else hw.vram_total_gb
     memory_ratio = 0.90 if vram_avail <= 10.0 else 0.92
-    max_extend = 2048 if vram_avail <= 10.0 else 4096
+    if vram_avail <= 10.0:
+        max_extend = 2048
+    elif vram_avail <= 24.0:
+        max_extend = 4096
+    else:
+        max_extend = 8192
+    if max_seq_len is None:
+        if vram_avail <= 12.0:
+            resolved_max_seq_len = 16640
+        elif vram_avail <= 24.0:
+            resolved_max_seq_len = 32768
+        else:
+            resolved_max_seq_len = 65536
+    else:
+        resolved_max_seq_len = max_seq_len
     usable_vram = (
         min(vram_avail, hw.vram_total_gb * memory_ratio)
         if hw.vram_total_gb > 0
@@ -218,7 +251,7 @@ def plan_serve(
         "--port", str(port),
         "--memory-ratio", f"{memory_ratio:.2f}",
         "--max-prefill-length", str(max_extend),
-        "--max-seq-len-override", str(max_seq_len),
+        "--max-seq-len-override", str(resolved_max_seq_len),
         "--enable-timings-report",
     ]
     if vram_avail <= 10.0:
@@ -285,7 +318,10 @@ def plan_serve(
 
     lora_note = ""
     if lora_paths:
-        kind = "routed+dense (forces offload)" if ms.has_expert_lora else "dense"
+        if ms.has_expert_lora:
+            kind = "routed+dense" if fits_resident else "routed+dense (offload)"
+        else:
+            kind = "dense"
         lora_note = f" | lora={len(lora_paths)} ({kind})"
 
     summary = (
@@ -293,7 +329,7 @@ def plan_serve(
         f"{hw.ram_avail_gb:.1f}/{hw.ram_total_gb:.1f} GiB RAM)\n"
         f"Model    : arch={ms.arch} | total={ms.total_gb:.1f} GiB (experts={ms.expert_gb:.1f}, "
         f"dense={ms.dense_gb:.1f}" + (f", PLE={ms.ple_gb:.1f}" if ms.ple_gb else "") + ")\n"
-        f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | kv={resolved_kv} | "
+        f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | ctx={resolved_max_seq_len} | kv={resolved_kv} | "
         f"mtp={'K=' + str(mtp_steps) if use_mtp else 'off'}{lora_note}\n"
         f"Endpoint : http://{host}:{port}/v1"
     )
@@ -306,12 +342,16 @@ def _format_cmd(plan: ServePlan) -> str:
     return f"{env_str} ruskin-serve {arg_str}".strip()
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, *, prog: str = "ruskin-serve") -> None:
+    from freetoken.version import __version__
+
     ap = argparse.ArgumentParser(
-        prog="ruskin-serve",
+        prog=prog,
         description="Hardware-aware low-VRAM MoE inference server with GGUF LoRA support (Qwen4-35B, Inkling 2 Mini, Qwen3.5)",
     )
-    ap.add_argument("model", help="Path to GGUF file (shard 1 for split GGUFs) or Hugging Face checkpoint")
+    ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    ap.add_argument("model", nargs="?", default="", help="Path to GGUF file (shard 1 for split GGUFs) or Hugging Face checkpoint")
+    ap.add_argument("--model", "--model-path", dest="model_flag", default="", help=argparse.SUPPRESS)
     ap.add_argument("--lora", action="append", default=[], help="GGUF LoRA adapter path or 'name=path' (repeatable)")
     ap.add_argument("--lora-init-without-apply", action="store_true", help="Serve base model by default; activate adapters via OpenAI model name or 'lora' field")
     ap.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
@@ -320,16 +360,26 @@ def main(argv: list[str] | None = None) -> None:
                     help=argparse.SUPPRESS)  # legacy alias for --preset
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--max-seq-len", type=int, default=16640)
+    ap.add_argument("--max-seq-len", type=int, default=None,
+                    help="Max context length (default: auto by VRAM: 16640 <=12 GB, 32768 <=24 GB, 65536 >24 GB)")
     ap.add_argument("--kv-cache-dtype", default="auto")
     ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable native MTP speculative decoding")
     ap.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Print resolved plan and exit without serving")
-    ns, extra = ap.parse_known_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw:
+        ap.print_help()
+        return
+    ns, extra = ap.parse_known_args(raw)
+    model_path = ns.model or ns.model_flag
+    if not model_path:
+        ap.print_help()
+        raise SystemExit(2)
 
+    cuda_ok, cuda_warn = _cuda_available_quiet()
     hw = detect_serve_hardware()
-    ms = inspect_model_for_serve(ns.model, ns.lora)
+    ms = inspect_model_for_serve(model_path, ns.lora)
     plan = plan_serve(
-        ns.model,
+        model_path,
         hw,
         ms,
         lora_paths=ns.lora,
@@ -346,7 +396,18 @@ def main(argv: list[str] | None = None) -> None:
     print(plan.summary, flush=True)
     if ns.dry_run:
         print(f"Command  : {_format_cmd(plan)}")
+        if not cuda_ok and cuda_warn:
+            print(f"CUDA note: {cuda_warn}", file=sys.stderr)
         return
+    if not cuda_ok:
+        detail = f" {cuda_warn}" if cuda_warn else ""
+        print(
+            f"Error: CUDA GPU not detected.{detail} Run `ruskin doctor` to diagnose your driver/PyTorch CUDA setup.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    import torch
 
     for k, v in plan.env.items():
         os.environ.setdefault(k, v)
@@ -386,7 +447,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from freetoken.server import launch_server
 
-    launch_server(argv=plan.args, prog="ruskin-serve")
+    launch_server(argv=plan.args, prog=prog)
 
 
 if __name__ == "__main__":
