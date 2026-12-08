@@ -18,7 +18,7 @@ the KV cache.
 
 - **Hit**: the expert is in the GPU cache and is read from VRAM.
 - **Miss** (`offload`): the expert is first copied over PCIe at about 50 GB/s
-  (`ft bench bw` measures it), about 30x slower per byte than VRAM. A layer
+  (`ruskin-infer bench bw` measures it), about 30x slower per byte than VRAM. A layer
   knows its experts only after its router runs, so the copy cannot hide behind
   the layer's compute. Every miss adds to the step.
 
@@ -59,8 +59,8 @@ side. With PCIe bandwidth `p` and CPU bandwidth `c`, `f = p / (p + c)` makes
 both finish together, so misses cost at best `bytes per expert / (p + c)`
 instead of `/ p`.
 
-`ft bench bw --model <checkpoint>` measures `p` and `c` for each MoE layer
-kind, and `ft serve` derives the split from them. Run it once per GPU and
+`ruskin-infer bench bw --model <checkpoint>` measures `p` and `c` for each MoE layer
+kind, and `ruskin-infer serve` derives the split from them. Run it once per GPU and
 model, with `--cpu-threads` equal to the server's `--moe-cpu-threads`.
 Without a matching row, the server warns
 `no ft bench bw row ... using a fixed fetch cap of 1` and hybrid fetches at
@@ -91,7 +91,7 @@ So hybrid wins when misses are many:
 ![hybrid vs offload decode speed](../assets/performance/decode/hybrid.png)
 
 - Below about 40-50% of the experts cached, hybrid is faster (at 5%: 149 vs
-  86 tok/s), even with 6 CPU threads, where `ft bench bw` recommends `offload`.
+  86 tok/s), even with 6 CPU threads, where `ruskin-infer bench bw` recommends `offload`.
 - Above that, `offload` is faster (at 100%: 234 vs 191 tok/s).
 
 The dotted lines use the same formulas with simulated misses. The hybrid
@@ -191,7 +191,7 @@ gain scale with free VRAM; the other rows do not:
 ## For developers: where to look
 
 An Nsight Systems trace of one decode step (`nsys profile -t cuda,nvtx
---cuda-graph-trace=node -o decode ft serve ...`) shows the GPU time and, with
+--cuda-graph-trace=node -o decode ruskin-infer serve ...`) shows the GPU time and, with
 `hybrid`, how long each layer waits for the CPU.
 
 1. **Hybrid's CPU round trip.** Every layer pays it on every step, misses or
@@ -201,7 +201,7 @@ An Nsight Systems trace of one decode step (`nsys profile -t cuda,nvtx
 2. **CPU throughput at small batches.** In decode each layer hands the CPU
    only a few experts (1-5 here). Estimated from the hybrid step times with the
    formula above, the CPU side reached about 75% of the overlapped CPU-MoE
-   bandwidth `ft bench bw` reports.
+   bandwidth `ruskin-infer bench bw` reports.
 3. **The hybrid fetch count.** `f x misses` is rounded per layer
    (`FREETOKEN_HYBRID_FETCH_ROUND`). The default `min-wait` minimizes the
    current step, so a layer with fewer than 4 misses fetches nothing (at
@@ -260,6 +260,6 @@ fewer. With `offload`, drafts past 3 per step stopped paying off (at 20% and
 | Low hit rate | more slots; `hybrid` if the cache is small (compare both) | — |
 | Cache below one step's experts | more slots, fewer running requests | — |
 | Large cache, `hybrid` slower than `offload` | `--moe-strategy offload` | fetch-count rounding |
-| Hybrid CPU side slow | keep the default `--moe-cpu-threads`; bench with `ft bench bw --model` at the same thread count | round trip per layer, small-batch CPU kernels |
+| Hybrid CPU side slow | keep the default `--moe-cpu-threads`; bench with `ruskin-infer bench bw --model` at the same thread count | round trip per layer, small-batch CPU kernels |
 | GPU-bound (high hit rate) | `fused` if the experts fit | fewer bytes (quantized dense layers), kernel bandwidth |
 | MTP gains little with `offload` on a small cache | `--moe-strategy hybrid`; keep `--speculative-num-steps` at its default 3 | — |

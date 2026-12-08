@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang (Flash Linear Attention, MIT)
+# Copyright (c) 2025, SGLang Team (Apache-2.0)
 """Vendored from sglang (flash-linear-attention) — fused sigmoid-gating gated-delta-rule
 decode kernel. Borrowed verbatim (pure torch+triton, no sglang deps) from sglang's
 ``python/sglang/srt/layers/attention/fla/fused_sigmoid_gating_recurrent.py``.

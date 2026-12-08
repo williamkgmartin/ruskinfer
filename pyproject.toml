@@ -1,3 +1,5 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+
 [build-system]
 # torch must match the runtime range below: build isolation resolves this list on its
 # own, and a mismatch links the C++ extensions against the wrong libtorch.
@@ -12,9 +14,15 @@ name = "ruskin-infer"
 dynamic = ["version"]
 description = "Low-VRAM MoE inference engine with native GGUF LoRA serving for Qwen4, Inkling 2, and Qwen3.5 (fork of FreeToken)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = [
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_LICENSES",
+    "python/freetoken/kernel/csrc/ggml/LICENSE",
+    "python/freetoken/third_party/gguf/LICENSE",
+]
 authors = [
     { name = "William Martin" },
     { name = "FlashML Team (upstream FreeToken)" },
@@ -27,7 +35,6 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Environment :: GPU :: NVIDIA CUDA",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -77,7 +84,7 @@ ruskin-serve = "freetoken.ruskin_serve:main"
 ruskin-infer = "freetoken.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=6.0"]
+dev = ["pytest>=8.0", "httpx"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
 # `ruskin-infer[accel]` for the full native fast path.
@@ -87,7 +94,7 @@ sgl = ["sglang-kernel==0.4.9"]
 accel = ["ruskin-infer[fi,sgl]"]
 # NOTE: the Marlin W4A16 NVFP4 expert-GEMM path (sm_80-99) borrows vLLM's AOT wheel
 # (vllm>=0.14,<0.15), which pins transformers>=4.56,<5 and so is INCOMPATIBLE with the
-# core transformers>=5.5 requirement. It is therefore not a lockable extra and is left
+# core transformers>=5.18 requirement. It is therefore not a lockable extra and is left
 # out of the default resolution — install it separately (`pip install 'vllm>=0.14,<0.15'`)
 # in a dedicated environment when you specifically need the Marlin path.
 
@@ -118,6 +125,7 @@ where = ["python"]
 "*" = ["csrc/**/*", "moe/configs/**/*.json", "third_party/*/LICENSE", "third_party/*/VERSION"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 markers = [

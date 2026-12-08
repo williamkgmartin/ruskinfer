@@ -1,6 +1,6 @@
 # freetoken-kernel-cache
 
-`freetoken-kernel-cache` is a companion wheel for `freetoken`. It ships prebuilt
+`freetoken-kernel-cache` is a companion wheel for `ruskin-infer` (and upstream `freetoken`). It ships prebuilt
 TVM FFI kernel shared libraries so common runtime paths can load `.so` files
 directly instead of compiling with nvcc on first use.
 
@@ -16,7 +16,7 @@ scripts/build-release-wheels.sh
 By default, artifacts are written to `dist/`:
 
 ```text
-dist/freetoken-<version>-cp312-cp312-linux_x86_64.whl
+dist/ruskin_infer-<version>-cp312-cp312-linux_x86_64.whl
 dist/freetoken_kernel_cache-<version>+cu130-py3-none-linux_x86_64.whl
 ```
 
@@ -61,7 +61,7 @@ uv pip install dist/freetoken_kernel_cache-*.whl
 For release validation, disable runtime JIT:
 
 ```bash
-FREETOKEN_DISABLE_JIT=1 ft serve --model <path>
+FREETOKEN_DISABLE_JIT=1 ruskin-infer serve <path>
 ```
 
 With this flag, any cache miss fails immediately instead of compiling at runtime.

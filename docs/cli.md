@@ -1,27 +1,31 @@
 # CLI reference
 
 ```
-ft <command> [args]
+ruskin-infer <command> [args]
 ```
 
 | Command | Purpose |
 |---|---|
-| `ft serve` | Start the API server (OpenAI `/v1/*`, Anthropic `/v1/messages`, Responses) |
-| `ft shell` | Chat with a server in the terminal |
-| `ft ctl` | Query and manage a running server over HTTP |
-| `ft launch` | Configure and launch a coding agent against a server |
-| `ft checkpoint` | Convert an HF checkpoint to the FTW fast-load format |
-| `ft bench bw` | Benchmark CPU vs PCIe bandwidth to calibrate hybrid MoE decode |
-| `ft bench serve` | Benchmark prefill / decode speed of a running server through its API |
+| `ruskin-infer serve` (alias: `ruskin-serve`) | Start the hardware-aware API server with auto-tuned MoE offload & LoRA (OpenAI `/v1/*`, Anthropic `/v1/messages`, Responses) |
+| `ruskin-infer shell` | Chat with a server in the terminal |
+| `ruskin-infer ctl` | Query and manage a running server over HTTP |
+| `ruskin-infer launch` | Configure and launch a coding agent against a server |
+| `ruskin-infer checkpoint` | Convert an HF checkpoint to the FTW fast-load format |
+| `ruskin-infer bench bw` | Benchmark CPU vs PCIe bandwidth to calibrate hybrid MoE decode |
+| `ruskin-infer bench serve` | Benchmark prefill / decode speed of a running server through its API |
 
-`ft --version` prints the installed version (torch-free; nightly wheels carry a
+`ruskin-infer --version` prints the installed version (torch-free; nightly wheels carry a
 `+g<sha>` build stamp, tagged releases a bare version). Every command supports
 `--help`.
 
-## ft serve
+> **Note**: `ruskin-serve` / `ruskin-infer serve` takes a positional `<model>` path plus `--preset {exact,fast,turbo}` and `--lora`, auto-tuning VRAM/MoE/context flags and forwarding any extra engine flags below to the underlying server (`python -m freetoken.server.launch`).
+
+## ruskin-infer serve / ruskin-serve
 
 ```bash
-ft serve --model <path-or-hf-id> [options]
+ruskin-serve <path-or-hf-id> [--lora name=adapter.gguf] [--preset exact|fast|turbo] [engine options]
+# or invoke the low-level engine server directly without auto-tuning:
+python -m freetoken.server.launch --model <path-or-hf-id> [options]
 ```
 
 `--model` is the only required flag — dtype, attention backend, MoE backend,
@@ -62,8 +66,8 @@ GPU 1: NVIDIA GeForce RTX 5090 (UUID: GPU-9e8d7c6b-5a49-4f13-8207-c1b0a4e6d3f5)
 ```
 
 ```bash
-ft serve --model ... --gpu 1             # by nvidia-smi index -- the 5090
-ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefix is enough)
+ruskin-serve <model> --gpu 1             # by nvidia-smi index -- the 5090
+ruskin-serve <model> --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefix is enough)
 ```
 
 ### KV cache & memory
@@ -96,7 +100,7 @@ See [models.md](models.md#moe-strategies) for what each strategy does, [performa
 | `--moe-cpu-threads` | physical cores | CPU worker threads for the cpu/hybrid executor |
 | `--moe-cpu-layers` | all on GPU | With `offload`/`hybrid`: which MoE layers decode on CPU (`3,7,11`, a count, a fraction, or `auto`). `auto` is for hosts that cap CUDA pinned memory (Windows/WSL): it pins layers from the middle out until CUDA refuses one and OS-locks the rest (`FREETOKEN_PIN_BUDGET_GB` and FTW checkpoints lock from a size estimate instead), see [models.md](models.md#hosts-that-cap-pinned-memory-wsl); every value needs an expert format the CPU executor serves (bf16, fp8_block, mxfp8, nvfp4, mxfp4, GGUF on x86 CPUs, except gpt-oss GGUF files whose per-expert biases decode on the GPU only) |
 | `--moe-hybrid-max-fetch` | auto | With `hybrid`: max experts fetched over PCIe per layer per step; rest computed on CPU |
-| `--moe-locked-fetch` | auto | With `hybrid` and locked layers: share of a locked layer's misses fetched per step into its GPU slots through pinned staging. Auto takes p / (2p + c) from the `ft bench bw` row of the layer's kind (at most 1 per step without a row); 0 = locked layers decode on CPU only |
+| `--moe-locked-fetch` | auto | With `hybrid` and locked layers: share of a locked layer's misses fetched per step into its GPU slots through pinned staging. Auto takes p / (2p + c) from the `ruskin-infer bench bw` row of the layer's kind (at most 1 per step without a row); 0 = locked layers decode on CPU only |
 | `--moe-locked-max-fetch` | 8 | Most experts a locked layer fetches per step; sizes the staging (that many rows of the widest expert, per bank) |
 | `--moe-collect-stats` | off | Log decode MoE stats with each decode log line: hit rate, and per layer-step the misses, experts fetched and experts computed on CPU, for pinned, locked and CPU-only layers |
 | `--moe-prefill-hit-d2d` | off | Prefill: copy cache-hit experts device-side, stream only misses (CUDA >= 13) |
@@ -167,21 +171,21 @@ so a client can gate its attachment controls without reading the checkpoint conf
 | `--allowed-media-domains` | any | Comma-separated hostname allowlist for image URLs; requests for other domains are rejected with a 400. Empty allows any domain |
 | `--allowed-local-media-path` | off | Directory `file://` image refs may be read from; unset rejects local files |
 
-## ft shell
+## ruskin-infer shell
 
 ```bash
-ft shell                                    # attach to a running server
-ft shell --model ~/models/Qwen3.6-35B-A3B   # serve + chat in one process
+ruskin-infer shell                                    # attach to a running server
+ruskin-infer shell --model ~/models/Qwen3.6-35B-A3B   # serve + chat in one process
 ```
 
 - Attach mode talks to `--server URL` (default `http://127.0.0.1:1919`)
 - `--api-key KEY` (default `$FREETOKEN_API_KEY`) attaches to a server started with `--api-key`; with `--model` the shell uses that server's own key
 - `/help` inside the shell lists the commands (`/think`, `/cache`, `/reset`).
 
-## ft ctl
+## ruskin-infer ctl
 
 ```bash
-ft ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json] <subcommand>
+ruskin-infer ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json] <subcommand>
 ```
 
 `--api-key` defaults to `$FREETOKEN_API_KEY`.
@@ -195,10 +199,10 @@ ft ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json
 | `cache --moe N \| --kv N \| --mamba N \| --swa N [--wait 300]` | `POST /v1/cache/rebuild` | Live pool resizing without a restart (`k`/`m` suffixes; `--kv`/`--swa` in tokens) |
 | `requests [--since N] [--limit N]` | `GET /v1/requests` | Recent request ring |
 
-## ft launch
+## ruskin-infer launch
 
 ```bash
-ft launch {claude,codex,dsh,hermes,openclaw,opencode} [options] [-- <agent args>]
+ruskin-infer launch {claude,codex,dsh,hermes,openclaw,opencode} [options] [-- <agent args>]
 ```
 
 Discovers the served model via `/v1/models`, writes the agent's provider
@@ -221,30 +225,30 @@ Code and Hermes need no declaration.
 | `--force-reinstall` | Re-run the agent installer |
 | `-- <args>` | Forwarded verbatim to the agent |
 
-## ft checkpoint
+## ruskin-infer checkpoint
 
 ```bash
-ft checkpoint --model <hf_dir> --out <ftw_dir> [--dtype bfloat16] [--moe-backend offload] [--quant-backend moe.nvfp4=b12x] [--shard-gib 8] [--gpu <uuid-or-index>]
+ruskin-infer checkpoint --model <hf_dir> --out <ftw_dir> [--dtype bfloat16] [--moe-backend offload] [--quant-backend moe.nvfp4=b12x] [--shard-gib 8] [--gpu <uuid-or-index>]
 ```
 
 Converts an HF safetensors checkpoint to FTW, FreeToken's self-contained
-fast-load format; point `ft serve --model` at the output dir. MoE experts are
+fast-load format; point `ruskin-serve` at the output dir. MoE experts are
 always packed into expert banks, which serve the fused and the offload
 strategies alike (DeepSeek-V4 experts serve offload only);
 `--moe-backend` is kept for compatibility. See the FTW caveats in
 [models.md](models.md#notes); FTW files from older builds can be repaired with
 [scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py) instead of reconverting.
 
-## ft bench bw
+## ruskin-infer bench bw
 
 ```bash
-ft bench bw --model /path/to/model.gguf   # every MoE layer kind of a checkpoint (GGUF or HF)
-ft bench bw                               # canonical geometry per expert format
-ft bench bw --gpu 1                       # a specific GPU (UUID or nvidia-smi index, as for ft serve)
+ruskin-infer bench bw --model /path/to/model.gguf   # every MoE layer kind of a checkpoint (GGUF or HF)
+ruskin-infer bench bw                               # canonical geometry per expert format
+ruskin-infer bench bw --gpu 1                       # a specific GPU (UUID or nvidia-smi index, as for ruskin-serve)
 ```
 
 Measures host-RAM vs PCIe bandwidth with the real cpu/offload MoE kernels and writes one
-row per MoE layer kind, which `ft serve --moe-strategy hybrid --moe-hybrid-max-fetch -1` reads
+row per MoE layer kind, which `ruskin-serve <model> --moe-strategy hybrid --moe-hybrid-max-fetch -1` reads
 to split each layer's misses.
 
 - One profile per GPU, at `~/.cache/freetoken/benchbw/<gpu-uuid>.json`; a profile from other
@@ -260,11 +264,11 @@ to split each layer's misses.
 On NVLink-C2C hosts, see [models.md](models.md#nvlink-c2c-hosts-gh200--gb200)
 for `FREETOKEN_H2D_BLOCKS_PER_BANK` if `PCIe-gather` sits well below the linear H2D ceiling.
 
-## ft bench serve
+## ruskin-infer bench serve
 
 ```bash
-ft serve --model <path> --enable-cache-report --enable-timings-report [options]   # in one terminal
-ft bench serve --workload aime --save main.json                                     # in another
+ruskin-serve <path> --enable-cache-report --enable-timings-report [options]   # in one terminal
+ruskin-infer bench serve --workload aime --save main.json                     # in another
 ```
 
 The standard end-to-end speed number for PRs and issues. It only sends requests to a running
@@ -281,7 +285,7 @@ Launch requirements:
   batch reuses an earlier one; requests in the same batch can still share the chat-template
   prefix, which the hit warning reports.
 - A single-GPU server: the prefix-cache flush is not supported under `--tp` > 1.
-- `--moe-strategy hybrid`: run `ft bench bw --model <same checkpoint>` first. Without its row a
+- `--moe-strategy hybrid`: run `ruskin-infer bench bw --model <same checkpoint>` first. Without its row a
   layer fetches at most 1 expert per step and hybrid looks slow.
 - MoE offload / hybrid: state the expert-cache size (`--moe-cache-size` or `--moe-cache-rate`).
 - One server on an otherwise idle GPU. For an A/B, launch both sides with the same flags.

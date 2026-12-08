@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
 """Umbrella CLI for ``ruskin-infer`` (torch-free dispatcher for serve, shell, ctl, daemon, launch, checkpoint, bench)."""
 from __future__ import annotations
 

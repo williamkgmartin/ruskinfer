@@ -1,3 +1,5 @@
+# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+
 [build-system]
 # torch must match the runtime range in ../pyproject.toml. The cache .so do not link
 # libtorch (tvm-ffi builds them standalone), but the build reads torch.version.cuda for
@@ -17,9 +19,10 @@ backend-path = ["."]
 [project]
 name = "freetoken-kernel-cache"
 dynamic = ["version"]
-description = "Prebuilt TVM FFI kernel cache for FreeToken"
-requires-python = ">=3.10"
+description = "Prebuilt TVM FFI kernel cache for ruskin-infer / FreeToken"
+requires-python = ">=3.11"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = ["apache-tvm-ffi==0.1.13.post3"]
 
 # Provenance pin: PyPI's torch 2.14.1 is itself the cu130 build, but this index serves

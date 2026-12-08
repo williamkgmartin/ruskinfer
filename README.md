@@ -54,7 +54,7 @@ End-to-end LoRA serving benchmarks with `ruskin`-trained GGUF adapters (`128` ou
 | **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.8 GiB) + `qwen4-sft` (73.7 MB) | `hybrid` (`--moe-strategy hybrid --moe-cache-auto --moe-prefill-hit-d2d`) | Base: **37.1 tok/s**<br>LoRA: `0.983 s` TTFT, **40.8 tok/s** | Base: **723 / 49.4 tok/s**<br>LoRA: **2,347 / 57.0 tok/s** | `162.2 s` (`76.1 s` load + `86.1 s` JIT/graphs) |
 
 - **Zero LoRA decode overhead**: `Inkling-2-Mini` served base and LoRA at identical decode speed (`42.0` vs. `41.9 tok/s`).
-- **22 GiB L4 note for Qwen4-35B-A3B**: `ruskin-serve` automatically selects `hybrid` (`--moe-cache-auto --moe-prefill-hit-d2d`) on 22.0 GiB L4 since `UD-IQ4_XS` + MTP + linear-attention state + LoRA exceeds `memory_ratio=0.92` for 100% GPU-resident `fused` (24–32+ GB GPUs fit `fused` directly; pass those flags manually only if invoking `ruskin-infer serve` directly).
+- **22 GiB L4 note for Qwen4-35B-A3B**: `ruskin-serve` (also available as `ruskin-infer serve`) automatically selects `hybrid` (`--moe-cache-auto --moe-prefill-hit-d2d`) on 22.0 GiB L4 since `UD-IQ4_XS` + MTP + linear-attention state + LoRA exceeds `memory_ratio=0.92` for 100% GPU-resident `fused` (24–32+ GB GPUs fit `fused` directly; pass those flags manually only if invoking `python -m freetoken.server.launch` directly).
 - **Readiness check**: When scripting startup, poll `/health` until `status == "ok"` before sending `/v1/chat/completions` requests (`/v1/models` responds while kernel JIT is still running).
 
 ---
@@ -63,7 +63,7 @@ End-to-end LoRA serving benchmarks with `ruskin`-trained GGUF adapters (`128` ou
 
 ### 1. Install
 
-Requires **Linux** (or **WSL2**), **Python 3.10+** (**3.11+** when co-installed with `ruskin`), **NVIDIA GPU (Turing / Ampere / Ada / Hopper / Blackwell, compute capability ≥ 7.5, 8 GB+ VRAM; Turing `sm_75` uses automatic FP16 fallback)**, and a **CUDA toolkit (`nvcc`)** matching your PyTorch CUDA major version for extension builds and first-launch custom kernel JIT compilation (~1–3 min on fast desktop CPUs, ~3–7 min on 12-vCPU Colab L4 once, cached afterward).
+Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Turing / Ampere / Ada / Hopper / Blackwell, compute capability ≥ 7.5, 8 GB+ VRAM; Turing `sm_75` uses automatic FP16 fallback)**, and a **CUDA toolkit (`nvcc`)** matching your PyTorch CUDA major version for extension builds and first-launch custom kernel JIT compilation (~1–3 min on fast desktop CPUs, ~3–7 min on 12-vCPU Colab L4 once, cached afterward).
 
 **CUDA 13 driver (`r580+`, including Google Colab — enables `[accel]` native kernels):**
 ```bash
@@ -140,6 +140,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ## Documentation & Testing
 
 - [LoRA Serving Guide](docs/LORA.md) — dense + routed-expert adapters, sparse `.lora_map` format, per-request mixing, and supported modules per architecture.
+- [Supported Models](docs/models.md) — which models have `ruskin` GGUF LoRA adapter support vs. base-model serving inherited from upstream FreeToken.
+- [CLI Reference](docs/cli.md) — full `ruskin-infer` / `ruskin-serve` flags, server tuning, and benchmarking.
 
 ```bash
 pytest -v tests/test_ruskin_infer.py
@@ -147,4 +149,4 @@ pytest -v tests/test_ruskin_infer.py
 
 ## License
 
-Apache-2.0 (inherited from upstream [FreeToken](https://github.com/FlashML-org/FreeToken)) — see [LICENSE](LICENSE).
+Apache-2.0 (forked from upstream [FreeToken](https://github.com/FlashML-org/FreeToken)) — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
