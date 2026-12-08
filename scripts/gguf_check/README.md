@@ -1,3 +1,4 @@
+<!-- Modified by William Martin (2026) for ruskin-infer (Apache-2.0). -->
 # gguf_check
 
 Checks for GGUF support of a model family: does FreeToken load most of the GGUF files people publish for it, and does it read them right.
@@ -38,5 +39,5 @@ Passing means the server builds the model and finds every tensor and kernel. It 
 On one or two real files per family, smallest and most common quant:
 
 - `tok_compare.py <gguf> <HF model dir>`: 0 differing texts. The reference is the model's own tokenizer, not llama.cpp.
-- `ft serve --model-path <file>`: a short eval (e.g. AIME problems) against llama.cpp on the same file, greedy outputs against llama.cpp, 48 staggered requests at concurrency 16 with no empty or corrupted output, and bs=1 tok/s.
+- `ruskin-infer serve --model-path <file>`: a short eval (e.g. AIME problems) against llama.cpp on the same file, greedy outputs against llama.cpp, 48 staggered requests at concurrency 16 with no empty or corrupted output, and bs=1 tok/s.
 - `pytest tests/models tests/moe tests/kernels/test_ggml.py tests/server`.

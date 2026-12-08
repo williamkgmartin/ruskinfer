@@ -704,3 +704,13 @@ def test_anthropic_messages_lora_routing():
         state=state,
     )
     assert spec_base.sampling_params.lora == ()
+
+
+def test_ruskin_serve_extract_gpu_arg():
+    """Verify --gpu index / UUID extraction for multi-GPU hardware probing."""
+    from freetoken.ruskin_serve import _extract_gpu_arg
+
+    assert _extract_gpu_arg([]) is None
+    assert _extract_gpu_arg(["--gpu", "1"]) == "1"
+    assert _extract_gpu_arg(["--foo", "bar", "--gpu=GPU-9e8d7c6b"]) == "GPU-9e8d7c6b"
+    assert _extract_gpu_arg(["--gpu", "0", "--gpu", "2"]) == "2"

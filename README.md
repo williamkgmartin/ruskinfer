@@ -70,6 +70,9 @@ Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Turing / Amper
 git clone https://github.com/williamkgmartin/ruskin-infer.git
 cd ruskin-infer
 uv venv && source .venv/bin/activate
+# Install build prerequisites first (needed by --no-build-isolation):
+uv pip install --index-url https://download.pytorch.org/whl/cu130 "torch>=2.14,<2.15"
+uv pip install "setuptools>=77" wheel ninja
 # Optional if system nvcc is missing or older than CUDA 13:
 # uv pip install nvidia-cuda-nvcc-cu13
 # Set RUSKIN_NATIVE_ARCH=1 for fast single-host builds (e.g. Colab L4: builds host CPU ISA + local GPU SM only)

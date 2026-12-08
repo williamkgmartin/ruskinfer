@@ -45,7 +45,7 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host` | 127.0.0.1 | Bind address |
-| `--port` | 1919 | Bind port |
+| `--port` | 8000 (`ruskin-serve` / `ruskin-infer serve`), 1919 (`freetoken.server.launch`) | Bind port (client subcommands below default to `:1919`; pass `--server` / `--base-url http://127.0.0.1:8000` or start the server with `--port 1919`) |
 | `--api-key` | `$FREETOKEN_API_KEY`, else off | Require the key on every route except `/health`, as `Authorization: Bearer <key>` or `x-api-key: <key>`; other requests get a 401 |
 | `--gpu` | GPU 0 | GPU to run on: a UUID from `nvidia-smi -L` or an `nvidia-smi` index; see [below](#choosing-a-gpu) |
 | `--max-running-requests` | 4 | Max concurrently running requests |
@@ -178,7 +178,7 @@ ruskin-infer shell                                    # attach to a running serv
 ruskin-infer shell --model ~/models/Qwen3.6-35B-A3B   # serve + chat in one process
 ```
 
-- Attach mode talks to `--server URL` (default `http://127.0.0.1:1919`)
+- Attach mode talks to `--server URL` (default `http://127.0.0.1:1919`; pass `--server http://127.0.0.1:8000` for default `ruskin-serve`)
 - `--api-key KEY` (default `$FREETOKEN_API_KEY`) attaches to a server started with `--api-key`; with `--model` the shell uses that server's own key
 - `/help` inside the shell lists the commands (`/think`, `/cache`, `/reset`).
 
@@ -188,7 +188,7 @@ ruskin-infer shell --model ~/models/Qwen3.6-35B-A3B   # serve + chat in one proc
 ruskin-infer ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json] <subcommand>
 ```
 
-`--api-key` defaults to `$FREETOKEN_API_KEY`.
+`--api-key` defaults to `$FREETOKEN_API_KEY`. Pass `--base-url http://127.0.0.1:8000` when targeting a default `ruskin-serve` instance.
 
 | Subcommand | Endpoint | Purpose |
 |---|---|---|
@@ -216,7 +216,7 @@ Code and Hermes need no declaration.
 
 | Flag | Meaning |
 |---|---|
-| `--server URL` | Server to point the agent at (default `http://127.0.0.1:1919`) |
+| `--server URL` | Server to point the agent at (default `http://127.0.0.1:1919`; pass `http://127.0.0.1:8000` for default `ruskin-serve`) |
 | `--api-key KEY` | Key of a server started with `--api-key` (default `$FREETOKEN_API_KEY`). The agent gets it in its environment; Hermes and OpenClaw keep it in their config files |
 | `--dry-run` | Print the planned config changes and command, touch nothing |
 | `-y`, `--yes` | Approve install/config prompts |
@@ -272,7 +272,7 @@ ruskin-infer bench serve --workload aime --save main.json                     # 
 ```
 
 The standard end-to-end speed number for PRs and issues. It only sends requests to a running
-server (`--base-url`, default `http://127.0.0.1:1919`); how the server is launched is part of
+server (`--base-url`, default `http://127.0.0.1:1919`; pass `--base-url http://127.0.0.1:8000` for default `ruskin-serve`); how the server is launched is part of
 the report. `--backend` picks the endpoint, with the names `vllm bench serve` uses: `openai`
 (default) sends the raw prompt to `/v1/completions`, `openai-chat` sends it as a user message to
 `/v1/chat/completions`, so the chat template applies. Without the template a reasoning model

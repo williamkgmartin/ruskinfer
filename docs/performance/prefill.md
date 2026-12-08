@@ -1,3 +1,4 @@
+<!-- Modified by William Martin (2026) for ruskin-infer (Apache-2.0). -->
 # Speeding up prefill with offloaded experts
 
 This guide applies to the `offload` and `hybrid` MoE strategies (see

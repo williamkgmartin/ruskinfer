@@ -78,6 +78,40 @@ def _cuda_available_quiet() -> tuple[bool, str]:
     return avail, " ".join(msgs)
 
 
+def _extract_gpu_arg(extra_args: list[str] | tuple[str, ...]) -> str | None:
+    """Return the value of ``--gpu`` from forwarded engine args without consuming it."""
+    val: str | None = None
+    it = iter(extra_args)
+    for tok in it:
+        if tok == "--gpu":
+            val = next(it, None)
+        elif tok.startswith("--gpu="):
+            val = tok.split("=", 1)[1]
+    return val.strip() if val else None
+
+
+def _resolve_cuda_device_index(gpu_arg: str | None) -> int:
+    """Best-effort map of a ``--gpu`` index or UUID prefix to a torch CUDA device index."""
+    if not gpu_arg:
+        return 0
+    import torch
+
+    count = torch.cuda.device_count()
+    if count <= 1:
+        return 0
+    if gpu_arg.isdigit():
+        idx = int(gpu_arg)
+        return idx if 0 <= idx < count else 0
+    needle = gpu_arg.lower()
+    if needle.startswith("gpu-"):
+        needle = needle[4:]
+    for idx in range(count):
+        uuid = str(getattr(torch.cuda.get_device_properties(idx), "uuid", "")).lower()
+        if uuid and (uuid.startswith(needle) or f"gpu-{uuid}".startswith(gpu_arg.lower())):
+            return idx
+    return 0
+
+
 def detect_serve_hardware(device: int = 0) -> ServeHardware:
     ram_total = ram_avail = 0.0
     try:
@@ -376,7 +410,8 @@ def main(argv: list[str] | None = None, *, prog: str = "ruskin-serve") -> None:
         raise SystemExit(2)
 
     cuda_ok, cuda_warn = _cuda_available_quiet()
-    hw = detect_serve_hardware()
+    gpu_idx = _resolve_cuda_device_index(_extract_gpu_arg(extra)) if cuda_ok else 0
+    hw = detect_serve_hardware(device=gpu_idx)
     ms = inspect_model_for_serve(model_path, ns.lora)
     plan = plan_serve(
         model_path,
@@ -402,7 +437,8 @@ def main(argv: list[str] | None = None, *, prog: str = "ruskin-serve") -> None:
     if not cuda_ok:
         detail = f" {cuda_warn}" if cuda_warn else ""
         print(
-            f"Error: CUDA GPU not detected.{detail} Run `ruskin doctor` to diagnose your driver/PyTorch CUDA setup.",
+            f"Error: CUDA GPU not detected.{detail} Check `nvidia-smi` and your PyTorch CUDA installation "
+            "(e.g. `python -c \"import torch; print(torch.version.cuda, torch.cuda.is_available())\"`).",
             file=sys.stderr,
         )
         raise SystemExit(1)

@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a crash, incorrect output, LoRA loading error, or performance regression in ruskin-infer
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **ruskin-infer**. Please include your hardware, model/adapter details, and the `--plan` output so we can reproduce the issue quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, expected behavior, and actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & `--plan` output
+      description: Exact `ruskin-serve` / `ruskin-infer` command (and `ruskin-serve ... --plan` output if applicable).
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: model
+    attributes:
+      label: Model & LoRA adapter
+      description: Base model (HF repo or GGUF quant filename) and LoRA adapter details (dense-only vs routed-expert / `--sparse-experts`, if used).
+      placeholder: |
+        Base model: unsloth/Qwen4-35B-A3B-GGUF (UD-IQ4_XS)
+        LoRA adapter: runs/qwen4_sft/adapter.gguf (dense + routed experts, rank 16)
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, GPU model & VRAM, system RAM, Python, PyTorch, CUDA driver/nvcc, and `ruskin-infer --version`.
+      placeholder: |
+        - OS: Ubuntu 24.04 / WSL2
+        - GPU: RTX 4060 Laptop (8 GB VRAM) / Colab L4 (22 GB VRAM)
+        - RAM: 32 GB
+        - Python / PyTorch / CUDA: 3.12 / 2.14.1+cu130 / nvcc 13.0
+        - ruskin-infer: 0.1.0 (git sha)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Traceback
+      description: Full error traceback or relevant server logs.
+      render: text

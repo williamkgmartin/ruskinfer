@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: ruskin (LoRA Trainer) Issues
+    url: https://github.com/williamkgmartin/ruskin/issues
+    about: Issues related to training or exporting GGUF LoRA adapters with ruskin.
+  - name: Upstream FreeToken
+    url: https://github.com/FlashML-org/FreeToken/issues
+    about: General-purpose base-model serving issues unrelated to ruskin-infer or GGUF LoRA.
+  - name: Report a Security Vulnerability
+    url: https://github.com/williamkgmartin/ruskin-infer/security/advisories/new
+    about: Please report security vulnerabilities privately via GitHub Security Advisories.

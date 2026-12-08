@@ -1,3 +1,4 @@
+<!-- Modified by William Martin (2026) for ruskin-infer (Apache-2.0). -->
 # benchmarks
 
 Run from the repo root with `PYTHONPATH=python:.`, pinned to one GPU
@@ -19,6 +20,6 @@ batch size x miss rate.
 python benchmarks/bench_offload_cache_copy.py
 ```
 
-For host RAM vs PCIe bandwidth and the offload/hybrid backend pick, use `ft bench bw`
+For host RAM vs PCIe bandwidth and the offload/hybrid backend pick, use `ruskin-infer bench bw`
 instead — it writes the JSON profile the engine reads. For end-to-end prefill / decode
-speed of a served model, use [`ft bench serve`](../docs/cli.md#ft-bench-serve).
+speed of a served model, use [`ruskin-infer bench serve`](../docs/cli.md#ruskin-infer-bench-serve).

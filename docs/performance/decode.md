@@ -1,3 +1,4 @@
+<!-- Modified by William Martin (2026) for ruskin-infer (Apache-2.0). -->
 # Speeding up decode
 
 Decode is memory-bound: each step reads the weights it needs once and does
@@ -162,7 +163,7 @@ gain scale with free VRAM; the other rows do not:
   much of earlier prompts can be reused later, so it is a tradeoff of its own:
   more cached states mean more prefix reuse and fewer slots. One Qwen3.6 GDN
   state (all 30 GDN layers) is about 64 MB, the size of 36 expert slots.
-  `ft ctl cache` shows the pools; `ft ctl cache --mamba N` sets the GDN pool to
+  `ruskin-infer ctl cache` shows the pools; `ruskin-infer ctl cache --mamba N` sets the GDN pool to
   N states in all (24 by default, at least 4 per running request) and `--swa N`
   the window pool in tokens. A resize clears all cached prefixes and changes
   only the pools you name: to turn freed states into expert slots, raise

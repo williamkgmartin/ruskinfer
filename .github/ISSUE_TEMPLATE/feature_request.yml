@@ -1,0 +1,40 @@
+name: Feature Request
+description: Suggest support for a new GGUF LoRA architecture, serving feature, or performance improvement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - GGUF LoRA / Adapter Support
+        - Model Architecture / Loader
+        - Low-VRAM / MoE Offload Performance
+        - OpenAI / Anthropic API & Tool Calling
+        - CLI / Packaging / Build
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem / Motivation
+      description: What workflow or model are you trying to run, and what is currently missing or slow?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired CLI flags, API behavior, or architecture support.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Target hardware (GPU VRAM / RAM), links to HF/GGUF checkpoints, or related `ruskin` trainer PRs/issues.

@@ -17,13 +17,24 @@ build-backend = "build_backend"
 backend-path = ["."]
 
 [project]
+# Kept as `freetoken-kernel-cache` for runtime discovery by `freetoken.kernel.utils`.
+# Distributed as GitHub Release wheel assets alongside `ruskin-infer` (not uploaded to PyPI).
 name = "freetoken-kernel-cache"
 dynamic = ["version"]
 description = "Prebuilt TVM FFI kernel cache for ruskin-infer / FreeToken"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "William Martin" },
+    { name = "FlashML Team (upstream FreeToken)" },
+]
 dependencies = ["apache-tvm-ffi==0.1.13.post3"]
+
+[project.urls]
+Homepage = "https://github.com/williamkgmartin/ruskin-infer"
+Repository = "https://github.com/williamkgmartin/ruskin-infer"
+Issues = "https://github.com/williamkgmartin/ruskin-infer/issues"
 
 # Provenance pin: PyPI's torch 2.14.1 is itself the cu130 build, but this index serves
 # ONLY cu130 wheels, so an isolated build can never resolve a different-CUDA torch and

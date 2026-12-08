@@ -28,7 +28,7 @@ Commands:
 Examples:
   ruskin-infer serve model.gguf --lora my-lora=runs/sft/adapter.gguf
   ruskin-infer bench bw --model model.gguf
-  ruskin-infer shell --port 8000
+  ruskin-infer shell --server http://127.0.0.1:8000
 
 Run "ruskin-infer <command> --help" for command options, or "ruskin-infer --version".""",
         file=file,
