@@ -122,6 +122,7 @@ def _router_triton_kernel(
     offs_k = tl.arange(0, BLOCK_K)
     mask_k = offs_k < K
     selected_vals = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
+    selected_logit = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
     selected_idx = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.int32)
 
     cur = ranked
@@ -134,6 +135,9 @@ def _router_triton_kernel(
         )[:, None]
         slot = offs_k[None, :] == k
         selected_vals = tl.where(slot, win_activated, selected_vals)
+        if SIGMOID and RENORMALIZE:
+            win_logit = tl.sum(tl.where(offs_n[None, :] == win_lane, logits, 0.0), axis=1)[:, None]
+            selected_logit = tl.where(slot, win_logit, selected_logit)
         selected_idx = tl.where(slot, win_lane, selected_idx)
         cur = tl.where(offs_n[None, :] == win_lane, -float("inf"), cur)
 
@@ -143,7 +147,14 @@ def _router_triton_kernel(
     if RENORMALIZE:
         routed_sum = tl.sum(tl.where(mask_k[None, :], selected_vals, 0.0), axis=1)[:, None]
         if SIGMOID:
-            selected_vals = tl.div_rn(selected_vals, routed_sum + 1e-20)
+            # Underflow fallback: when every selected sigmoid is ~0 in fp32 (all logits below ~-100) the
+            # upstream formula gives 0/1e-20 = 0, silently zeroing the token's routed output. The ratio is still
+            # well defined: normalise exp(log_sigmoid(x) - max) instead. Normal rows keep the bit-exact path.
+            ls = tl.minimum(selected_logit, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(selected_logit)))
+            ls = tl.where(mask_k[None, :], ls, -float("inf"))
+            e = tl.exp(ls - tl.max(ls, axis=1)[:, None])
+            stable = e / tl.sum(e, axis=1)[:, None]
+            selected_vals = tl.where(routed_sum >= 1e-30, tl.div_rn(selected_vals, routed_sum + 1e-20), stable)
         else:
             selected_vals = selected_vals / tl.where(routed_sum > 0.0, routed_sum, 1.0)
     if HAS_MISS_PRUNE:

@@ -106,8 +106,11 @@ def _fused_add_rmsnorm_kernel(
     if GEMMA:
         w = w + 1.0
     z = x + r
-    tl.store(R + roff + cols, z.to(R.dtype.element_ty), mask=mask)
+    # Reduce BEFORE storing R. With the store first, Triton 3.8 (sm_89) re-reads R for the cross-warp
+    # reduction whenever BLOCK < num_warps*32 (e.g. H=33 -> BLOCK=64 at 4/8 warps), so some threads sum
+    # x + (x + r): wrong and nondeterministic rows (found by tests/harness, case H=33 N=232 fp32).
     inv = tl.math.rsqrt(tl.sum(z * z, axis=0) / H + eps)
+    tl.store(R + roff + cols, z.to(R.dtype.element_ty), mask=mask)
     y = z * inv * w
     tl.store(X + xoff + cols, y.to(X.dtype.element_ty), mask=mask)
 
@@ -124,6 +127,7 @@ def _rmsnorm(input, weight, eps, out, gemma: bool):
     import torch
 
     assert weight.ndim == 1 and input.shape[-1] == weight.shape[0]
+    weight = weight.contiguous()  # the kernel reads W + cols: a strided weight would be read wrong
     H = input.shape[-1]
     if input.ndim < 2 or input.ndim > 3:
         # Collapse leading dims (rare: never hit by the shipped models, which pass
@@ -131,11 +135,14 @@ def _rmsnorm(input, weight, eps, out, gemma: bool):
         # input, so this path is out-of-place only.
         assert out is None, "rmsnorm on <2D/>3D input must be out-of-place"
         return _rmsnorm(input.reshape(-1, H), weight, eps, None, gemma).reshape(input.shape)
-    assert input.stride(-1) == 1  # norm axis must be unit-stride (as flashinfer requires)
+    if input.stride(-1) != 1 and H != 1:  # the kernel reads the norm axis at unit stride (as flashinfer requires)
+        input = input.contiguous()
+    if out is not None and out.stride(-1) != 1 and H != 1:
+        raise ValueError("rmsnorm: out must have a unit-stride last dim")
     if out is None:
         out = torch.empty_like(input)
     else:
-        assert out.shape == input.shape and out.stride(-1) == 1
+        assert out.shape == input.shape and (out.stride(-1) == 1 or H == 1)
     A, B, sxa, sxb = _leading(input)
     _, _, soa, sob = _leading(out)
     contig = input.ndim == 2 and input.is_contiguous() and out.is_contiguous()
@@ -163,10 +170,12 @@ def gemma_rmsnorm(input, weight, eps: float = 1e-6, out=None, enable_pdl: bool =
 
 def _fused_add_rmsnorm(input, residual, weight, eps, gemma: bool):
     assert weight.ndim == 1 and input.shape[-1] == weight.shape[0]
+    weight = weight.contiguous()  # the kernel reads W + cols: a strided weight would be read wrong
     assert input.shape == residual.shape
     H = input.shape[-1]
     assert 2 <= input.ndim <= 3
-    assert input.stride(-1) == 1 and residual.stride(-1) == 1
+    if H != 1 and (input.stride(-1) != 1 or residual.stride(-1) != 1):  # in place, so it cannot go through a copy
+        raise ValueError("fused_add_rmsnorm: input and residual must have a unit-stride last dim")
     A, B, sxa, sxb = _leading(input)
     _, _, sra, srb = _leading(residual)
     contig = input.ndim == 2 and input.is_contiguous() and residual.is_contiguous()

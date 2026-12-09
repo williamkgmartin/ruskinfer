@@ -20,9 +20,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait, gdc_launch_dependents
-from triton.language import target_info
 
 from freetoken.utils.arch import is_rocm, is_sm90_supported
+
+_IS_HIP = tl.constexpr(is_rocm())
 
 SILU = 0
 GELU = 1
@@ -54,7 +55,7 @@ def _pdl_supported() -> bool:
 
 @triton.jit
 def _fast_tanh(x):
-    if target_info.is_hip():
+    if _IS_HIP:
         return libdevice.tanh(x)
     # PTX tanh.approx.f32 — single HW op, matches flashinfer math::tanh.
     return tl.inline_asm_elementwise(
@@ -65,7 +66,7 @@ def _fast_tanh(x):
 
 @triton.jit
 def _fast_ex2(x):
-    if target_info.is_hip():
+    if _IS_HIP:  # host-resolved constexpr: torch.compile re-captures this source and drops the target_info module
         return libdevice.exp2(x)
     # PTX ex2.approx.f32 — matches __expf fast path used by flashinfer silu.
     return tl.inline_asm_elementwise(
@@ -140,6 +141,9 @@ def _act_and_mul(
     assert x.is_cuda and x.is_contiguous()
     d = x.shape[-1] // 2
     out_shape = x.shape[:-1] + (d,)
+    if out is not None and not out.is_contiguous():
+        # the kernel writes row * d: a strided ``out`` would be over-run (and reshape would silently copy it)
+        return out.copy_(_act_and_mul(kind, x, None, alpha, limit))
     if out is None:
         out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
     x2 = x.reshape(-1, x.shape[-1])

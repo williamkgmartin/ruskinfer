@@ -135,7 +135,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
-            p_h0 = h0 + bos * HV * V * K
+            # initial_state is [N, HV, V, K]: index by sequence, not by its first token (bos = n * T, or
+            # cu_seqlens[n]), which read far past the tensor for every sequence after the first
+            p_h0 = h0 + i_n.to(tl.int64) * HV * V * K
         p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
@@ -233,10 +235,18 @@ def fused_recurrent_gated_delta_rule_fwd(
     num_warps = 1
 
     o = q.new_empty(NK, *v.shape)
+    if initial_state is None:  # documented as optional: start from a zero state
+        initial_state = q.new_zeros(N, HV, V, K, dtype=torch.float32)
     if inplace_final_state:
+        if ssm_state_indices is None:
+            # the kernel stores through ssm_state_indices unconditionally in this mode
+            raise ValueError("inplace_final_state=True requires ssm_state_indices (pass inplace_final_state=False "
+                             "to get per-token states instead)")
         final_state = initial_state
     else:
-        final_state = q.new_empty(T, HV, V, K, dtype=initial_state.dtype)
+        # one state per token: the kernel stores row (bos + t), and bos = n * T for equal-length batches, so the
+        # buffer needs B * T rows (it used to be T rows: every sequence after the first wrote out of bounds)
+        final_state = q.new_empty(B * T, HV, V, K, dtype=initial_state.dtype)
 
     stride_init_state_token = initial_state.stride(0)
     stride_final_state_token = final_state.stride(0)
