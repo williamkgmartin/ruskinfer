@@ -139,7 +139,7 @@ def _get_sm_count(device: torch.device) -> int:
 
 def calc_rows_per_block(M: int, device: torch.device) -> int:
     sm_count = _get_sm_count(device)
-    rows_per_block = triton.next_power_of_2(triton.cdiv(M, 2 * sm_count))
+    rows_per_block = triton.next_power_of_2(max(1, triton.cdiv(M, 2 * sm_count)))  # M == 0: empty batch
     rows_per_block = min(rows_per_block, MAX_ROWS_PER_BLOCK)
     return rows_per_block
 
@@ -161,21 +161,21 @@ def _layer_norm_fwd(
         group_size = N
     assert N % group_size == 0
     ngroups = N // group_size
-    assert x.stride(-1) == 1
+    assert x.stride(-1) == 1 or N == 1  # a size-1 dim's stride is never used (only offset 0)
     if z is not None:
-        assert z.stride(-1) == 1
+        assert z.stride(-1) == 1 or N == 1
         assert z.shape == (M, N)
     assert weight.shape == (N,)
-    assert weight.stride(-1) == 1
+    assert weight.stride(-1) == 1 or N == 1
     if bias is not None:
-        assert bias.stride(-1) == 1
+        assert bias.stride(-1) == 1 or N == 1
         assert bias.shape == (N,)
     # allocate output
     if out is not None:
         assert out.shape == x.shape
     else:
         out = torch.empty_like(x)
-    assert out.stride(-1) == 1
+    assert out.stride(-1) == 1 or N == 1
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
         if not is_rms_norm
@@ -237,12 +237,12 @@ def rms_norm_gated(
     x_shape_og = x.shape
     # reshape input data into 2D tensor
     x = x.reshape(-1, x.shape[-1])
-    if x.stride(-1) != 1:
+    if x.stride(-1) != 1 and x.shape[-1] != 1:
         x = x.contiguous()
     if z is not None:
         assert z.shape == x_shape_og
         z = z.reshape(-1, z.shape[-1])
-        if z.stride(-1) != 1:
+        if z.stride(-1) != 1 and z.shape[-1] != 1:
             z = z.contiguous()
     weight = weight.contiguous()
     if bias is not None:

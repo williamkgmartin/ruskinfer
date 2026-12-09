@@ -79,7 +79,7 @@ def _sm_partial(
     if HAS_TEMP:
         inv_t = 1.0 / tl.load(temp_ptr + row)
     else:
-        inv_t = 1.0 / temp_scalar
+        inv_t = 1.0 / temp_scalar.to(tl.float32)  # torch.compile passes Python floats as fp64
     base = row * row_stride
     start = sp * CHUNK
     end = tl.minimum(start + CHUNK, V)
@@ -112,7 +112,7 @@ def _sm_finalize(
     if HAS_TEMP:
         inv_t = 1.0 / tl.load(temp_ptr + row)
     else:
-        inv_t = 1.0 / temp_scalar
+        inv_t = 1.0 / temp_scalar.to(tl.float32)  # torch.compile passes Python floats as fp64
 
     goff = tl.arange(0, G_POW2)
     gmask = goff < G
@@ -133,8 +133,15 @@ def _sm_finalize(
         tl.store(probs_ptr + base + offs, p, mask=mask)
 
 
+def _unit_cols(t):
+    """Dense row-major input. The kernels read columns at unit stride, and the row stride they are given is also used
+    for their freshly allocated (contiguous) outputs: a row-sliced input made softmax write past ``probs`` into the
+    caller's logits. ``.float()`` keeps a strided layout, so this copies only when the input is not contiguous."""
+    return t.contiguous()
+
+
 def softmax(logits, temperature=None, enable_pdl=None):
-    logits = logits.float()
+    logits = _unit_cols(logits.float())
     B, V = logits.shape
     if B == 0:
         return logits.clone()
@@ -165,7 +172,7 @@ _SR_CFGS = [
 
 
 def top_p_renorm_probs(probs, top_p):
-    probs = probs.float()
+    probs = _unit_cols(probs.float())
     return _topp(probs, _topp_target(top_p, probs.size(0), probs.device), None, False)
 
 
@@ -276,7 +283,7 @@ def _zeros_thr(B, dev):
 
 def sampling_from_probs(probs, indices=None, deterministic=True, generator=None,
                         check_nan=False, seed=None, offset=None, return_valid=False):
-    probs = probs.float()
+    probs = _unit_cols(probs.float())
     src = probs if indices is None else probs[indices].contiguous()
     out = _draw(src, _zeros_thr(src.size(0), src.device), seed, offset)
     out = out.to(indices.dtype) if indices is not None else out
@@ -285,7 +292,7 @@ def sampling_from_probs(probs, indices=None, deterministic=True, generator=None,
 
 def top_p_sampling_from_probs(probs, top_p, indices=None, deterministic=True, generator=None,
                               check_nan=False, seed=None, offset=None, return_valid=False):
-    probs = probs.float()
+    probs = _unit_cols(probs.float())
     src = probs if indices is None else probs[indices].contiguous()
     out = _topp(src, _topp_target(top_p, src.size(0), src.device), None, True, seed, offset)
     out = out.to(indices.dtype) if indices is not None else out
@@ -620,13 +627,13 @@ def _topp_target(top_p, B, dev):
 
 
 def top_k_renorm_probs(probs, top_k):
-    probs = probs.float()
+    probs = _unit_cols(probs.float())
     return _topk(probs, _topk_target(top_k, probs.size(0), probs.device), False)
 
 
 def top_k_sampling_from_probs(probs, top_k, indices=None, deterministic=True, generator=None,
                               check_nan=False, seed=None, offset=None, return_valid=False):
-    probs = probs.float()
+    probs = _unit_cols(probs.float())
     src = probs if indices is None else probs[indices].contiguous()
     out = _topk(src, _topk_target(top_k, src.size(0), src.device), True, seed, offset)
     out = out.to(indices.dtype) if indices is not None else out
@@ -637,7 +644,7 @@ def top_k_top_p_sampling_from_probs(probs, top_k, top_p, indices=None,
                                     filter_apply_order="top_k_first", deterministic=True,
                                     generator=None, check_nan=False, seed=None, offset=None,
                                     return_valid=False):
-    probs = probs.float()
+    probs = _unit_cols(probs.float())
     src = probs if indices is None else probs[indices].contiguous()
     B = src.size(0)
     out = _topp(src, _topp_target(top_p, B, src.device), _topk_target(top_k, B, src.device), True, seed, offset)

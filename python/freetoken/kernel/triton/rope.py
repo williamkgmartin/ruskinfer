@@ -104,6 +104,7 @@ def apply_rope_with_cos_sin_cache_inplace(
         raise ValueError("cos_sin_cache should be float32")
     assert query.is_cuda and key.is_cuda and positions.is_cuda
     assert cos_sin_cache.is_contiguous()
+    positions = positions.contiguous()  # the kernel reads POS + token: a strided positions tensor rotated wrongly
 
     nnz = query.shape[0]
     if nnz == 0:

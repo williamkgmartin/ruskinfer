@@ -79,9 +79,10 @@ def mul_mat(w: torch.Tensor, ggml_type: int, x: torch.Tensor, *, out: torch.Tens
         out = torch.empty(*lead, m, w.shape[-2], dtype=x.dtype, device=x.device)
     if not uses_mmvq(ggml_type, m):
         _check_mmq_tail(w, ggml_type, k)
-    # the kernels read strided rows that start 16-byte aligned (MMQ's quantizer loads 4 values at a time)
-    if not x.is_contiguous() and (x.stride(-1) != 1 or x.data_ptr() % 16 or any(s * x.element_size() % 16 for s in x.stride()[:-1])):
-        x = x.contiguous()
+    # the kernels read rows that start 16-byte aligned (MMQ's quantizer loads 4 values at a time): that holds for the
+    # base pointer of a contiguous x too (a contiguous view at an odd offset crashed with "misaligned address")
+    if x.stride(-1) != 1 or x.data_ptr() % 16 or (not x.is_contiguous() and any(s * x.element_size() % 16 for s in x.stride()[:-1])):
+        x = x.clone(memory_format=torch.contiguous_format)  # .contiguous() would return the misaligned view as is
     _module().mul_mat(w, ggml_type, x, out, xq)
     return out
 

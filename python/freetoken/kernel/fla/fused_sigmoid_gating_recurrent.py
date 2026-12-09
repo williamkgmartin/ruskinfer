@@ -16,6 +16,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -73,6 +74,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
     """
+    # torch.compile passes Python-float args as fp64: pin them to fp32 so the loop-carried state keeps its type
+    scale = scale.to(tl.float32)
+    softplus_beta = softplus_beta.to(tl.float32)
+    softplus_threshold = softplus_threshold.to(tl.float32)
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
@@ -194,13 +199,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # Apply softplus with numerical stability
         softplus_x = tl.where(
             beta_x <= softplus_threshold,
-            (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
+            (1.0 / softplus_beta) * libdevice.log1p(libdevice.exp(beta_x)),
             x,
         )
-        b_g = -tl.exp(b_A_log) * softplus_x
+        # gates are per (token, head) scalars: exact libdevice math costs nothing here, while the approximate
+        # tl.exp / log(1 + e^x) error compounds multiplicatively in the carried state over every decode step
+        b_g = -libdevice.exp(b_A_log) * softplus_x
 
         # Compute beta = sigmoid(b)
-        b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+        b_beta = 1.0 / (1.0 + libdevice.exp(-b_b))
 
         # Apply L2 normalization if enabled
         if USE_QK_L2NORM_IN_KERNEL:
@@ -213,7 +220,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         if IS_KDA:
             b_h *= tl.exp(b_g[:, None])
         else:
-            b_h *= tl.exp(b_g)
+            b_h *= libdevice.exp(b_g)
 
         if STASH_INPUTS:
             b_v_in = b_v
@@ -320,6 +327,21 @@ def fused_sigmoid_gating_delta_rule_update(
     [rows, steps, HV] / [rows, steps, HV], indexed by batch row: each token's l2-normed k,
     raw v and gates, for ``gdn_state_replay``.
     """
+    def _addressable(t, inner):
+        # The kernel addresses token n*T+t of a [B, T, heads, inner] tensor as base + (n*T+t)*stride(1) + head*inner
+        # + i: column slices of a fused projection (only stride(1) differs) work in place, anything else (a
+        # batch-sliced or head/elementwise-strided view) was read from the wrong memory -- copy those.
+        if t.stride(-1) == 1 and (t.ndim < 4 or t.shape[-2] == 1 or t.stride(-2) == inner) and \
+                (t.shape[0] == 1 or t.stride(0) == t.shape[1] * t.stride(1)):
+            return t
+        return t.contiguous()
+
+    q, k = _addressable(q, q.shape[-1]), _addressable(k, k.shape[-1])
+    v = _addressable(v, v.shape[-1])
+    if b.ndim == 3:
+        b = _addressable(b, 1)
+    if a.ndim == 3 and not is_kda:
+        a = _addressable(a, 1)
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
     stride_k = k.stride()[1]
