@@ -488,7 +488,7 @@ def main(argv: list[str] | None = None, *, prog: str = "ruskin-serve") -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-seq-len", type=int, default=None,
-                    help="Max context length (default: auto by VRAM: 16640 <=12 GB, 32768 <=24 GB, 65536 >24 GB)")
+                    help="Max context length (default: auto by VRAM: 16640 <= 12 GiB, 32768 <= 24 GiB, 65536 above (available VRAM))")
     ap.add_argument("--kv-cache-dtype", default="auto")
     ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable native MTP speculative decoding")
     ap.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Print resolved plan and exit without serving")
