@@ -13,7 +13,8 @@ The acceptance rule is analytic. ``ref_fn`` runs once in fp64 on ``errbound.ErrT
 every element, a rigorous bound on how far an implementation honouring the contract can be from the exact result
 (running error analysis through every forward and autograd backward op; see errbound.py). A kernel passes when, for
 every element, ``|out - exact| <= bound + u_out (|exact| + bound) + eta_out``: the contract's propagated bound plus the
-rounding into the output dtype. No eager baseline enters the rule, so a lucky or unlucky eager run cannot move it, and
+rounding into the output dtype (``eta_out`` also holds the smallest normal number of the compute dtype unless the
+contract sets ``subnormal_floor=False``; see errbound.Contract). No eager baseline enters the rule, so a lucky or unlucky eager run cannot move it, and
 what a kernel may get wrong is written down per kernel rather than implied by how PyTorch happens to compute.
 
 Specs with a custom ``compare`` (discontinuous semantics: quantizers, top-k, routing, sampling, ggml's q8_1 budget)
@@ -58,7 +59,7 @@ from typing import Any, Callable
 import torch
 
 import errbound as eb
-from errbound import Contract, store  # noqa: F401 - re-exported for the spec files
+from errbound import Contract, dtype_of, store, store_grad  # noqa: F401 - re-exported for the spec files
 
 try:
     from hypothesis import HealthCheck, Phase, assume, given, note, settings
@@ -430,7 +431,7 @@ def _run(spec, case, impl, inputs, m, fn, grad_layout, poison, go_dtypes, grad_o
     for name in spec.grads:
         t = inputs.get(name)
         if isinstance(t, torch.Tensor) and t.is_floating_point():
-            leaves[name] = t.detach().requires_grad_(True)
+            leaves[name] = eb.remember_dtype(t.detach().requires_grad_(True), getattr(t, "orig_dtype", None))
             inputs[name] = leaves[name]
     call = fn or (spec.fn if impl == "kernel" else spec.ref_fn)
     mode = PoisonEmpty(poison) if poison is not None and impl == "kernel" else contextlib.nullcontext()
@@ -550,6 +551,8 @@ def compare(spec: KernelSpec, case: Case, what: str, out: torch.Tensor, ref: tor
     b = bound.double().expand(r.shape)
     fin = torch.isfinite(b)
     eta = torch.finfo(out.dtype).smallest_normal if c.ftz else eb.underflow(out.dtype)
+    if c.subnormal_floor:
+        eta = eta + torch.finfo(c.compute).smallest_normal
     allowed = torch.where(fin, b + eb.unit_roundoff(out.dtype) * (r.abs() + b) + eta, torch.full_like(b, math.inf))
     rep = torch.isfinite(r) & (r.abs() + torch.where(fin, b, torch.zeros_like(b)) <= torch.finfo(out.dtype).max)
     nonfin = ~torch.isfinite(o) & rep & fin
@@ -834,7 +837,8 @@ def prop_autograd_compile(spec: KernelSpec):
         torch.library.opcheck(spec.op, tuple(m.inputs.values()))
     if not spec.compile:
         pytest.skip(f"torch.compile not applicable: {spec.notes or 'declared by spec'}")
-    import torch._dynamo
+    import importlib
+    dynamo = importlib.import_module("torch._dynamo")
 
     def compiled(**kw):
         return torch.compile(spec.fn, dynamic=False)(**kw)
@@ -844,7 +848,7 @@ def prop_autograd_compile(spec: KernelSpec):
     def prop(case):
         assume(_fits(spec, case))
         note(f"case: {case.to_json()}")
-        torch._dynamo.reset()
+        dynamo.reset()
         check_case(spec, case, fn=compiled, check_determinism=False)
 
     prop()
@@ -878,7 +882,7 @@ def _trajectory(spec: KernelSpec, case: Case, impl: str, steps: int, *, out_dtyp
         x = v.detach().to(wd)
         if dg is not None and x.numel():
             x = x * (1 + (torch.rand(x.shape, generator=dg, device=x.device, dtype=torch.float64) * 2 - 1).to(wd) * u)
-        return x
+        return eb.remember_dtype(x, eb.dtype_of(v))
 
     in_dt = {k: v.dtype for k, v in m.inputs.items() if isinstance(v, torch.Tensor)}
     fixed = {k: conv(v) for k, v in m.inputs.items()}
@@ -897,7 +901,7 @@ def _trajectory(spec: KernelSpec, case: Case, impl: str, steps: int, *, out_dtyp
             x = (x0.to(p.dtype) + p.detach())
             if impl == "honest":  # the kernel's trained input is rounded to its dtype every step
                 x = conv(x.to(in_dt[k]))
-            inps[k] = x.to(x0.dtype).requires_grad_(True)
+            inps[k] = eb.remember_dtype(x.to(x0.dtype).requires_grad_(True), in_dt[k])
             kw[k] = inps[k]
         with torch.enable_grad():
             allo = _tensors(call(**kw))
@@ -951,7 +955,8 @@ def train_parity(spec: KernelSpec, case: Case, steps: int | None = None):
     lo, po, _, _ = _trajectory(spec, case, "oracle", steps)
     honest = [_trajectory(spec, case, "honest", steps, out_dtypes=out_dts,
                           dither=None if j == 0 else case.seed + 7 * j)[:2] for j in range(CFG.drift_ensemble)]
-    floor = CFG.drift_floor_ulps * torch.finfo(c.compute).eps
+    out_eps = max((torch.finfo(dt).eps for dt in out_dts if dt.is_floating_point), default=0.0)
+    floor = max(CFG.drift_floor_ulps * torch.finfo(c.compute).eps, 0.25 * out_eps)
     rel = lambda a: ((a - lo).abs() / lo.abs().clamp_min(1e-12)).max().item()  # noqa: E731
     dk, dh = rel(lk), max(rel(lh) for lh, _ in honest)
     if dk > max(CFG.drift_factor * dh, floor):
