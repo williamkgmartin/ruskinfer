@@ -211,5 +211,5 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   1.9x the tokens of bf16 in the same budget, same GSM8K accuracy; on an RTX PRO 6000, decode is
   +15% at 128K and prefill -2% at 32K, -8% to -12% at 128K. `--tp` > 1 and speculative decoding are
   refused at startup.
-- Qwen3.8-Flash-Next keeps a 47.7 GiB PLE n-gram table pinned in host RAM.
+- Qwen3.8-Flash-Next's PLE n-gram table is 47.7 GiB (FP8) in the HF checkpoints, which keep it pinned in host RAM. The `UD-IQ3_XXS` GGUF stores it in 26.8 GiB and serves it from disk when it doesn't fit in RAM; routed experts that don't fit are served from the GGUF mmap (`--moe-mapped-experts`). See the README for laptop numbers.
 - Gemma-4 serves MTP speculative decoding from an assistant sidecar: unsloth's GGUF repos ship `mtp-*.gguf` files for it; upstream's `google/gemma-4-*-it-assistant` HF release must first go through llama.cpp's `convert_hf_to_gguf.py`, then pass the resulting GGUF with `--spec-draft-model`, see [CLI reference](cli.md#speculative-decoding).
