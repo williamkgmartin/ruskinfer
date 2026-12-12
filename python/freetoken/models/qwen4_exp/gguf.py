@@ -86,6 +86,9 @@ def _nextn_blk(tensors: dict[str, int]) -> str | None:
 
 
 def _layer_to_gguf(blk: str, leaf_name: str, tensors: dict[str, int]) -> tuple[str, ...]:
+    # stacked experts fuse gate|up when the file stores them merged (llama.cpp, or freetoken.models.gguf.fuse_experts)
+    if leaf_name in ("mlp.experts.0.gate_proj", "mlp.experts.0.up_proj") and _has_tensor(tensors, f"{blk}.ffn_gate_up_exps"):
+        return (f"{blk}.ffn_gate_up_exps",)
     if leaf_name in ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z") and _has_tensor(tensors, f"{blk}.attn_qkv_gate"):
         return (f"{blk}.attn_qkv_gate",)
     if leaf_name in ("linear_attn.in_proj_b", "linear_attn.in_proj_a"):

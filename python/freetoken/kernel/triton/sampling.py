@@ -13,13 +13,14 @@ Design:
     down to one bit pattern, so the threshold is exactly the k-th largest prob (top-k, counts)
     or the value where the descending cumulative mass reaches p (top-p, exact per-bin mass).
     Every boundary tie is kept, matching flashinfer, then the same kernel renormalizes or
-    draws. No candidate buffer, data-dependent shape, or host sync is needed. Results are
-    exact up to fp32 atomic summation order.
+    draws. No candidate buffer, data-dependent shape, or host sync is needed. Probability
+    mass (the top-p bins, the top-k mass that scales p, the renormalization sum) is summed
+    as int64 fixed point (p * 2**60), so it is exact to 2**-60 per term and, integer addition
+    being associative, bitwise independent of atomic order: results are deterministic.
   * If a cooperative launch is unavailable, the same exact kernel is retried with one CTA
     per row; only parallelism changes.
   * deterministic, generator and check_nan exist for flashinfer signature compatibility and are
-    ignored; seed and offset are honored. Given a seed, top-k draws reproduce; top-p may pick a
-    different token on rows whose cumulative mass sits within fp32 rounding of p.
+    ignored; seed and offset are honored.
 """
 
 from __future__ import annotations
@@ -395,12 +396,18 @@ def _keep_tail(
 ):
     # Keep x >= thr over this chunk. This deliberately retains every boundary tie,
     # matching flashinfer's top-k and top-p filtering semantics.
-    s = 0.0
+    if DRAW:
+        s = 0.0
+    else:
+        s = tl.zeros([], tl.int64)  # renormalization mass in fixed point: exact, order-independent
     for s0 in tl.range(start, end, BLOCK):
         offs = s0 + tl.arange(0, BLOCK)
         mask = offs < end
         x = tl.load(probs_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-        s += tl.sum(tl.where(mask & (x >= thr), x, 0.0), 0)
+        if DRAW:
+            s += tl.sum(tl.where(mask & (x >= thr), x, 0.0), 0)
+        else:
+            s += tl.sum(tl.where(mask & (x >= thr), _fx(x), 0), 0)
     if DRAW:
         tl.store(psum_ptr + pid, s)
         _row_barrier(bar_ptr, need)
@@ -432,7 +439,7 @@ def _keep_tail(
     else:
         tl.atomic_add(ksum_ptr + row, s)
         _row_barrier(bar_ptr, need)
-        inv = 1.0 / tl.atomic_add(ksum_ptr + row, 0.0)
+        inv = (_FX / tl.atomic_add(ksum_ptr + row, 0).to(tl.float64)).to(tl.float32)
         for s0 in tl.range(start, end, BLOCK):
             offs = s0 + tl.arange(0, BLOCK)
             mask = offs < end
@@ -441,6 +448,13 @@ def _keep_tail(
 
 
 _PMBINS = 256
+_FX = tl.constexpr(1.152921504606847e18)  # 2**60: fixed-point scale for probability mass (sums up to 8 fit in int64)
+
+
+@triton.jit
+def _fx(x):
+    """fp32 mass -> int64 fixed point (exact for x >= 2**-37, else truncated by < 2**-60)."""
+    return (x * _FX).to(tl.int64)
 
 
 @triton.jit
@@ -448,8 +462,9 @@ def _pmass_round(
     probs_ptr, base, start, end, priv_ptr, mass_ptr, bar_ptr, target, lo, above, need,
     S: tl.constexpr, WIDTH: tl.constexpr, BINS: tl.constexpr, BLOCK: tl.constexpr,
 ):
-    # top-p round over the bit pattern: per-bin MASS (exact up to fp32 atomic order) via scatter-add into this
-    # CTA's private buffer, then one reduction into the row buffer, so the bin holding the p crossing is known
+    # top-p round over the bit pattern: per-bin MASS (int64 fixed point: exact and order-independent) via
+    # scatter-add into this CTA's private buffer, then one reduction into the row buffer, so the bin holding the p
+    # crossing is known
     jj = tl.arange(0, BINS)
     for s0 in tl.range(start, end, BLOCK):
         offs = s0 + tl.arange(0, BLOCK)
@@ -461,7 +476,7 @@ def _pmass_round(
             inrange = mask & (y >= lo) & (y <= _INF_BITS)
         else:
             inrange = mask & (y >= lo) & (d < WIDTH) & (y <= _INF_BITS)
-        tl.atomic_add(priv_ptr + tl.where(inrange, d >> S, 0), x, mask=inrange)
+        tl.atomic_add(priv_ptr + tl.where(inrange, d >> S, 0), _fx(x), mask=inrange)
     # every warp's scatter-adds must land before any thread reads the private bins back
     tl.debug_barrier()
     tl.atomic_add(mass_ptr + jj, tl.load(priv_ptr + jj))
@@ -472,7 +487,7 @@ def _pmass_round(
     ok = above + total - prefix + m >= target
     # p above the total mass (fp rounding at p = 1): keep the whole bracket
     j = tl.maximum(tl.max(tl.where(ok, jj, -1)), 0)
-    prefix_j = tl.sum(tl.where(jj <= j, m, 0.0))
+    prefix_j = tl.sum(tl.where(jj <= j, m, 0))
     return lo + (j << S), above + total - prefix_j
 
 
@@ -502,22 +517,23 @@ def _topp_fused(
         lo, above_i = _bits_round(probs_ptr, base, start, end, hk + 2 * KBINS, brow, tk, lo, above_i, 3 * G, 7, 1 << 15, KBINS, BLOCK)
         lo, above_i = _bits_round(probs_ptr, base, start, end, hk + 3 * KBINS, brow, tk, lo, above_i, 4 * G, 0, 1 << 7, KBINS, BLOCK)
         thr_k = lo.to(tl.float32, bitcast=True)
-        s = 0.0
+        s = tl.zeros([], tl.int64)
         for s0 in tl.range(start, end, BLOCK):
             offs = s0 + tl.arange(0, BLOCK)
             mask = offs < end
             x = tl.load(probs_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-            s += tl.sum(tl.where(mask & (x >= thr_k), x, 0.0), 0)
+            s += tl.sum(tl.where(mask & (x >= thr_k), _fx(x), 0), 0)
         tl.atomic_add(ksumk_ptr + row, s)
         _row_barrier(brow, 5 * G)
-        target = tl.load(tp_ptr + row) * tl.atomic_add(ksumk_ptr + row, 0.0)
+        kmass = tl.atomic_add(ksumk_ptr + row, 0).to(tl.float64)
+        target = (tl.load(tp_ptr + row).to(tl.float64) * kmass).to(tl.int64)
         done = 5
     else:
-        target = tl.load(tp_ptr + row)
+        target = _fx(tl.load(tp_ptr + row))
         done = 0
     mp = mass_ptr + row * 4 * PBINS
     pp = priv_ptr + pid * 4 * PBINS
-    above = 0.0
+    above = tl.zeros([], tl.int64)
     lo, above = _pmass_round(probs_ptr, base, start, end, pp, mp, brow, target, lo, above, (done + 1) * G,
                             23, 0, PBINS, BLOCK)
     lo, above = _pmass_round(probs_ptr, base, start, end, pp + PBINS, mp + PBINS, brow, target, lo, above,
@@ -550,19 +566,22 @@ def _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single=False)
     G, CHUNK = _fused_plan(B, V, dev, force_single)
     n_hist = 4 * _KBINS if (kernel is _topk_fused or tk is not None) else 0
     n_mass = 4 * _PMBINS if kernel is _topp_fused else 0
-    # hist[B, n_hist] | mass[B, n_mass] | priv[B * G, n_mass] | bar/ksum/ksum_k/tok[B]
-    ws = torch.zeros(B * (n_hist + n_mass) + B * G * n_mass + 4 * B, device=dev, dtype=torch.int32)
-    hist = ws[:B * n_hist]
-    mass = ws[B * n_hist:B * (n_hist + n_mass)].view(torch.float32)
-    priv = ws[B * (n_hist + n_mass):B * (n_hist + n_mass) + B * G * n_mass].view(torch.float32)
-    tail = B * (n_hist + n_mass) + B * G * n_mass
-    bar = ws[tail:tail + B]
-    ksum = ws[tail + B:tail + 2 * B].view(torch.float32)
-    ksum_k = ws[tail + 2 * B:tail + 3 * B].view(torch.float32)
+    # one zeroed int64 workspace: mass[B, n_mass] | priv[B * G, n_mass] | ksum/ksum_k[B] (int64 fixed point),
+    # then, viewed as int32: hist[B, n_hist] | bar/tok[B]
+    n64 = B * n_mass + B * G * n_mass + 2 * B
+    n32 = B * n_hist + 2 * B
+    ws = torch.zeros(n64 + (n32 + 1) // 2, device=dev, dtype=torch.int64)
+    mass = ws[:B * n_mass]
+    priv = ws[B * n_mass:B * n_mass + B * G * n_mass]
+    ksum = ws[n64 - 2 * B:n64 - B]
+    ksum_k = ws[n64 - B:n64]
+    w32 = ws[n64:].view(torch.int32)
+    hist = w32[:B * n_hist]
+    bar = w32[B * n_hist:B * n_hist + B]
     if draw:
         psum = torch.empty(B * G, device=dev, dtype=torch.float32)
         u = _gen_u(B, dev, seed, offset)
-        res = ws[tail + 3 * B:]
+        res = w32[B * n_hist + B:B * n_hist + 2 * B]
         out, tok = probs, res
     else:
         psum, u = ksum, ksum

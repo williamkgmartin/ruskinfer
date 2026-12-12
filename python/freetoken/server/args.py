@@ -452,6 +452,37 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--prefill-batch-min-reqs",
+        type=_positive_int,
+        default=ServerArgs.prefill_batch_min_reqs,
+        help=(
+            "Hold new prefills until at least N sequences can be prefilled together "
+            "(or --prefill-batch-max-wait-ms expires). Helps amortize offloaded MoE "
+            "expert sweeps for batch workloads. Default: 1 (no hold)."
+        ),
+    )
+
+    parser.add_argument(
+        "--prefill-batch-min-tokens",
+        type=int,
+        default=ServerArgs.prefill_batch_min_tokens,
+        help=(
+            "Hold new prefills until at least K prompt tokens accumulate across admittable "
+            "requests (or --prefill-batch-max-wait-ms expires). Default: 0 (disabled)."
+        ),
+    )
+
+    parser.add_argument(
+        "--prefill-batch-max-wait-ms",
+        type=float,
+        default=ServerArgs.prefill_batch_max_wait_ms,
+        help=(
+            "Maximum milliseconds to hold a pending prefill while waiting for "
+            "--prefill-batch-min-reqs / --prefill-batch-min-tokens. Default: 200.0."
+        ),
+    )
+
+    parser.add_argument(
         "--decode-log-interval",
         type=_positive_int,
         default=ServerArgs.decode_log_interval,
@@ -936,6 +967,18 @@ def parse_args(
         help=(
             "For --moe-locked-fetch: the most experts a locked layer fetches per decode step. Sizes the pinned "
             "staging: this many rows of the widest expert, per bank."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-mapped-experts",
+        action="store_true",
+        default=ServerArgs.moe_mapped_experts,
+        help=(
+            "Serve GGUF experts from the model file's mmap instead of copying them into host RAM, for models whose "
+            "experts exceed RAM: the page cache holds the hot experts. Layers stored as merged ffn_gate_up_exps "
+            "(python -m freetoken.models.gguf.fuse_experts) are zero-copy; other layers are copied. Every MoE layer "
+            "decodes on the CPU executor (with --moe-strategy hybrid, plus fetches into GPU slots)."
         ),
     )
 

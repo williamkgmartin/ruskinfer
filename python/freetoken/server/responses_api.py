@@ -191,6 +191,10 @@ async def handle_responses(
     try:
         result = await generate_full(uid, spec, state, source="/v1/responses")
     except GenerationError as exc:
+        if exc.overloaded:
+            return _error_response(503, str(exc), exc.code, err_type="server_error", headers={"Retry-After": "2"})
+        if exc.server_fault:
+            return _error_response(500, str(exc), exc.code, err_type="server_error")
         return _error_response(400, str(exc), exc.code)
     response = build_responses_response(
         result, req, response_id, created, cache_report=cache_report, state=state
@@ -812,8 +816,16 @@ def _sse(event) -> str:
     return f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
 
 
-def _error_response(status_code: int, message: str, code: str | None = None) -> JSONResponse:
+def _error_response(
+    status_code: int,
+    message: str,
+    code: str | None = None,
+    *,
+    err_type: str = "invalid_request_error",
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
-        content={"error": {"message": message, "type": "invalid_request_error", "code": code}},
+        headers=headers,
+        content={"error": {"message": message, "type": err_type, "code": code}},
     )

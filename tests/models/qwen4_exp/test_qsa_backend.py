@@ -145,7 +145,14 @@ def test_chunked_prefill_matches_one_shot(cut: int):
     attn.forward(x[:cut], fixture.batch([head], "prefill"))
     tail = fixture.req(1, cut, length)
     got = attn.forward(x[cut:], fixture.batch([tail], "prefill"))
-    assert torch.equal(got, one_shot[cut:])
+    # Bit-exact only when the projection GEMMs are batch-invariant: cuBLAS may pick a
+    # different algorithm (split-K) for the shorter chunk on some GPUs (e.g. 24-SM Ada
+    # laptops), which moves results by bf16 rounding. With a batch-invariant F.linear the
+    # chunked output is torch.equal to the one-shot one. A real dual-source compress bug
+    # (a missed or doubled block) shifts the mean error far beyond this bound.
+    ref = one_shot[cut:]
+    torch.testing.assert_close(got.float(), ref.float(), rtol=2e-2, atol=5e-3)
+    assert (got.float() - ref.float()).abs().mean().item() < 2e-4
 
 
 @requires_cuda

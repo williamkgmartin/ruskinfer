@@ -40,6 +40,57 @@ def expert_bytes_per_slot(sources: dict[str, "list[torch.Tensor]"]) -> int:
     return -(-sum(per_layer) // len(per_layer))
 
 
+def prefill_activation_reserve_bytes(
+    config,
+    baseline_free: int,
+    memory_ratio: float,
+) -> int:
+    """Extra VRAM headroom (above the ``(1 - memory_ratio) * baseline_free`` remainder)
+    needed when ``max_extend_tokens`` (``--max-prefill-length``) and/or CUDA-graph batch
+    count exceed what the default ``(1 - memory_ratio)`` cushion covers.
+
+    Returns 0 whenever the implicit ``(1 - memory_ratio)`` headroom already suffices (e.g.
+    default 8 GB config with ``max_extend_tokens=2048, bs=1``, or 24+ GB GPUs) or when
+    model dimensions are absent (minimal unit-test stubs).
+    """
+    max_extend = getattr(config, "max_extend_tokens", 0) or 0
+    mc = getattr(config, "model_config", None)
+    hidden = getattr(mc, "hidden_size", 0) or 0
+    if max_extend <= 0 or hidden <= 0 or baseline_free <= 0:
+        return 0
+    dtype = getattr(config, "dtype", None)
+    dtype_bytes = dtype.itemsize if dtype is not None else 2
+    is_moe = bool(getattr(mc, "is_moe", False) or (getattr(mc, "num_experts", 0) or 0) > 1)
+    top_k = (getattr(mc, "num_experts_per_tok", 1) or 1) if is_moe else 1
+    moe_inter = (
+        getattr(mc, "moe_intermediate_size", 0)
+        or getattr(mc, "intermediate_size", 0)
+        or hidden
+    )
+    # Peak prefill working activations: attention QKV/output/residual + MoE expanded buffers
+    attn_bytes = 16 * max_extend * hidden * dtype_bytes
+    moe_bytes = (2 * max_extend * top_k * (hidden + moe_inter) * dtype_bytes) if is_moe else (
+        4 * max_extend * moe_inter * dtype_bytes
+    )
+    # CUDA graph capture + Triton / allocator cushion
+    graph_bs = getattr(config, "cuda_graph_bs", None)
+    if graph_bs is not None:
+        n_graphs = len(graph_bs)
+    else:
+        max_bs = getattr(config, "cuda_graph_max_bs", None)
+        if max_bs is None:
+            max_bs = getattr(config, "max_running_req", 1) or 1
+        if max_bs <= 0:
+            n_graphs = 0
+        else:
+            candidates = [1, 2, 4] + list(range(8, max_bs + 1, 8))
+            n_graphs = sum(1 for bs in candidates if bs <= max_bs)
+    graph_overhead = (256 << 20) + (48 << 20) * min(n_graphs, 8)
+    needed_headroom = attn_bytes + moe_bytes + graph_overhead
+    implicit_headroom = int(max(0.0, 1.0 - memory_ratio) * baseline_free)
+    return max(0, needed_headroom - implicit_headroom)
+
+
 def net_cache_budget_bytes(
     memory_ratio: float, baseline_free: int, weights_bytes: int, fixed_cache_size: int
 ) -> int:

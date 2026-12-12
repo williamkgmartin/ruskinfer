@@ -30,6 +30,8 @@ _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 # missing active experts into the LRU slot cache instead of streaming all num_experts over
 # PCIe and invalidating the 2*num_experts prefill staging slots. Set to 0 to disable.
 _SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "64"))
+# unpinned (locked / mapped) layers' prefill copies only the routed experts; 0 copies whole layers (A/B switch)
+_UNPINNED_SPARSE_PREFILL = os.getenv("FREETOKEN_UNPINNED_SPARSE_PREFILL", "1") != "0"
 
 # Near-lossless cache-biased routing & hit-preserving cold-miss pruning (opt-in, default 0.0 = exact lossless):
 # - FREETOKEN_MOE_CACHE_BIAS: selection-only logit bonus for GPU-resident experts during decode/verify
@@ -438,14 +440,17 @@ class OffloadMoELayer(MoELayer):
             cache.copy_missing()
             if has_el:
                 self._cur_expert_ids = orig_ids
+            # ensure_experts rewrote topk_ids to slot ids of this layer's pool, so the
+            # prefill kernels' id range is the pool's slot count, not num_experts
+            views = cache.pool_bank_views(self.layer_id)
             try:
                 return self._expert_gemm(
                     cache,
                     hidden_states,
                     topk_weights,
                     topk_ids,
-                    views=cache.pool_bank_views(self.layer_id),
-                    n=None,
+                    views=views,
+                    n=views[0].shape[0],
                     alphas=cache.alphas_for_slots(self.layer_id),
                     is_prefill=True,
                 )
@@ -473,6 +478,9 @@ class OffloadMoELayer(MoELayer):
                     self._cur_expert_ids = None
             cache.release_prefill_layer(self.layer_id, step)
             return out
+        if self.layer_id in cache._unpinned_layers and _UNPINNED_SPARSE_PREFILL:
+            # an unpinned (locked / mapped) layer's prefill is a synchronous pageable copy: move only the routed experts
+            cache.set_prefill_rows(topk_ids)
         cache.materialize_layer(self.layer_id)
         cache.copy_missing()
         if has_el:

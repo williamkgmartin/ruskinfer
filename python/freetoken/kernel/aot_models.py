@@ -207,7 +207,8 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         moe_intermediate_size=640,
         expert_formats=(*_NVFP4_FORMATS, "fp8_block"),
         # GGUF expert rows differ per layer and reach the fused copy as runtime sizes
-        arch_aliases=("Qwen4ExpGGUFForCausalLM",),
+        # Qwen4MoeForConditionalGeneration is the same qwen4_exp tower under the released name
+        arch_aliases=("Qwen4ExpGGUFForCausalLM", "Qwen4MoeForConditionalGeneration"),
     ),
     AotModel(
         name="google/gemma-4-26B-A4B-it",
@@ -404,6 +405,9 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         moe_intermediate_size=1152,
         # NVFP4 layers 0-19, MXFP8 layers 20-23
         expert_formats=(*_NVFP4_FORMATS, "mxfp8"),
+        # the llama.cpp GGUF builds the same inkling2 classes; its expert rows reach the
+        # fused copy as runtime sizes
+        arch_aliases=("Inkling2LoopGGUFForCausalLM",),
     ),
     AotModel(
         name="ricursiveAI/Ripple-65B-Preview",

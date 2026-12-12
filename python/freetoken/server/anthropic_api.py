@@ -142,6 +142,8 @@ async def handle_anthropic_messages(
     try:
         result = await generate_full(uid, spec, state, source="/v1/messages")
     except GenerationError as exc:
+        if exc.overloaded:
+            return _anthropic_error_response(503, "overloaded_error", str(exc))
         if exc.server_fault:
             return _anthropic_error_response(500, "api_error", str(exc))
         return _anthropic_error_response(400, "invalid_request_error", str(exc))
@@ -606,7 +608,7 @@ async def anthropic_event_stream(
         if block_open:
             for f in _stop_block():
                 yield f
-        err_type = "api_error" if exc.server_fault else "invalid_request_error"
+        err_type = "overloaded_error" if exc.overloaded else ("api_error" if exc.server_fault else "invalid_request_error")
         yield _event(AnthropicStreamEvent(type="error", error=AnthropicError(type=err_type, message=str(exc))))
     except Exception as exc:  # noqa: BLE001 — surface as an Anthropic error event
         if block_open:

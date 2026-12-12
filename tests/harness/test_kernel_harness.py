@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 pytest.importorskip("hypothesis")
 
+import kernel_harness as kh  # noqa: E402
 from kernel_harness import Dim, HarnessFailure, KernelSpec, make_tests, too_big  # noqa: E402
 
 F32, BF16, F64 = torch.float32, torch.bfloat16, torch.float64
@@ -364,19 +365,27 @@ def _renorm_compare(kr, ref, base, case):
     kept = out > 0
     sp, order = torch.sort(p, dim=1, descending=True, stable=True)
     if kind == "top_k":
-        n_keep = param.long().clamp(max=p.shape[1])
-    else:
+        n_lo = n_hi = param.long().clamp(max=p.shape[1])
+    else:  # the exact crossing of p (fp32 p, fp32 probs), give or take the fp64 cumsum's own error (1e-9 relative)
         cs = torch.cumsum(sp, 1)
-        n_keep = (cs < param.double()[:, None] * (1 - 1e-6)).sum(1) + 1
-        n_keep = n_keep.clamp(max=p.shape[1])
-    thr = sp.gather(1, (n_keep - 1)[:, None])
-    tol = 1e-6 * thr + 1e-12
-    must = p > thr + tol
-    may = p >= thr - tol
+        tp = param.double()[:, None]
+        n_lo = ((cs < tp * (1 - 1e-9)).sum(1) + 1).clamp(max=p.shape[1])
+        n_hi = ((cs < tp * (1 + 1e-9)).sum(1) + 1).clamp(max=p.shape[1])
+    thr_hi = sp.gather(1, (n_lo - 1)[:, None])  # the fewest tokens: everything above this must be kept
+    thr_lo = sp.gather(1, (n_hi - 1)[:, None])  # the most tokens: nothing below this may be kept
+    must = p > thr_hi  # thresholds are exact fp32 values of p: ties are kept, nothing else slips through
+    may = p >= thr_lo
     if bool((must & ~kept).any()) or bool((kept & ~may).any()):
         r = int(((must & ~kept) | (kept & ~may)).any(1).nonzero()[0])
-        raise HarnessFailure(f"row {r}: kept {int(kept[r].sum())} entries, expected {int(n_keep[r])} "
-                             f"(threshold {thr[r].item():.6g})", case)
+        raise HarnessFailure(f"row {r}: kept {int(kept[r].sum())} entries, expected {int(n_lo[r])}..{int(n_hi[r])} "
+                             f"(threshold {thr_lo[r].item():.6g}..{thr_hi[r].item():.6g})", case)
+    # the kept set must be a top set: no dropped entry above a kept one (up to ties)
+    lo_kept = torch.where(kept, p, torch.full_like(p, float("inf"))).amin(1)
+    hi_drop = torch.where(kept, torch.full_like(p, -1.0), p).amax(1)
+    hole = hi_drop >= lo_kept  # ties at the threshold are all kept, so a dropped entry is strictly smaller
+    if bool(hole.any()):
+        r = int(hole.nonzero()[0])
+        raise HarnessFailure(f"row {r}: dropped {hi_drop[r].item():.6g} but kept {lo_kept[r].item():.6g}", case)
     exp = torch.where(kept, p, torch.zeros_like(p))
     exp = exp / exp.sum(1, keepdim=True)
     err = (out.double() - exp).abs()
@@ -775,10 +784,10 @@ _XW = ("x", "w")
 KERNEL_SPECS: list[KernelSpec] = [
     KernelSpec("rmsnorm", _norm_inputs, _norm_fn, _norm_ref, dims={"N": _ROWS, "H": Dim(1, 8192)},
                variants={"gemma": (False, True), "heads": (False, True)}, mixed={"w": ("fp32", "bf16")},
-               layout=_XW, strided="either", accum=(F32, "H")),
+               layout=_XW, strided="either"),
     KernelSpec("fused_add_rmsnorm", _addnorm_inputs, _addnorm_fn, _addnorm_ref, dims={"N": _ROWS, "H": Dim(1, 8192)},
                variants={"gemma": (False, True)}, mixed={"w": ("fp32", "bf16")}, layout=("x", "residual", "w"),
-               strided="either", inplace=("x", "residual"), accum=(F32, "H")),
+               strided="either", inplace=("x", "residual")),
     KernelSpec("act_and_mul", _act_inputs, _act_fn, _act_ref, dims={"N": _ROWS, "d": Dim(1, 8192)},
                variants={"act": _ACTS, "out": (False, True)}, layout=("x", "out"), strided="either",
                inplace=("out",)),
@@ -791,27 +800,26 @@ KERNEL_SPECS: list[KernelSpec] = [
                layout=("logits",), strided="either", compare=_router_compare,
                magnitudes=("normal", "large", "const_rows", "outliers", "mixed_rows", "zeros")),
     KernelSpec("shared_gate_sigmoid", _sg_inputs, _sg_fn, _sg_ref, dims={"N": _ROWS, "H": Dim(1, 8192)},
-               layout=("h", "w"), strided="either", accum=(F32, "H")),
+               layout=("h", "w"), strided="either"),
     KernelSpec("shared_gate_mul_add", _sgma_inputs, _sgma_fn, _sgma_ref, dims={"N": _ROWS, "H": Dim(1, 8192)},
                layout=("routed", "shared", "gate"), strided="either"),
     KernelSpec("moe_align_block_size", _align_inputs, _align_fn, _align_ref, dims={"N": Dim(0, 4096), "E": Dim(1, 512)},
                variants={"k": (1, 2, 4, 8), "block": (16, 32, 64, 128)}, layout=("topk_ids",), strided="either",
                compare=_align_compare, magnitudes=("normal",), dtypes=("fp32",)),
     KernelSpec("softmax", _sm_inputs, _sm_fn, _sm_ref, dims={"B": Dim(0, 64), "V": Dim(1, 160000)},
-               variants={"temp": (1.0, 0.7, 1e-3, "tensor")}, layout=("logits",), strided="either",
-               accum=(F32, "V")),
+               variants={"temp": (1.0, 0.7, 1e-3, "tensor")}, layout=("logits",), strided="either"),
     KernelSpec("topk_topp_renorm", _renorm_inputs, _renorm_fn, _renorm_ref, dims={"B": Dim(1, 64), "V": Dim(1, 160000)},
                variants={"kind": ("top_k", "top_p")}, layout=("probs",), strided="either", compare=_renorm_compare,
                dtypes=("fp32",), magnitudes=("normal", "large", "const_rows")),
     KernelSpec("fla_l2norm", _l2_inputs, _l2_fn, _l2_ref, dims={"N": _ROWS, "D": Dim(1, 512)}, layout=("x",),
-               strided="either", accum=(F32, "D")),
+               strided="either"),
     KernelSpec("fla_rms_norm_gated", _gn_inputs, _gn_fn, _gn_ref, dims={"N": _ROWS, "D": Dim(1, 4096)},
-               variants={"before": (True, False)}, layout=("x", "z", "w"), strided="either", accum=(F32, "D")),
+               variants={"before": (True, False)}, layout=("x", "z", "w"), strided="either"),
     KernelSpec("gated_delta_rule", _gdn_inputs, _gdn_fn, _gdn_ref,
                dims={"B": Dim(1, 4), "T": Dim(1, 300), "H": Dim(1, 4)},
                variants={"K": (64, 128, 256, 96), "V": (64, 128, 32), "gva": (1, 2), "h0": (False, True),
                          "l2": (False, True), "impl": ("recurrent", "chunk")},
-               dtypes=("bf16", "fp16"), layout=("q", "k", "v"), strided="either", accum=(F32, "T"),
+               dtypes=("bf16", "fp16"), layout=("q", "k", "v"), strided="either",
                magnitudes=("normal", "large", "tiny")),
     KernelSpec("causal_conv1d_prefill", _convp_inputs, _convp_fn, _convp_ref,
                dims={"dim": Dim(1, 4096), "nseq": Dim(1, 6), "L": Dim(1, 300)}, variants={"width": (2, 3, 4)},
@@ -825,11 +833,11 @@ KERNEL_SPECS: list[KernelSpec] = [
                dims={"B": Dim(1, 9), "T": Dim(1, 8), "H": Dim(1, 4)},
                variants={"K": (128, 64, 96), "V": (128, 64, 48), "gva": (1, 2), "l2": (True, False),
                          "dsu": (False, True), "cache": (False, True), "pad": (False, True), "varlen": (True, False)},
-               dtypes=("bf16", "fp16", "fp32"), accum=(F32, 64), layout=("q", "k", "v", "a", "b"), strided="either",
+               dtypes=("bf16", "fp16", "fp32"), layout=("q", "k", "v", "a", "b"), strided="either",
                notes="decode (T=1) and target-verify (T>1, intermediate states, disable_state_update) paths; the whole "
                      "slot pool is compared, so stray writes to other slots or padded rows are caught"),
     KernelSpec("gdn_decode_50_steps", _gdn_dec_inputs, _gdn_dec_fn, _gdn_dec_ref, dims={"B": Dim(1, 8), "H": Dim(1, 4)},
-               variants={"K": (128, 64), "V": (128, 64), "gva": (1, 2)}, dtypes=("bf16",), accum=(F32, 50),
+               variants={"K": (128, 64), "V": (128, 64), "gva": (1, 2)}, dtypes=("bf16",),
                magnitudes=("normal",), notes="inference analogue of multi-step training parity"),
     KernelSpec("conv_decode_50_steps", _conv_dec_inputs, _conv_dec_fn, _conv_dec_ref,
                dims={"B": Dim(1, 16), "dim": Dim(1, 4096)}, variants={"width": (2, 3, 4)}, magnitudes=("normal", "large"),

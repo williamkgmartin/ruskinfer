@@ -24,8 +24,8 @@ Semantics matched to the vendored CUDA (== sgl_kernel) op:
   * decode: single token per request, conv_state[idx] shifted left + new token
     appended; silu(conv) returned.  pad_slot_id=-1 entries are skipped.
 
-Not bit-identical to the CUDA op (fp32 accumulation + tl.exp vs -use_fast_math
-__expf); allclose(2e-2) in bf16.
+Not bit-identical to the CUDA op: exact fp32 products and fp32 accumulation (compensated
+for fp32 inputs, with an accurate exp in silu for fp32 outputs); allclose(2e-2) in bf16.
 """
 
 from __future__ import annotations
@@ -35,6 +35,51 @@ from typing import List, Optional, Union
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
+
+from freetoken.utils.arch import is_rocm
+
+# host-resolved constexpr (torch.compile re-captures jit source and drops non-constexpr module globals)
+_IS_HIP = tl.constexpr(is_rocm())
+
+
+@triton.jit
+def _ptx2(op: tl.constexpr, a, b):
+    return tl.inline_asm_elementwise(op, "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1)
+
+
+@triton.jit
+def _tap(hi, lo, w, x):
+    """(hi, lo) += w * x as an unevaluated fp32 pair (TwoSum, plus TwoProduct for fp32 operands), so a short tap sum
+    that cancels keeps ~fp32^2 accuracy. bf16/fp16 products are exact in fp32, so only fp32 operands need the error
+    of the product: there it comes from opaque PTX (LLVM may not contract it into an FMA, which would break the error
+    term, and libdevice's fma_rn compiles to a flush-to-zero form). TwoSum is adds only, which are never contracted.
+    bf16/fp16 operands and HIP: plain fp32 accumulation (of exact products in the low-precision case)."""
+    if (w.dtype == tl.float32 or x.dtype == tl.float32) and not _IS_HIP:
+        w = w.to(tl.float32)
+        x = x.to(tl.float32)
+        p = _ptx2("mul.rn.f32 $0, $1, $2;", w, x)
+        e = tl.inline_asm_elementwise("fma.rn.f32 $0, $1, $2, $3;", "=f,f,f,f", [w, x, -p], dtype=tl.float32,
+                                      is_pure=True, pack=1)
+        s = hi + p
+        bb = s - hi
+        hi_out = s
+        lo_out = lo + (e + ((hi - (s - bb)) + (p - bb)))
+    else:  # bf16/fp16 operands: the fp32 product is exact and fp32 accumulation is ample for a low-precision output
+        hi_out = hi + w.to(tl.float32) * x.to(tl.float32)
+        lo_out = lo
+    return hi_out, lo_out
+
+
+@triton.jit
+def _silu(x, EXACT: tl.constexpr):
+    """silu(x) = x / (1 + exp(-x)). For an fp32 output: an accurate exp and a correctly rounded division (ex2.approx
+    of the rounded x * log2 e costs up to 1.5x eager PyTorch's fp32 error). For bf16/fp16 outputs the native ex2.approx
+    SFU op is far below the output rounding and faster."""
+    if EXACT:
+        return tl.div_rn(x, 1.0 + libdevice.exp(-x))
+    return x / (1.0 + tl.exp2(-x * 1.4426950408889634))
+
 
 PAD_SLOT_ID = -1
 
@@ -152,6 +197,7 @@ def _causal_conv1d_fwd_tiled_kernel(
     rows = tl.arange(0, BLOCK_M)                        # [BLOCK_M] token index within chunk
     local_out = token_offset + rows                     # [BLOCK_M] abs local token
     acc = acc_bias[None, :] + tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_lo = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     mfc = (idx_feats < dim)[None, :]
 
     # Left context (< 0) comes from conv_states (chunk_offset==0, load_init) else zero;
@@ -174,7 +220,7 @@ def _causal_conv1d_fwd_tiled_kernel(
         )
         mask_x = (src_local >= 0)[:, None] & (src_local < seqlen)[:, None] & mfc
         xj = tl.load(x_ptrs, mask_x, 0.0)
-        acc += w_j[None, :] * xj
+        acc, acc_lo = _tap(acc, acc_lo, w_j[None, :], xj)
         if HAS_INITIAL_STATES:
             if load_init_state:
                 st_idx = state_len + src_local        # 0..state_len-1 where src_local<0
@@ -184,12 +230,11 @@ def _causal_conv1d_fwd_tiled_kernel(
                 )
                 mask_s = (src_local < 0)[:, None] & mfc
                 sj = tl.load(s_ptrs, mask_s, 0.0)
-                acc += w_j[None, :] * sj
+                acc, acc_lo = _tap(acc, acc_lo, w_j[None, :], sj)
 
+    acc = acc + acc_lo
     if SILU_ACTIVATION:
-        # silu(x)=x/(1+exp(-x)); exp2 lowers to the native ex2.approx SFU op (faster than the
-        # polynomial tl.exp) and matches the CUDA op's -use_fast_math __expf within tol.
-        acc = acc / (1.0 + tl.exp2(-acc * 1.4426950408889634))
+        acc = _silu(acc, o_ptr.dtype.element_ty == tl.float32)
 
     o_ptrs = (
         o_ptr
@@ -373,6 +418,7 @@ def _causal_conv1d_update_kernel(
     # STEP 5: compute each token
     for idx_token in tl.static_range(seqlen):
         acc = acc_preload
+        acc_lo = tl.zeros_like(acc_preload)
         matrix_w = w_col0
         matrix_x = col0
         for j in tl.static_range(KERNEL_WIDTH):
@@ -397,7 +443,7 @@ def _causal_conv1d_update_kernel(
                 elif j == 3:
                     matrix_w = w_col3
                     matrix_x = tl.load(x_base_1d + idx_token * stride_x_token, mask=mask_x_1d)
-            acc += matrix_x * matrix_w
+            acc, acc_lo = _tap(acc, acc_lo, matrix_w, matrix_x)
 
         if KERNEL_WIDTH == 2:
             col0 = matrix_x
@@ -424,8 +470,9 @@ def _causal_conv1d_update_kernel(
             if KERNEL_WIDTH >= 4:
                 tl.store(win_base + 2 * stride_inter_win, col2, mask=mask_w)
 
+        acc = acc + acc_lo
         if SILU_ACTIVATION:
-            acc = acc / (1 + tl.exp(-acc))
+            acc = _silu(acc, o_ptr.dtype.element_ty == tl.float32)
         mask_1d = (idx_token < seqlen) & (idx_feats < dim)
         o_ptrs = (
             o_ptr

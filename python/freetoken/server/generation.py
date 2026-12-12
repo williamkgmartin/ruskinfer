@@ -46,6 +46,8 @@ from .reasoning_parser import (
 
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
+#: ``UserReply.error_code`` when a request trips a recoverable CUDA OOM in the scheduler.
+OUT_OF_MEMORY = "out_of_memory"
 
 
 class GenerationError(ValueError):
@@ -63,7 +65,11 @@ class GenerationError(ValueError):
 
     @property
     def server_fault(self) -> bool:
-        return self.code == BACKEND_FAILED
+        return self.code in (BACKEND_FAILED, OUT_OF_MEMORY)
+
+    @property
+    def overloaded(self) -> bool:
+        return self.code == OUT_OF_MEMORY
 
 
 # --------------------------------------------------------------------------- #

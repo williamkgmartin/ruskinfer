@@ -23,6 +23,7 @@
 
 #include "gpu_sync.h"
 #include "locked_fetch_io.h"
+#include "mapped_lru.h"
 #include "threads.h"
 
 namespace freetoken::cpu_moe {
@@ -126,6 +127,13 @@ class LockedFetch {
     jobs_.clear();
     const auto& src = src_[layer];
     const auto& row_bytes = row_bytes_[layer];
+    if (MappedLru::get().enabled()) {
+      // mapped banks: queue every listed row's reads (and refresh their residency) before the copies fault them in
+      for (int64_t i = 0; i < n; ++i)
+        for (size_t b = 0; b < staging_.size(); ++b)
+          if (row_bytes[b] != 0)
+            MappedLru::get().touch(reinterpret_cast<const char*>(src[b]) + rows_[i] * row_bytes[b], static_cast<size_t>(row_bytes[b]));
+    }
     for (int64_t i = 0; i < n; ++i) {
       const int64_t row = rows_[i];
       for (size_t b = 0; b < staging_.size(); ++b) {

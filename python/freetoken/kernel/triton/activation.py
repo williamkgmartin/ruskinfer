@@ -23,7 +23,6 @@ from triton.language.extra.cuda import gdc_wait, gdc_launch_dependents
 
 from freetoken.utils.arch import is_rocm, is_sm90_supported
 
-_IS_HIP = tl.constexpr(is_rocm())
 
 SILU = 0
 GELU = 1
@@ -42,8 +41,6 @@ SOFTCAP_SWIGLU = 5
 _SQRT_2_OVER_PI = 0.7978845608028654  # sqrt(2/pi)
 _GELU_C = 0.044715
 
-_LOG2E = tl.constexpr(1.4426950408889634)
-
 
 @functools.cache
 def _pdl_supported() -> bool:
@@ -51,28 +48,6 @@ def _pdl_supported() -> bool:
     # ptxas rejects the intrinsic. The fallback path is exactly where a non-Hopper
     # card (3090 sm_86, 4090/4060 sm_89, A100 sm_80) is most likely, so gate it off.
     return is_sm90_supported()
-
-
-@triton.jit
-def _fast_tanh(x):
-    if _IS_HIP:
-        return libdevice.tanh(x)
-    # PTX tanh.approx.f32 — single HW op, matches flashinfer math::tanh.
-    return tl.inline_asm_elementwise(
-        "tanh.approx.f32 $0, $1;", "=f,f", [x],
-        dtype=tl.float32, is_pure=True, pack=1,
-    )
-
-
-@triton.jit
-def _fast_ex2(x):
-    if _IS_HIP:  # host-resolved constexpr: torch.compile re-captures this source and drops the target_info module
-        return libdevice.exp2(x)
-    # PTX ex2.approx.f32 — matches __expf fast path used by flashinfer silu.
-    return tl.inline_asm_elementwise(
-        "ex2.approx.f32 $0, $1;", "=f,f", [x],
-        dtype=tl.float32, is_pure=True, pack=1,
-    )
 
 
 @triton.jit
@@ -104,22 +79,25 @@ def _act_and_mul_kernel(
     if ENABLE_PDL:
         gdc_launch_dependents()
 
-    if ACT == 0:  # SILU: x / (1 + exp(-x)) via ex2.approx
-        act = gate / (1.0 + _fast_ex2(-gate * _LOG2E))
+    # Accurate exp and correctly rounded division throughout: ex2.approx / tanh.approx (and exp(x) as
+    # ex2(x * log2 e), whose rounded argument costs |x| * eps relatively) were up to 10x less accurate than eager
+    # PyTorch, and this kernel is memory-bound, so exactness is free.
+    if ACT == 0:  # SILU: x / (1 + exp(-x))
+        act = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
         y = act * up
-    elif ACT == 2:  # GELU_TANH via tanh.approx
+    elif ACT == 2:  # GELU_TANH: 0.5 x (1 + tanh(z)) == x * sigmoid(2 z), which does not cancel for z << 0
         inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
-        act = 0.5 * gate * (1.0 + _fast_tanh(inner))
+        act = tl.div_rn(gate, 1.0 + libdevice.exp(-2.0 * inner))
         y = act * up
     elif ACT == 3:  # SWIGLUOAI: clamped gate/up, sigmoid(alpha*gate), (up + 1) bias
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
-        act = gate / (1.0 + _fast_ex2(-gate * alpha * _LOG2E))
+        act = tl.div_rn(gate, 1.0 + libdevice.exp(-gate * alpha))
         y = act * (up + 1.0)
     elif ACT == 4:  # SWIGLU_CLAMP (GLM-5.3): swigluoai without the (up + 1) bias
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
-        act = gate / (1.0 + _fast_ex2(-gate * alpha * _LOG2E))
+        act = tl.div_rn(gate, 1.0 + libdevice.exp(-gate * alpha))
         y = act * up
     elif ACT == 5:  # SOFTCAP_SWIGLU (Inkling 2): alpha / limit are the gate / up softcaps
         act = alpha * libdevice.tanh(gate / alpha) / (1.0 + libdevice.exp(-gate))

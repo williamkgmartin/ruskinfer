@@ -77,6 +77,10 @@ class ZmqPullQueue(Generic[T]):
     def empty(self) -> bool:
         return self.socket.poll(timeout=0) == 0
 
+    def poll(self, timeout_ms: int) -> bool:
+        """Wait up to ``timeout_ms`` ms for a message to arrive; return True if ready."""
+        return self.socket.poll(timeout=max(0, int(timeout_ms))) != 0
+
     def stop(self):
         self.socket.close()
         self.context.term()
@@ -176,6 +180,10 @@ class ZmqSubQueue(Generic[T]):
 
     def empty(self) -> bool:
         return self.socket.poll(timeout=0) == 0
+
+    def poll(self, timeout_ms: int) -> bool:
+        """Wait up to ``timeout_ms`` ms for a message to arrive; return True if ready."""
+        return self.socket.poll(timeout=max(0, int(timeout_ms))) != 0
 
     def stop(self):
         self.socket.close()

@@ -714,3 +714,21 @@ def test_ruskin_serve_extract_gpu_arg():
     assert _extract_gpu_arg(["--gpu", "1"]) == "1"
     assert _extract_gpu_arg(["--foo", "bar", "--gpu=GPU-9e8d7c6b"]) == "GPU-9e8d7c6b"
     assert _extract_gpu_arg(["--gpu", "0", "--gpu", "2"]) == "2"
+
+
+def test_ruskin_serve_planner_maps_experts_past_ram(monkeypatch):
+    """Experts larger than host RAM (Qwen3.8-Flash-Next: 46.8 GiB on a 30 GiB box) serve from the file mmap."""
+    import freetoken.ruskin_serve as rs
+
+    monkeypatch.setattr(rs, "_has_ggml_cpu", lambda: True)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 26.0)
+    qfn = ModelSummary("qwen4exp", 77.9, 46.8, 4.2, 26.8, has_nextn_mtp=False, has_expert_lora=False, unfused_expert_gb=1.0)
+    p = plan_serve("/m/qfn.gguf", hw8, qfn)
+    assert p.args[p.args.index("--moe-strategy") + 1] == "hybrid" and "--moe-mapped-experts" in p.args
+    assert "--ple-backend" in p.args and "WARNING" not in p.summary
+    # nothing fused yet: the plan still maps, and says to fuse first
+    p = plan_serve("/m/qfn.gguf", hw8, dataclasses.replace(qfn, unfused_expert_gb=46.8))
+    assert "--moe-mapped-experts" in p.args and "fuse_experts" in p.summary
+    # experts that fit RAM keep the copied banks
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+    assert "--moe-mapped-experts" not in plan_serve("/m/q4.gguf", ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0), q4).args

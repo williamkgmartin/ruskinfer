@@ -77,7 +77,7 @@ class SchedulerIOMixin:
     def run_when_idle(self):
         raise NotImplementedError("should be implemented")
 
-    def offline_receive_msg(self, blocking: bool = False) -> List[BaseBackendMsg]:
+    def offline_receive_msg(self, blocking: bool = False, timeout_ms: int | None = None) -> List[BaseBackendMsg]:
         raise NotImplementedError("should be implemented")
 
     def offline_send_result(self, reply: List[BaseTokenizerMsg]) -> None:
@@ -93,22 +93,29 @@ class SchedulerIOMixin:
         if self._fanout is not None:
             self._fanout.wait_for_subscribers()
 
-    def _recv_msg_single_rank(self, blocking: bool = False) -> List[BaseBackendMsg]:
+    def _recv_msg_single_rank(self, blocking: bool = False, timeout_ms: int | None = None) -> List[BaseBackendMsg]:
         pending_msgs: List[BaseBackendMsg] = []
         if blocking:
-            self.run_when_idle()
-            pending_msgs.append(self._recv_from_tokenizer.get())
+            if timeout_ms is not None:
+                if self._recv_from_tokenizer.poll(timeout_ms):
+                    pending_msgs.append(self._recv_from_tokenizer.get())
+            else:
+                self.run_when_idle()
+                pending_msgs.append(self._recv_from_tokenizer.get())
         while not self._recv_from_tokenizer.empty():
             pending_msgs.append(self._recv_from_tokenizer.get())
         return pending_msgs
 
-    def _recv_msg_multi_rank0(self, blocking: bool = False) -> List[BaseBackendMsg]:
+    def _recv_msg_multi_rank0(self, blocking: bool = False, timeout_ms: int | None = None) -> List[BaseBackendMsg]:
         pending_msgs: List[BaseBackendMsg] = []
         if blocking:
-            self.run_when_idle()
-            raw = self._recv_from_tokenizer.get_raw()
-            self._send_into_ranks.put_raw(raw)
-            pending_msgs.append(self._recv_from_tokenizer.decode(raw))
+            if timeout_ms is not None:
+                self._recv_from_tokenizer.poll(timeout_ms)
+            else:
+                self.run_when_idle()
+                raw = self._recv_from_tokenizer.get_raw()
+                self._send_into_ranks.put_raw(raw)
+                pending_msgs.append(self._recv_from_tokenizer.decode(raw))
 
         pending_raw_msgs: List[bytes] = []
         while not self._recv_from_tokenizer.empty():
@@ -123,9 +130,9 @@ class SchedulerIOMixin:
             pending_msgs.append(self._recv_from_tokenizer.decode(raw))
         return pending_msgs
 
-    def _recv_msg_multi_rank1(self, blocking: bool = False) -> List[BaseBackendMsg]:
+    def _recv_msg_multi_rank1(self, blocking: bool = False, timeout_ms: int | None = None) -> List[BaseBackendMsg]:
         pending_msgs: List[BaseBackendMsg] = []
-        if blocking:
+        if blocking and timeout_ms is None:
             self.run_when_idle()
             pending_msgs.append(self._recv_from_rank0.get())
 

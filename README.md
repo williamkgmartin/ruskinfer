@@ -73,11 +73,16 @@ uv venv && source .venv/bin/activate
 # Install build prerequisites first (needed by --no-build-isolation):
 uv pip install --index-url https://download.pytorch.org/whl/cu130 "torch>=2.14,<2.15"
 uv pip install "setuptools>=77" wheel ninja
-# Optional if system nvcc is missing or older than CUDA 13:
-# uv pip install nvidia-cuda-nvcc-cu13
+# If system nvcc is missing or not 13.x (check `nvcc --version`), use the pip toolkit.
+# Keep all three at 13.0.x to match torch+cu130 (13.5 fails with header/PTX mismatches):
+uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*"
 # Set RUSKIN_NATIVE_ARCH=1 for fast single-host builds (e.g. Colab L4: builds host CPU ISA + local GPU SM only)
 RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation -e ".[accel]"
 ```
+At runtime, `import freetoken` auto-detects the pip toolkit (`site-packages/nvidia/cu13`) when no
+matching system nvcc is found, so kernel JIT works after a plain `source .venv/bin/activate`.
+For editable builds from source, `source scripts/env.sh` activates the venv and exports
+`CUDA_HOME`/`PATH`/`CPATH` for that toolkit explicitly. Set `CUDA_HOME` yourself to opt out of auto-detection.
 
 **Google Colab (CUDA 13.0 + `torch 2.14.1+cu130` + `nvcc 13.0` + `uv` preinstalled):**
 ```bash

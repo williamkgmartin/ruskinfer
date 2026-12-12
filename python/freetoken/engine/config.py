@@ -93,6 +93,11 @@ class EngineConfig:
     # (layer, step) and sizes the staging (that many rows of the widest expert, per bank).
     moe_locked_fetch: float = -1.0
     moe_locked_max_fetch: int = 8
+    # GGUF experts served from the file's mmap instead of a host-RAM copy (models whose experts exceed RAM): layers
+    # stored as merged ffn_gate_up_exps (models.gguf.fuse_experts) are zero-copy PAGEABLE views the page cache keeps
+    # hot; any other layer is copied into a pageable bank. Every MoE layer decodes on the CPU executor (hybrid: plus
+    # the locked fetch into GPU slots) and prefills through the whole-layer pageable copy.
+    moe_mapped_experts: bool = False
     cuda_graph_bs: List[int] | None = None
     cuda_graph_max_bs: int | None = None
     page_size: int = 1

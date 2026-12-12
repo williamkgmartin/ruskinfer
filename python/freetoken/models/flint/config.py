@@ -12,6 +12,20 @@ from freetoken.models.config import (
 )
 
 
+def _rope_params(hf: Any) -> dict:
+    """transformers>=5 nests rope settings in ``rope_parameters`` (and mirrors them, with
+    ``rope_type: default``, into ``rope_scaling``); older configs use flat
+    ``rope_theta`` / ``rope_scaling``."""
+    params = getattr(hf, "rope_parameters", None)
+    if isinstance(params, dict) and params:
+        return dict(params)
+    params = {"rope_theta": getattr(hf, "rope_theta", 10000.0)}
+    scaling = getattr(hf, "rope_scaling", None)
+    if isinstance(scaling, dict):
+        params.update(scaling)
+    return params
+
+
 def parse_config(hf: Any) -> ModelConfig:
     layers = int(hf.num_hidden_layers)
     types = tuple(hf.layer_types)
@@ -26,7 +40,8 @@ def parse_config(hf: Any) -> ModelConfig:
         raise ValueError("Flint dense MLP layers must form a leading contiguous prefix")
     if int(getattr(hf, "decoder_sparse_step", 1)) != 1:
         raise ValueError("Flint requires an MoE block in every layer after the dense prefix")
-    if getattr(hf, "rope_scaling", None):
+    rope_params = _rope_params(hf)
+    if rope_params.get("rope_type", rope_params.get("type", "default")) not in (None, "default"):
         raise NotImplementedError("Flint RoPE scaling is not supported")
     if hf.hidden_act != "silu" or hf.router_score_function != "sigmoid":
         raise ValueError("Flint requires SwiGLU experts and sigmoid routing")
@@ -37,7 +52,7 @@ def parse_config(hf: Any) -> ModelConfig:
         raise ValueError("Flint requires full and sliding attention with a positive window")
     rope = RotaryConfig(
         head_dim=int(hf.head_dim), rotary_dim=int(hf.head_dim),
-        max_position=int(hf.max_position_embeddings), base=float(hf.rope_theta), scaling=None,
+        max_position=int(hf.max_position_embeddings), base=float(rope_params.get("rope_theta", 10000.0)), scaling=None,
     )
     return ModelConfig(
         num_layers=layers, num_qo_heads=int(hf.num_attention_heads),

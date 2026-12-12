@@ -77,18 +77,23 @@ def _request_json(
     query: dict[str, Any] | None = None,
     timeout: float = 10.0,
     api_key: str | None,
+    allow_503_status: bool = False,
 ) -> dict[str, Any]:
-    with _open_request(
-        method,
-        base_url,
-        path,
-        body=body,
-        query=query,
-        accept="application/json",
-        timeout=timeout,
-        api_key=api_key,
-    ) as response:
-        raw = response.read()
+    try:
+        with _open_request(
+            method,
+            base_url,
+            path,
+            body=body,
+            query=query,
+            accept="application/json",
+            timeout=timeout,
+            api_key=api_key,
+            allow_503_status=allow_503_status,
+        ) as response:
+            raw = response.read()
+    except _StatusPayload as payload:
+        return payload.doc
 
     if not raw:
         return {}
@@ -122,6 +127,11 @@ def _request_sse_text(
         return _read_sse_text(response)
 
 
+class _StatusPayload(Exception):
+    def __init__(self, doc: dict[str, Any]) -> None:
+        self.doc = doc
+
+
 def _open_request(
     method: str,
     base_url: str,
@@ -132,6 +142,7 @@ def _open_request(
     accept: str,
     timeout: float,
     api_key: str | None,
+    allow_503_status: bool = False,
 ) -> Any:
     data = None
     headers = {"Accept": accept}
@@ -150,7 +161,15 @@ def _open_request(
     try:
         return urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        message = _decode_error_body(exc.read()) or exc.reason
+        raw = exc.read()
+        if allow_503_status and exc.code == 503:
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+                if isinstance(doc, dict) and doc.get("status"):
+                    raise _StatusPayload(doc) from None
+            except json.JSONDecodeError:
+                pass
+        message = _decode_error_body(raw) or exc.reason
         raise ControlCliError(f"HTTP {exc.code}: {message}", exit_code=1) from exc
     except urllib.error.URLError as exc:
         raise ControlCliError(f"failed to reach {base_url}: {exc.reason}", exit_code=1) from exc
@@ -373,7 +392,12 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft ctl") -> int:
     try:
         if args.command == "health":
             doc = _request_json(
-                "GET", args.base_url, "/health", timeout=args.timeout, api_key=args.api_key
+                "GET",
+                args.base_url,
+                "/health",
+                timeout=args.timeout,
+                api_key=args.api_key,
+                allow_503_status=True,
             )
             _print_doc(doc, _format_health, raw_json=args.json)
             return 0

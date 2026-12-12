@@ -333,6 +333,8 @@ class OffloadMoeCache:
         # _pending_whole_layer records WHICH staged it: the pageable branch is only sound after materialize_layer
         self._pending_src_layer: int | None = None
         self._pending_whole_layer = False
+        # copy_missing's unpinned branch: the expert rows a prefill routes to (None = the whole layer), see set_prefill_rows
+        self._pending_prefill_rows: torch.Tensor | None = None
         self._pending_fetch_cap: int | None = None  # the last hybrid ensure's cap on its fetch count
         # The two prefill staging buffers are the first 2 * _stage_bytes[k] bytes of every bank, on top of the first pools.
         # _stage_views[g][b] are buffer b's per-bank [num_experts, ...] views for layout g; _inval[b] are the global slots it overwrites.
@@ -1149,6 +1151,12 @@ class OffloadMoeCache:
         self._pending_fetch_cap = cap
         return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
 
+    def set_prefill_rows(self, topk_ids: torch.Tensor) -> None:
+        """For the next whole-layer materialize of an unpinned layer: only these experts' rows are read and copied (the
+        kernels index staging by expert id, so rows no route names are never read). Syncs on the ids; prefill only."""
+        ids = topk_ids.reshape(-1)
+        self._pending_prefill_rows = torch.unique(ids[ids >= 0]).cpu()
+
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer
 
@@ -1308,8 +1316,18 @@ class OffloadMoeCache:
                 )
             # the only copy a non-pinned layer ever needs is the non-overlap prefill materialize, which schedules the whole layer into staging buffer 0 with position == expert id -- a plain synchronous pageable H2D copy
             # never CUDA-graph captured: prefill is not captured, and decode of an unpinned layer routes to the CPU executor or, locked_hybrid, to the staged fetch above
-            for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
-                view.copy_(per_layer[layer_id])
+            rows, self._pending_prefill_rows = self._pending_prefill_rows, None
+            copy_unpinned_rows(
+                [(per_layer[layer_id], view) for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0))], rows
+            )
+            if rows is not None and len(self.pool_sizes) == 1:
+                # one pool: materialize registered every staged row as a cached expert (slot == expert id); drop the rows not copied
+                skipped = torch.ones(self.num_experts, dtype=torch.bool)
+                skipped[rows] = False
+                slots = skipped.nonzero().flatten().to(self.device)
+                self.slot_for_id[layer_id, slots] = -1
+                self.id_of_slot[slots] = -1
+                self.usage[slots] = 0
             return
         # materialize stages rows of staging buffer 0; ensure stages slots local to the layer's pool
         whole = self._pending_whole_layer
@@ -1344,6 +1362,47 @@ class OffloadMoeCache:
                 self.src_indices,
                 self.num_indices,
             )
+
+
+def _runs(rows: list[int]) -> list[tuple[int, int]]:
+    """Sorted row ids as [start, stop) runs of consecutive ids."""
+    out: list[tuple[int, int]] = []
+    for r in rows:
+        if out and out[-1][1] == r:
+            out[-1] = (out[-1][0], r + 1)
+        else:
+            out.append((r, r + 1))
+    return out
+
+
+def copy_unpinned_rows(pairs: list[tuple[torch.Tensor, torch.Tensor]], rows: torch.Tensor | None) -> None:
+    """Synchronous pageable H2D of host rows into device rows of the same index, for (source, destination) bank pairs.
+
+    ``rows`` (sorted unique expert ids) limits the copy to those rows; None copies every row. Every row's reads are
+    queued first (willneed), so a mapped bank's page faults overlap rather than run one at a time inside the copy."""
+    from freetoken.kernel import _cpu_moe
+
+    for src, dst in pairs:
+        if src.numel() == 0:
+            continue
+        # registered mapped banks: whole expert rows through the residency LRU (cpu_moe/mapped_lru.h); others are ignored there
+        ids = torch.arange(src.shape[0]) if rows is None else rows
+        _cpu_moe.mapped_touch_rows(src.data_ptr(), src[0].numel() * src.element_size(), ids)
+    for src, dst in pairs:
+        if src.numel() == 0:
+            continue
+        runs = [(0, src.shape[0])] if rows is None else _runs(rows.tolist())
+        # rows no route names are still read (MMQ tiles past an expert's last row, weight-0 routes): staging overlaps
+        # the slot pools, so a skipped row may hold another layer's experts in another quant -- NaN/Inf scales here, and
+        # 0 * NaN poisons the output. Zero every skipped row.
+        prev = 0
+        for a, b in runs:
+            if a > prev:
+                dst[prev:a].zero_()
+            dst[a:b].copy_(src[a:b])
+            prev = b
+        if prev < src.shape[0]:
+            dst[prev:].zero_()
 
 
 def _layers(n: int) -> str:

@@ -29,6 +29,7 @@
 #include <torch/extension.h>
 
 #include "format.h"
+#include "mapped_lru.h"
 #include "gpu_sync.h"
 #include "gpu_sync_io.h"
 #include "threads.h"
@@ -432,6 +433,8 @@ struct CpuMoeExecutor {
       else
         std::memset(io_y + static_cast<size_t>(tok) * params.H, 0, sizeof(bf16_t) * params.H);
     }
+    // mapped experts: queue every routed expert's reads now, before the grouping and the input prep, so they overlap
+    for (const int64_t r : active_routes) fmt.prefetch(static_cast<int>(t.layer), static_cast<int>(io_ids[r]));
     group_routes_by_expert();
     // When some expert serves several tokens, pass 2 puts as many tokens in an item as still leaves each worker about
     // four items; otherwise there is nothing to reuse and an item stays one token, as finer items balance better.
@@ -636,6 +639,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("enabled"))
       .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
   freetoken::cpu_moe::bind_locked_fetch(m);
+  // --moe-mapped-experts residency (mapped_lru.h)
+  m.def("mapped_register", [](uintptr_t p, size_t n, int fd, int64_t file_off) { freetoken::cpu_moe::MappedLru::get().register_bank(p, n, fd, file_off); },
+        py::arg("ptr"), py::arg("nbytes"), py::arg("fd"), py::arg("file_offset"));
+  m.def("mapped_set_budget", [](int64_t b) { freetoken::cpu_moe::MappedLru::get().set_budget(b); }, py::arg("bytes"));
+  m.def("mapped_touch_rows", [](uintptr_t base, int64_t row_bytes, torch::Tensor rows) {
+    auto r = rows.to(torch::kInt64).contiguous();
+    py::gil_scoped_release nogil;
+    freetoken::cpu_moe::MappedLru::get().touch_rows(base, row_bytes, r.data_ptr<int64_t>(), r.numel());
+  }, py::arg("base"), py::arg("row_bytes"), py::arg("rows"));
+  m.def("mapped_stats", []() {
+    const auto s = freetoken::cpu_moe::MappedLru::get().stats();
+    py::dict d;
+    const char* names[] = {"hits", "misses", "evictions", "bytes", "budget", "entries", "repairs"};
+    for (size_t i = 0; i < s.size(); ++i) d[names[i]] = s[i];
+    return d;
+  });
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));
   m.def("host_func_capture_safe", &GpuSync::host_func_capture_safe);

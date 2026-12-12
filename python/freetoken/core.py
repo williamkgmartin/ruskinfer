@@ -118,6 +118,10 @@ class Req:
     # handler must not free resources under an in-flight forward; it sets this flag and
     # _process_last_data frees the request when the batch drains (after copy_done.synchronize).
     aborted: bool = False
+    # Page-ceil end of the KV pages allocate_paged has COMPLETED for this Req object (0 = none
+    # yet; earlier chunks' pages are covered by cached_len). discard_req frees up to here, so an
+    # OOM raised before or inside allocate_paged never frees a page this request does not own.
+    kv_alloc_len: int = 0
     # Timing/draft counters shared with every other chunk Req of this request (set by
     # the PrefillManager from the PendingReq's instance; a default blank otherwise).
     stats: ReqStats = field(default_factory=ReqStats, init=False, repr=False)

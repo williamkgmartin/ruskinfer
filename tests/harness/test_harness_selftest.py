@@ -63,10 +63,16 @@ def low_prec(x, w):
 
 
 def racy(x, w):
-    """Run-to-run nondeterminism (reduction order decided by atomics / scheduling)."""
-    y = good(x, w)
-    flip = torch.rand(y.shape, device=y.device) < 0.5  # unseeded: differs between the two identical runs
-    return torch.where(flip, y, torch.nextafter(y, torch.full_like(y, float("inf"))))
+    """Run-to-run nondeterminism: the sum of squares is accumulated in an order decided at run time (atomics /
+    scheduling). Each order is a correct fp32 reduction, so every single run honours the contract; only comparing
+    two identical runs bitwise exposes it."""
+    xf = x.float()
+    perm = torch.randperm(x.shape[-1], device=x.device)  # unseeded: differs between the two identical runs
+    ss = torch.zeros(x.shape[:-1], dtype=torch.float32, device=x.device)
+    for c in range(0, x.shape[-1], 64):
+        ss = ss + xf[..., perm[c:c + 64]].pow(2).sum(-1)
+    r = torch.rsqrt(ss[..., None] / x.shape[-1] + 1e-6)
+    return (xf * r * w.float()).to(x.dtype)
 
 
 def uninit_tail(x, w):
@@ -149,7 +155,7 @@ def inputs(g):
 
 def spec(name, fn, dtypes=("bf16", "fp16", "fp32"), **kw):
     return KernelSpec(name, inputs, fn, ref, dims={"N": Dim(1, 512), "H": Dim(1, 4096)}, layout=("x",),
-                      accum=(F32, "H"), dtypes=dtypes, **kw)
+                      dtypes=dtypes, **kw)
 
 
 def _determinism(s):  # every property runs the kernel twice; boundary is the cheapest
@@ -159,19 +165,19 @@ def _determinism(s):  # every property runs the kernel twice; boundary is the ch
 # (name, implementation, property that must catch it, spec overrides, failure text that proves it was caught for the
 # right reason -- a mutant "caught" because it crashed would say nothing about the check it is meant to exercise)
 MUTANTS = [
-    ("stride_blind", stride_blind, kh.prop_layout, {}, ("rows exceed tolerance", "non-finite", "produced nan")),
-    ("drops_tail", drops_tail, kh.prop_boundary, {}, ("rows exceed tolerance",)),
-    ("odd_off_by_one", odd_off_by_one, kh.prop_boundary, {}, ("rows exceed tolerance",)),
-    ("big_shape_path", big_shape_path, kh.prop_boundary, {}, ("rows exceed tolerance",)),
-    ("low_prec", low_prec, kh.prop_extremes, {"dtypes": ("fp16",)}, ("rows exceed tolerance", "produced inf",
+    ("stride_blind", stride_blind, kh.prop_layout, {}, ("exceed the", "non-finite", "produced nan")),
+    ("drops_tail", drops_tail, kh.prop_boundary, {}, ("exceed the",)),
+    ("odd_off_by_one", odd_off_by_one, kh.prop_boundary, {}, ("exceed the",)),
+    ("big_shape_path", big_shape_path, kh.prop_boundary, {}, ("exceed the",)),
+    ("low_prec", low_prec, kh.prop_extremes, {"dtypes": ("fp16",)}, ("exceed the", "produced inf",
                                                                     "produced nan", "produced -inf")),
-    ("racy", racy, _determinism, {}, ("differs bitwise between two identical runs",)),
+    ("racy", racy, _determinism, {"dtypes": ("fp32",)}, ("differs bitwise between two identical runs",)),
     ("uninit_tail", uninit_tail, kh.prop_boundary, {}, ("produced nan", "differs bitwise")),
     ("mutates_input", mutates_input, kh.prop_boundary, {}, ("mutated input",)),
     ("writes_guard", writes_guard, kh.prop_layout, {}, ("guard",)),
     ("wrong_backward", wrong_backward, kh.prop_boundary, {"grads": ("x", "w")}, ("grad[x]",)),
     ("biased", biased, kh.prop_training, {"grads": ("x", "w"), "train": True, "dtypes": ("fp32",)},
-     ("drift", "rows exceed tolerance")),
+     ("drift", "exceed the")),
 ]
 
 
@@ -197,16 +203,10 @@ def test_correct_forward_passes(prop):
     prop(spec("good", good))
 
 
-_ILL_CONDITIONED = pytest.mark.xfail(strict=True, reason=(
-    "known false positive of the acceptance rule, kept visible on purpose: at H=1 (always run as a corner case) "
-    "dx = r g (1 - x^2 r^2) with x^2 r^2 ~ 1. The *problem* is well conditioned (the half-ulp perturbed oracle moves "
-    "by ~1e-7 relative), but every fp32 evaluation of this formula, eager PyTorch's included, cancels catastrophically "
-    "and loses ~eps32*|g| absolutely. Which of two such evaluations lands closer is rounding luck; this one lands "
-    "~2.5x eager. strict: once the rule (or this control) changes so that it passes, XPASS fails and this marker "
-    "must go."))
-
-
-@pytest.mark.parametrize("prop", [pytest.param(kh.prop_boundary, marks=_ILL_CONDITIONED), kh.prop_training],
-                         ids=["prop_boundary", "prop_training"])
+# The H=1 corner case is the old rule's known false positive: dx = r g (1 - x^2 r^2) cancels catastrophically in any
+# fp32 evaluation. The contract bound propagates that cancellation (absolute error ~ eps32 |r g|), so the control must
+# pass every property; a regression here means the bound engine got tighter than arithmetic allows.
+@pytest.mark.parametrize("prop", [kh.prop_boundary, kh.prop_layout, kh.prop_extremes, kh.prop_training],
+                         ids=lambda p: p.__name__)
 def test_correct_autograd_passes(prop):
     prop(spec("good_ad", good_ad, grads=("x", "w"), train=True))
