@@ -5,7 +5,7 @@ below plants one realistic GPU-kernel defect into a correct reference RMSNorm, a
 fail on it; the unmutated implementation must pass every property. When you add a check to the harness, add the
 mutant that motivates it here, and when you loosen anything, this file says what you gave up.
 
-Vendored with kernel_harness.py (keep the copies byte-identical across ruskin and ruskin-infer).
+Vendored with kernel_harness.py (keep the copies byte-identical across ruskin and ruskinfer).
 """
 from __future__ import annotations
 

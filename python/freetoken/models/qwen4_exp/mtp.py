@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 """Qwen3.8-Flash-Next MTP draft: the checkpoint's own ``mtp.*`` layer, one QSA decoder layer over the hyper-connection streams.
 
 Draft row c reads the target's residual streams before the final mix, ``R_c [hc_count*hidden]``, and the token after it::

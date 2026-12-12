@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 """Anthropic Messages API (`/v1/messages`) — the endpoint Claude Code talks to.
 
 Adapted from vLLM's ``AnthropicServingMessages``. FreeToken's serving layer is

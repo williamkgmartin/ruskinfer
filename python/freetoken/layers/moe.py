@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 import os
 from typing import TYPE_CHECKING, Iterator, Tuple
 

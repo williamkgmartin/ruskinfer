@@ -60,7 +60,7 @@ jobs:
           PYTHONPATH: python
         run: |
           .venv/bin/pytest -q -m "not slow and not needs_weights" \
-            tests/test_ruskin_infer.py \
+            tests/test_ruskinfer.py \
             tests/daemon \
             tests/server \
             tests/scheduler \

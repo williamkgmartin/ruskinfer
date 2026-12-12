@@ -1,4 +1,4 @@
-"""End-to-end verification tests for ruskin-infer:
+"""End-to-end verification tests for ruskinfer:
 1. ruskin-serve hardware auto-planner across 8 GB -> 32 GB GPUs (Qwen4-35B & Inkling 2 Mini)
 2. Inkling 2 Mini GGUF loader + dense & routed-expert (full & sparse .lora_map) LoRA parity
 3. Qwen4-35B GGUF dense (GDN + QSA + PLE + shared MoE) + routed-expert (full & sparse) LoRA verification

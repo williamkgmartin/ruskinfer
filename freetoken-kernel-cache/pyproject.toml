@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 
 [build-system]
 # torch must match the runtime range in ../pyproject.toml. The cache .so do not link
@@ -18,10 +18,10 @@ backend-path = ["."]
 
 [project]
 # Kept as `freetoken-kernel-cache` for runtime discovery by `freetoken.kernel.utils`.
-# Distributed as GitHub Release wheel assets alongside `ruskin-infer` (not uploaded to PyPI).
+# Distributed as GitHub Release wheel assets alongside `ruskinfer` (not uploaded to PyPI).
 name = "freetoken-kernel-cache"
 dynamic = ["version"]
-description = "Prebuilt TVM FFI kernel cache for ruskin-infer / FreeToken"
+description = "Prebuilt TVM FFI kernel cache for ruskinfer / FreeToken"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -32,9 +32,9 @@ authors = [
 dependencies = ["apache-tvm-ffi==0.1.13.post3"]
 
 [project.urls]
-Homepage = "https://github.com/williamkgmartin/ruskin-infer"
-Repository = "https://github.com/williamkgmartin/ruskin-infer"
-Issues = "https://github.com/williamkgmartin/ruskin-infer/issues"
+Homepage = "https://github.com/williamkgmartin/ruskinfer"
+Repository = "https://github.com/williamkgmartin/ruskinfer"
+Issues = "https://github.com/williamkgmartin/ruskinfer/issues"
 
 # Provenance pin: PyPI's torch 2.14.1 is itself the cu130 build, but this index serves
 # ONLY cu130 wheels, so an isolated build can never resolve a different-CUDA torch and

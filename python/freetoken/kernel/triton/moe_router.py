@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 # Adapted from SGLang (kernels/ops/moe/moe_fused_gate.py)

@@ -1,15 +1,15 @@
-<!-- Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0). -->
-# `ruskin-infer daemon` — a simple daemon mode for ruskin-infer / FreeToken
+<!-- Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0). -->
+# `ruskinfer daemon` — a simple daemon mode for ruskinfer / FreeToken
 
-A small, durable, **torch-free** control plane that owns a `ruskin-infer serve` child's lifecycle and
+A small, durable, **torch-free** control plane that owns a `ruskinfer serve` child's lifecycle and
 exposes control / logs / metrics over HTTP. The engine becomes a persistent service; anything that
 speaks HTTP is a thin client. This file is the design reference.
 
 ```
-client (ruskin-infer ctl / curl / any HTTP client)   chat traffic → serve DIRECTLY
+client (ruskinfer ctl / curl / any HTTP client)   chat traffic → serve DIRECTLY
         │ HTTP control plane (loopback :1900)                     │
         ▼                                                         ▼
- ruskin-infer daemon ──spawn / signal / tail──▶ ruskin-infer serve (model · inference · MAY crash)
+ ruskinfer daemon ──spawn / signal / tail──▶ ruskinfer serve (model · inference · MAY crash)
     (no torch)                                   └─ /health /v1/stats  (per-serve control API)
         ▲
    systemd  Restart=always · RestartSec=1 · KillMode=process
@@ -22,35 +22,35 @@ The daemon imports **only** stdlib + `fastapi` + `uvicorn` (+ tiny `/proc` reads
 `freetoken.server.*` (its `__init__` pulls torch) or `freetoken.utils.*` (its `__init__` pulls
 transformers). This is what makes it un-crashable: a CUDA fault or native-extension segfault kills
 the process that loaded it — and the daemon loads none of them. All risky work lives in the
-isolated `ruskin-infer serve` child. `tests/daemon/test_daemon_import_safety.py` enforces this with an import
+isolated `ruskinfer serve` child. `tests/daemon/test_daemon_import_safety.py` enforces this with an import
 sentinel.
 
 ## Run the server
 
 ```bash
-ruskin-infer daemon --host 127.0.0.1 --port 1900   # bare/flags = run the daemon server
+ruskinfer daemon --host 127.0.0.1 --port 1900   # bare/flags = run the daemon server
 # or as a service (survives logout, auto-restarts): see ft-daemon.service
 ```
 
 State (single-instance lock, serve pidfile for re-adoption, per-serve logs) lives under
 `--state-dir` (default `~/.freetoken/daemon`, override with `$FREETOKEN_DAEMON_DIR`).
 
-## Control it (`ruskin-infer daemon <verb>` — its own entry, distinct from `ruskin-infer ctl`)
+## Control it (`ruskinfer daemon <verb>` — its own entry, distinct from `ruskinfer ctl`)
 
-`ruskin-infer daemon` with a **verb** is the client (controls a running daemon over HTTP); bare `ruskin-infer daemon`
-runs the server. `ruskin-infer ctl` is left untouched — it targets a running *serve*, not the daemon.
+`ruskinfer daemon` with a **verb** is the client (controls a running daemon over HTTP); bare `ruskinfer daemon`
+runs the server. `ruskinfer ctl` is left untouched — it targets a running *serve*, not the daemon.
 
 ```bash
-ruskin-infer daemon self                                 # daemon self-health
-ruskin-infer daemon start MODEL --port 1919 -- --moe-cache-auto   # args after -- go to serve
-ruskin-infer daemon status
-ruskin-infer daemon logs                                 # stream engine logs (SSE)
-ruskin-infer daemon health                               # proxied serve /health (camelCased)
-ruskin-infer daemon metrics                              # engine-only RAM(PSS)+VRAM footprint
-ruskin-infer daemon switch OTHER_MODEL                   # stop old + start new
-ruskin-infer daemon stop
+ruskinfer daemon self                                 # daemon self-health
+ruskinfer daemon start MODEL --port 1919 -- --moe-cache-auto   # args after -- go to serve
+ruskinfer daemon status
+ruskinfer daemon logs                                 # stream engine logs (SSE)
+ruskinfer daemon health                               # proxied serve /health (camelCased)
+ruskinfer daemon metrics                              # engine-only RAM(PSS)+VRAM footprint
+ruskinfer daemon switch OTHER_MODEL                   # stop old + start new
+ruskinfer daemon stop
 # Recovery only: permit a degraded receipt if the failed engine cannot seal final totals.
-ruskin-infer daemon stop --force
+ruskinfer daemon stop --force
 ```
 
 Target a non-default daemon with `--url http://host:1900` (or `$FREETOKEN_DAEMON_URL`) and
@@ -71,7 +71,7 @@ Target a non-default daemon with `--url http://host:1900` (or `$FREETOKEN_DAEMON
 | `GET /engine/stats` | Proxied serve `/v1/stats`. |
 | `GET /accounting/pending` | Unacknowledged durable final-accounting receipts, replayable after a Desktop/client crash. |
 | `POST /accounting/ack` `{receiptId}` | Idempotently removes a receipt only after the client has durably applied it. |
-| `POST /checkpoint/start\|cancel` | Supervised `ruskin-infer checkpoint` (GPU-exclusive: stops the serve first). |
+| `POST /checkpoint/start\|cancel` | Supervised `ruskinfer checkpoint` (GPU-exclusive: stops the serve first). |
 
 Set `--token` (or `$FREETOKEN_DAEMON_TOKEN`) to require an `X-FT-Token` header on everything
 except `/health`.
@@ -81,7 +81,7 @@ its environment (never on its command line), sends it on its own calls to the se
 the owner-only state file so a re-adopted serve stays reachable. The daemon's own
 `FREETOKEN_API_KEY` is never passed down: a serve requires a key only when its start request carries
 one, and an `--api-key` inside `args` is rejected with a 400 because the daemon would not know it.
-`ruskin-infer daemon start|switch --api-key KEY` (default `$FREETOKEN_API_KEY`) sets it.
+`ruskinfer daemon start|switch --api-key KEY` (default `$FREETOKEN_API_KEY`) sets it.
 
 The daemon reaches the serve's destructive `POST /v1/admin/prepare-stop` endpoint only over
 loopback; the serve rejects non-loopback callers even when its inference API is bound to

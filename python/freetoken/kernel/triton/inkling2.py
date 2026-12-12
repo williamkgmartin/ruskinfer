@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 """Triton kernels of Inkling 2 Mini (``models/inkling2``).
 
 * ``extend_attention`` / ``decode_attention``: causal GQA over the paged KV cache with two

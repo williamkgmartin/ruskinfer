@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 #
 # Fetch the nightly linux wheel pair into a dist dir, ready for scripts/publish-wheels.sh.
 #
@@ -13,13 +13,13 @@
 # commit and, when given, EXPECT_COMMIT.
 #
 # Environment:
-#   NIGHTLY_REPO    repo holding the nightly release (default: williamkgmartin/ruskin-infer)
+#   NIGHTLY_REPO    repo holding the nightly release (default: williamkgmartin/ruskinfer)
 #   NIGHTLY_TAG     its tag (default: nightly)
 #   RUN_ID          nightly-wheels run id to take the artifact from instead
 #   EXPECT_COMMIT   sha prefix (7-40 hex) the pair must have been built from
 set -euo pipefail
 
-REPO="${NIGHTLY_REPO:-williamkgmartin/ruskin-infer}"
+REPO="${NIGHTLY_REPO:-williamkgmartin/ruskinfer}"
 TAG="${NIGHTLY_TAG:-nightly}"
 RUN_ID="${RUN_ID:-}"
 EXPECT="${EXPECT_COMMIT:-}"
@@ -82,7 +82,7 @@ else
     part_url="$(jq -r ".$part.url" <<<"$manifest")"
     want_sha="$(jq -r ".$part.sha256" <<<"$manifest")"
     want_size="$(jq -r ".$part.size" <<<"$manifest")"
-    [[ "$name" =~ ^(ruskin_infer|freetoken_kernel_cache)[_-][A-Za-z0-9._+-]+\.whl$ ]] || die "manifest names a suspicious asset: '$name'"
+    [[ "$name" =~ ^(ruskinfer|freetoken_kernel_cache)[_-][A-Za-z0-9._+-]+\.whl$ ]] || die "manifest names a suspicious asset: '$name'"
     [[ "$part_url" == "$prefix"* ]] || die "manifest URL is not under $prefix: $part_url"
     [[ "$want_sha" =~ ^[0-9a-f]{64}$ && "$want_size" =~ ^[0-9]+$ ]] || die "manifest has a malformed sha256/size for $part"
     say "downloading $name"

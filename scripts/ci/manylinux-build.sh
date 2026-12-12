@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 #
 # Build the release wheels inside the pytorch manylinux_2_28 CUDA container, so the
 # shipped .so get a glibc 2.28 floor (the same floor as torch's own cu130 wheels)
@@ -86,7 +86,7 @@ RETAG="${FT_MANYLINUX_RETAG:-0}"
 export FREETOKEN_BUILD_OUT_DIR=/ci-out
 # One clean here instead of per-invocation: with several interpreters, each
 # build-release-wheels.sh run would otherwise wipe the previous ABI's wheel.
-rm -f /ci-out/ruskin_infer-*.whl /ci-out/freetoken_kernel_cache-*.whl /ci-out/freetoken-kernel-cache-*.whl
+rm -f /ci-out/ruskinfer-*.whl /ci-out/freetoken_kernel_cache-*.whl /ci-out/freetoken-kernel-cache-*.whl
 export FREETOKEN_BUILD_CLEAN=0
 
 # Build venvs are throwaway (recreated per build from the warm uv cache) so stale
@@ -115,12 +115,12 @@ for cptag in $MATRIX; do
 done
 
 # Release/PyPI lane only (see the header note on FT_MANYLINUX_RETAG). The glob
-# leaves the kernel-cache wheel alone: freetoken_kernel_cache-* does not match ruskin_infer-*.
+# leaves the kernel-cache wheel alone: freetoken_kernel_cache-* does not match ruskinfer-*.
 case " 1 true yes on " in *" $(printf '%s' "$RETAG" | tr '[:upper:]' '[:lower:]') "*)
   say "retagging runtime wheels to their detected manylinux policy"
   uv pip install --quiet --python "$VENV/bin/python" "auditwheel==6.6.0"
   found=0
-  for whl in /ci-out/ruskin_infer-*linux_x86_64.whl; do
+  for whl in /ci-out/ruskinfer-*linux_x86_64.whl; do
     [[ -e "$whl" ]] || continue
     "$VENV/bin/python" scripts/ci/retag-manylinux.py "$whl"
     found=1

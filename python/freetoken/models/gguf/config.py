@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 """GGUF config shim: the object the model registry sees for a ``.gguf`` model.
 
 ``cached_load_hf_config`` returns one of these for GGUF paths instead of a HF

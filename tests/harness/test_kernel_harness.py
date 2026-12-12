@@ -1,4 +1,4 @@
-"""ruskin-infer (FreeToken): property-based verification of the hot-path Triton kernels against fp64 eager oracles.
+"""ruskinfer (FreeToken): property-based verification of the hot-path Triton kernels against fp64 eager oracles.
 
 Run: ``pytest -v tests/harness/test_kernel_harness.py`` (``HARNESS_PROFILE=thorough`` for 200 examples/property).
 See ``kernel_harness.py`` for the acceptance rules; do not loosen them to make a kernel pass.

@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import importlib.util
@@ -77,7 +77,7 @@ def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
             os.environ["PATH"] = f"{cu13 / 'bin'}:{os.environ.get('PATH', '')}"
     if cuda_home_str is None:
         raise RuntimeError(
-            "CUDA_HOME / nvcc is required to build ruskin-infer's C++/CUDA extensions. "
+            "CUDA_HOME / nvcc is required to build ruskinfer's C++/CUDA extensions. "
             "Install the CUDA toolkit matching your PyTorch build (e.g. `pip install nvidia-cuda-nvcc-cu13` "
             "for CUDA 13, or system `nvidia-cuda-toolkit` / CUDA 12.6+ for CUDA 12) and ensure `nvcc` is on PATH."
         )

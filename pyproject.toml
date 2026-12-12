@@ -1,4 +1,4 @@
-# Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin-Gleason (2026) for ruskinfer (Apache-2.0).
 
 [build-system]
 # torch must match the runtime range below: build isolation resolves this list on its
@@ -9,7 +9,7 @@ requires = ["setuptools>=77", "torch>=2.14,<2.15", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ruskin-infer"
+name = "ruskinfer"
 # Single source of truth: python/freetoken/version.py (read via the attr directive below).
 dynamic = ["version"]
 description = "Low-VRAM MoE inference engine with native GGUF LoRA serving for Qwen4, Inkling 2, and Qwen3.5 (fork of FreeToken)"
@@ -75,23 +75,23 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/williamkgmartin/ruskin-infer"
-Repository = "https://github.com/williamkgmartin/ruskin-infer"
-Issues = "https://github.com/williamkgmartin/ruskin-infer/issues"
+Homepage = "https://github.com/williamkgmartin/ruskinfer"
+Repository = "https://github.com/williamkgmartin/ruskinfer"
+Issues = "https://github.com/williamkgmartin/ruskinfer/issues"
 
 [project.scripts]
 ruskin-serve = "freetoken.ruskin_serve:main"
-ruskin-infer = "freetoken.cli:main"
+ruskinfer = "freetoken.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "httpx"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
-# `ruskin-infer[accel]` for the full native fast path.
+# `ruskinfer[accel]` for the full native fast path.
 fi = ["flashinfer-python[cu13]==0.6.18.post1"]
 # renamed from sgl-kernel at 0.4; still imports as `sgl_kernel`, so never co-install both
 sgl = ["sglang-kernel==0.4.9"]
-accel = ["ruskin-infer[fi,sgl]"]
+accel = ["ruskinfer[fi,sgl]"]
 # NOTE: the Marlin W4A16 NVFP4 expert-GEMM path (sm_80-99) borrows vLLM's AOT wheel
 # (vllm>=0.14,<0.15), which pins transformers>=4.56,<5 and so is INCOMPATIBLE with the
 # core transformers>=5.18 requirement. It is therefore not a lockable extra and is left
