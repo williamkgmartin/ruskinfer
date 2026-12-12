@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """``ft bench bw``: measure host RAM vs PCIe bandwidth and pick the offload-family
 MoE backend for a given model on this machine.
 

@@ -1,6 +1,6 @@
 # Supported models
 
-`ruskin-infer` inherits full base-model serving support for all architectures from upstream [FreeToken](https://github.com/FlashML-org/FreeToken) (HF safetensors checkpoints and llama.cpp [GGUF](#gguf) files), and adds native `ruskin` GGUF LoRA adapter serving (dense + routed-expert adapters) for the architectures marked below. See [docs/LORA.md](LORA.md) for supported adapter modules per architecture.
+`ruskinfer` inherits full base-model serving support for all architectures from upstream [FreeToken](https://github.com/FlashML-org/FreeToken) (HF safetensors checkpoints and llama.cpp [GGUF](#gguf) files), and adds native `ruskin` GGUF LoRA adapter serving (dense + routed-expert adapters) for the architectures marked below. See [docs/LORA.md](LORA.md) for supported adapter modules per architecture.
 
 | Model | `ruskin` LoRA Support | HF checkpoints |
 |---|---|---|
@@ -72,7 +72,7 @@ family's row above.
 
 ## MoE strategies
 
-`ruskin-infer serve <model> --moe-strategy {auto,fused,offload,cpu,hybrid}` (`--moe-backend` is the deprecated old spelling):
+`ruskinfer serve <model> --moe-strategy {auto,fused,offload,cpu,hybrid}` (`--moe-backend` is the deprecated old spelling):
 
 - **fused** — experts resident on GPU (needs the VRAM). Serves every expert
   format except DeepSeek-V4's.
@@ -80,7 +80,7 @@ family's row above.
   misses stream over PCIe.
 - **cpu** — misses are computed on the CPU instead of fetched.
 - **hybrid** — per step, fetches some misses over PCIe and computes the rest on
-  CPU, overlapped. Run `ruskin-infer bench bw --model <checkpoint>` once per machine and
+  CPU, overlapped. Run `ruskinfer bench bw --model <checkpoint>` once per machine and
   model to calibrate the split.
 - **auto** — dense models always resolve to `fused`; MoE models resolve to
   `offload`. Unified-memory GPUs differ, see below.
@@ -111,7 +111,7 @@ then picked from a size estimate before the load, and a refused pin stops the
 boot.
 
 Under `hybrid`, a locked layer keeps GPU slots of its own pools. Each decode
-step it fetches a share of its misses (`--moe-locked-fetch`, by default from the `ruskin-infer bench bw` profile): CPU threads
+step it fetches a share of its misses (`--moe-locked-fetch`, by default from the `ruskinfer bench bw` profile): CPU threads
 copy the experts into a small pinned staging buffer
 (`--moe-locked-max-fetch` rows per bank) and the GPU copies them into the
 slots. The CPU computes the remaining misses, as on any hybrid layer. Under
@@ -124,36 +124,36 @@ offload expert gather reads host memory zero-copy and is latency-bound, so it
 needs a wider grid to keep enough loads in flight. Set
 `FREETOKEN_H2D_BLOCKS_PER_BANK`:
 ```
-    FREETOKEN_H2D_BLOCKS_PER_BANK=32 ruskin-infer serve <model> --moe-strategy offload
+    FREETOKEN_H2D_BLOCKS_PER_BANK=32 ruskinfer serve <model> --moe-strategy offload
 ```
 On GH200 this raises the gather from ~220 to ~410 GB/s (`PCIe-gather` in
-`ruskin-infer bench bw`), matching the DMA ceiling. Run `ruskin-infer bench bw` with the variable
+`ruskinfer bench bw`), matching the DMA ceiling. Run `ruskinfer bench bw` with the variable
 set so the hybrid split is calibrated against the faster gather. Leave it
 unset on PCIe GPUs: wider grids add no bandwidth there.
 
 ## Notes
 
 - A checkpoint that fails to load: from a source checkout, run `PYTHONPATH=python python scripts/checkpoint_diagnose/diagnose.py <checkpoint dir or HF repo id>`. It reads the headers, not the weights, says whether FreeToken or the checkpoint is at fault, and for a local checkpoint gives the commands that fix a non-standard one; see [its README](../scripts/checkpoint_diagnose/README.md). GGUF files are checked with [scripts/gguf_check](../scripts/gguf_check/README.md).
-- `ruskin-infer checkpoint` conversion is optional — it pre-converts a checkpoint into
-  FreeToken's fast-load format, and `ruskin-infer serve` auto-detects the result.
+- `ruskinfer checkpoint` conversion is optional — it pre-converts a checkpoint into
+  FreeToken's fast-load format, and `ruskinfer serve` auto-detects the result.
 - An FTW converted by an older build with `--moe-backend fused` or `triton` keeps
-  its experts as dense weights and no longer loads; reconvert it with `ruskin-infer checkpoint`.
+  its experts as dense weights and no longer loads; reconvert it with `ruskinfer checkpoint`.
 - FTW files converted by builds before the quantization refactor may fail to load;
   see [scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py) for the repair tool.
 - Muse-Glimmer keeps the attention gate as its own linear next to `qkv_proj`; an FTW converted
-  when the gate was fused into `qkvg_proj` no longer loads, reconvert it with `ruskin-infer checkpoint`.
+  when the gate was fused into `qkvg_proj` no longer loads, reconvert it with `ruskinfer checkpoint`.
 - GLM-4.7 (`nvidia/GLM-4.7-NVFP4`) serves its attention and input embedding in bf16, as the checkpoint stores
   them. `--online-quant df11` compresses them losslessly at load, about 8 GiB less VRAM, at the cost of decoding
   them on every step; builds before the flag always did this. An FTW of GLM-4.7 converted by such a build stores
-  those weights as DF11 and no longer loads; reconvert it with `ruskin-infer checkpoint`.
+  those weights as DF11 and no longer loads; reconvert it with `ruskinfer checkpoint`.
 - NVFP4 global scales are kept in fp32. An NVFP4 FTW that stores them as fp16 (converted by an
-  older build) is refused at load; reconvert it with `ruskin-infer checkpoint`.
+  older build) is refused at load; reconvert it with `ruskinfer checkpoint`.
 - Qwen3.5 / Qwen3.6 / Qwen3.8-27B load their zero-centred norm weights as stored and add the 1 in
   fp32 at runtime. An FTW of these models converted by an older build stores the norms with the 1
-  already added: it loads without an error but gives wrong output; reconvert it with `ruskin-infer checkpoint`.
-- An FTW converted before its family served images holds no vision encoder: `ruskin-infer serve`
+  already added: it loads without an error but gives wrong output; reconvert it with `ruskinfer checkpoint`.
+- An FTW converted before its family served images holds no vision encoder: `ruskinfer serve`
   refuses it unless started with `--text-model-only` (or `--mm-disable vision`); reconvert it
-  with `ruskin-infer checkpoint`, or add the encoder in place with [scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py).
+  with `ruskinfer checkpoint`, or add the encoder in place with [scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py).
 - DeepSeek-V4 checkpoints must keep the `inference/config.json` subdir — the
   authoritative model args are read from there.
 - A DeepSeek-V4 GGUF takes image input from the Vision-Exp text file paired with its
@@ -167,7 +167,7 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   A build that ships the tables as a separate shard needs it linked next to the others under
   its shard name, as llama.cpp does. A file converted for an earlier llama.cpp branch has
   no `ple.layers` key and is refused, and so are unsloth's UD-Q3_K_XL, UD-Q4_K_XL and UD-Q8_K_XL,
-  whose MXFP8 tables only unsloth's llama.cpp PR reads. `ruskin-infer checkpoint` does not convert these
+  whose MXFP8 tables only unsloth's llama.cpp PR reads. `ruskinfer checkpoint` does not convert these
   GGUFs: serve the `.gguf`.
 - DeepSeek-V4.1-Flash serves text and images from the HF checkpoint as shipped (fp8 block-32
   dense weights, fp4 experts on the offload cache, 890 B/token global KV in packed
@@ -187,7 +187,7 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   Bounded output differs from exact by construction and does not depend on the prefill chunk size.
   Under expert offload the prefill time is bounded by streaming each layer's experts, so decoder
   replay saves decoder-layer compute, not prefill time.
-  Run `ruskin-infer bench bw --model <checkpoint>` to measure local PCIe and CPU bandwidth before
+  Run `ruskinfer bench bw --model <checkpoint>` to measure local PCIe and CPU bandwidth before
   choosing a MoE strategy; `--moe-strategy hybrid` splits expert misses using those
   measurements. With `--moe-cache-auto`, `--kv-reserve-tokens` sets the token capacity reserved
   before the expert cache is allocated, subject to the attention pool's structural minimum; size it

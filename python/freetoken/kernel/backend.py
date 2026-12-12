@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Availability probes for the optional native kernel packages.
 
 When flashinfer / sgl_kernel are installed the call-sites use their fused CUDA

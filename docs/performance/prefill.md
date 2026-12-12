@@ -1,4 +1,4 @@
-<!-- Modified by William Martin (2026) for ruskin-infer (Apache-2.0). -->
+<!-- Modified by William Martin (2026) for ruskinfer (Apache-2.0). -->
 # Speeding up prefill with offloaded experts
 
 This guide applies to the `offload` and `hybrid` MoE strategies (see
@@ -19,7 +19,7 @@ to nearly every expert anyway). For a chunk of `T` tokens
 (`--max-prefill-length`, default 8192):
 
 - **copy** depends on the expert bytes and the PCIe bandwidth
-  (`ruskin-infer bench bw` measures it), not on `T`. On PCIe 5.0, contiguous copies of
+  (`ruskinfer bench bw` measures it), not on `T`. On PCIe 5.0, contiguous copies of
   16 MiB or more already reach the full ~55.6 GB/s, and the per-layer expert
   copies are far larger, so copy time per chunk ≈ total expert bytes /
   bandwidth.
@@ -73,7 +73,7 @@ With overlap on, raise `--max-prefill-length` and watch the prefill
   larger chunk will not help.
 
 Throughput only hints at the bottleneck; to confirm it, profile a prefill
-chunk with Nsight Systems (`nsys profile -t cuda,nvtx -o prefill ruskin-infer serve ...`,
+chunk with Nsight Systems (`nsys profile -t cuda,nvtx -o prefill ruskinfer serve ...`,
 then send one long request). With overlap (and without
 `--moe-prefill-hit-d2d`), each layer's expert copy is a `Memcpy HtoD` on its
 own stream, next to the layer's kernels on the compute stream:

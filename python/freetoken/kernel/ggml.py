@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """llama.cpp's ggml-cuda kernels (vendored under ``csrc/ggml``) as a tvm-ffi module: prebuilt in the kernel cache, else compiled on first use.
 
 Weights stay in their packed ggml blocks. ``mul_mat`` / ``mul_mat_id`` pick MMVQ or MMQ the way llama.cpp's mul_mat / mul_mat_id do.

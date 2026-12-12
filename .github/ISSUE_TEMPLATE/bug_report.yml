@@ -1,12 +1,12 @@
 name: Bug Report
-description: Report a crash, incorrect output, LoRA loading error, or performance regression in ruskin-infer
+description: Report a crash, incorrect output, LoRA loading error, or performance regression in RuskInfer
 title: "[bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug in **ruskin-infer**. Please include your hardware, model/adapter details, and the `--plan` output so we can reproduce the issue quickly.
+        Thanks for reporting a bug in **RuskInfer**. Please include your hardware, model/adapter details, and the `--plan` output so we can reproduce the issue quickly.
 
   - type: textarea
     id: description
@@ -20,7 +20,7 @@ body:
     id: command
     attributes:
       label: Command & `--plan` output
-      description: Exact `ruskin-serve` / `ruskin-infer` command (and `ruskin-serve ... --plan` output if applicable).
+      description: Exact `ruskin-serve` / `ruskinfer` command (and `ruskin-serve ... --plan` output if applicable).
       render: bash
     validations:
       required: true
@@ -40,13 +40,13 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, GPU model & VRAM, system RAM, Python, PyTorch, CUDA driver/nvcc, and `ruskin-infer --version`.
+      description: OS, GPU model & VRAM, system RAM, Python, PyTorch, CUDA driver/nvcc, and `ruskinfer --version`.
       placeholder: |
         - OS: Ubuntu 24.04 / WSL2
         - GPU: RTX 4060 Laptop (8 GB VRAM) / Colab L4 (22 GB VRAM)
         - RAM: 32 GB
         - Python / PyTorch / CUDA: 3.12 / 2.14.1+cu130 / nvcc 13.0
-        - ruskin-infer: 0.1.0 (git sha)
+        - ruskinfer: 0.1.0 (git sha)
     validations:
       required: true
 

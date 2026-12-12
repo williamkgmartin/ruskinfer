@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Qwen3.8-Flash-Next decoder stack (text-only).
 
 The residual state is ``R [T, hc_count*hidden]`` end to end: the embedding is repeated over the

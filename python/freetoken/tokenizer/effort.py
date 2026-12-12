@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Reasoning-effort dialect handling.
 
 Each checkpoint's template/encoder accepts only its own effort vocabulary and

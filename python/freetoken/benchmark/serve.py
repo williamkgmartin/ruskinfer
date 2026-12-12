@@ -1,5 +1,5 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
-"""``ruskin-infer bench serve``: end-to-end speed of a running server, measured at the client."""
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
+"""``ruskinfer bench serve``: end-to-end speed of a running server, measured at the client."""
 
 from __future__ import annotations
 

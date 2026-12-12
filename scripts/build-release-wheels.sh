@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 #
-# Build the ruskin-infer runtime wheel and the matching prebuilt kernel-cache wheel.
+# Build the ruskinfer runtime wheel and the matching prebuilt kernel-cache wheel.
 #
 # Common use:
 #   scripts/build-release-wheels.sh
@@ -111,7 +111,7 @@ cleanup_generated() {
   enabled "$KEEP_TEMP" && return 0
   rm -rf \
     "$ROOT/build" \
-    "$ROOT/python/ruskin_infer.egg-info" \
+    "$ROOT/python/ruskinfer.egg-info" \
     "$ROOT/python/freetoken.egg-info" \
     "$ROOT/freetoken-kernel-cache/build" \
     "$ROOT/freetoken-kernel-cache/freetoken_kernel_cache.egg-info" \
@@ -214,7 +214,7 @@ fi
 mkdir -p "$OUT_DIR"
 if enabled "$CLEAN"; then
   rm -f \
-    "$OUT_DIR"/ruskin_infer-*.whl \
+    "$OUT_DIR"/ruskinfer-*.whl \
     "$OUT_DIR"/freetoken_kernel_cache-*.whl \
     "$OUT_DIR"/freetoken-kernel-cache-*.whl
 fi
@@ -228,13 +228,13 @@ BUILD_ARGS+=(--python "$PYTHON_BIN" --out-dir "$OUT_DIR")
 say "uv $(uv --version | awk '{print $2}')"
 stamp_version
 warn_arch_override
-say "building ruskin-infer runtime wheel"
+say "building ruskinfer runtime wheel"
 uv "${BUILD_ARGS[@]}" .
 
 # Select the wheel THIS interpreter just built by its cp tag -- a matrix build runs
-# this script once per interpreter with CLEAN=0, so several ruskin_infer-*.whl coexist.
+# this script once per interpreter with CLEAN=0, so several ruskinfer-*.whl coexist.
 cptag="$("$PYTHON_BIN" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')"
-rt_whl="$(find "$OUT_DIR" -maxdepth 1 -name "ruskin_infer-*-${cptag}-*.whl" -printf '%T@ %p\n' \
+rt_whl="$(find "$OUT_DIR" -maxdepth 1 -name "ruskinfer-*-${cptag}-*.whl" -printf '%T@ %p\n' \
   | sort -n | tail -1 | cut -d' ' -f2-)"
 [ -n "$rt_whl" ] || die "runtime wheel for $cptag not found in $OUT_DIR"
 strip_wheel "$rt_whl"
@@ -251,5 +251,5 @@ fi
 
 say "wheels written to $OUT_DIR"
 find "$OUT_DIR" -maxdepth 1 -type f \
-  \( -name 'ruskin_infer-*.whl' -o -name 'freetoken_kernel_cache-*.whl' \) \
+  \( -name 'ruskinfer-*.whl' -o -name 'freetoken_kernel_cache-*.whl' \) \
   -printf '  %p\n' | sort

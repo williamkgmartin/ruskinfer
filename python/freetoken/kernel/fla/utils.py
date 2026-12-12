@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang (MIT License; see THIRD_PARTY_LICENSES)
 # Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/utils.py
 

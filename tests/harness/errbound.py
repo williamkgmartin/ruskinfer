@@ -1,6 +1,6 @@
-"""Precision contracts: a computed error bound for every element of a kernel's output (shared by ruskin and ruskin-infer).
+"""Precision contracts: a computed error bound for every element of a kernel's output (shared by ruskin and ruskinfer).
 
-VENDORED with kernel_harness.py: kept byte-identical in ``ruskin/tests/harness/`` and ``ruskin-infer/tests/harness/``.
+VENDORED with kernel_harness.py: kept byte-identical in ``ruskin/tests/harness/`` and ``ruskinfer/tests/harness/``.
 
 A :class:`Contract` states how a kernel is allowed to compute: the dtype of its elementwise arithmetic (``compute``),
 the dtype its sums and dot products accumulate in (``accum``), the precision matmul operands are rounded to before
@@ -67,6 +67,10 @@ class Contract:
     dot_inputs: object = None  # matmul operands rounded to this first (TF32, torch.bfloat16, ...); None = exact
     fn_ulps: float = 2.0  # exp, log, tanh, sigmoid, erf, ...: error in ulps of ``compute``
     ftz: bool = False  # subnormals may be flushed to zero
+    # Gradual underflow is not preserved through reordered arithmetic: an implementation that multiplies in another
+    # order underflows at another point, and a later factor amplifies that by an amount no single-order analysis
+    # bounds. With this set, outputs may also differ by the smallest normal number of ``compute`` (absolute).
+    subnormal_floor: bool = True
     lam: float = 8.0  # probabilistic reduction bound parameter (see module docstring)
     decisions: tuple = ()  # lossy design choices this contract encodes (each a sentence; see ``store``)
 
@@ -108,17 +112,50 @@ def contract(c: Contract):
         _STACK.pop()
 
 
-def store(x, dtype: torch.dtype):
-    """Mark a deliberate rounding of ``x`` to ``dtype`` (an intermediate the kernel stores in lower precision).
-
-    On an ErrTensor this adds the rounding to the bound (the value stays exact); on a plain tensor of higher precision
-    it rounds, so the same reference describes eager implementations too."""
+def _round(x, dtype):
     if isinstance(x, ErrTensor):
         v = x.val
         return ErrTensor(v, x.err + unit_roundoff(dtype) * v.abs() + underflow(dtype))
     if isinstance(x, torch.Tensor) and x.is_floating_point() and torch.finfo(x.dtype).eps < torch.finfo(dtype).eps:
         return x.to(dtype).to(x.dtype)
     return x
+
+
+class _Store(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dtype, grad_dtype):
+        ctx.grad_dtype = grad_dtype
+        return _round(x, dtype) if dtype is not None else x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        return (_round(g, ctx.grad_dtype) if ctx.grad_dtype is not None else g), None, None
+
+
+def store(x, dtype: torch.dtype):
+    """Mark a deliberate rounding of ``x`` to ``dtype`` (an intermediate the kernel stores in lower precision).
+
+    On an ErrTensor this adds the rounding to the bound (the value stays exact); on a plain tensor of higher precision
+    it rounds, so the same reference describes eager implementations too. Gradients pass through unchanged."""
+    return _Store.apply(x, dtype, None)
+
+
+def store_grad(x, dtype: torch.dtype):
+    """Identity forward; the gradient flowing back through ``x`` is rounded to ``dtype`` (a backward pass that stores
+    an upstream gradient in lower precision before using it)."""
+    return _Store.apply(x, None, dtype)
+
+
+def dtype_of(x) -> torch.dtype:
+    """The dtype the kernel saw for input ``x``: references run on fp64 ErrTensors (or compute-dtype copies) that
+    remember it."""
+    return getattr(x, "orig_dtype", None) or x.dtype
+
+
+def remember_dtype(t, dtype):
+    if isinstance(t, torch.Tensor) and dtype is not None:
+        t.orig_dtype = dtype
+    return t
 
 
 # ----------------------------------------------------------------------------------------------------------- tensor
@@ -156,9 +193,9 @@ class ErrTensor(torch.Tensor):
 
 
 def wrap(x: torch.Tensor, requires_grad=False) -> "ErrTensor":
-    """An exact fp64 input (the values handed to the kernel are known exactly)."""
+    """An exact fp64 input (the values handed to the kernel are known exactly); remembers ``x``'s dtype."""
     v = x.detach().to(F64)
-    return ErrTensor(v, torch.zeros_like(v), requires_grad=requires_grad)
+    return remember_dtype(ErrTensor(v, torch.zeros_like(v), requires_grad=requires_grad), dtype_of(x))
 
 
 def split(x):
@@ -244,7 +281,10 @@ _STRUCT = {aten.view, aten._unsafe_view, aten.permute, aten.transpose, aten.t, a
            aten.slice_scatter, aten.select_scatter, aten.where, aten.lift_fresh, aten.expand_copy, aten.view_copy,
            aten.permute_copy, aten.transpose_copy, aten.unsqueeze_copy, aten.squeeze_copy, aten.t_copy, aten.tril,
            aten.triu, aten.repeat_interleave, aten.diag_embed, aten.masked_select, aten.take_along_dim, aten.movedim,
-           aten.pixel_shuffle, aten.index_put}
+           aten.pixel_shuffle, aten.index_put, aten.slice_backward, aten.select_backward, aten.diagonal_backward,
+           aten.unfold_backward, aten.narrow_copy, aten.flatten, aten.unflatten, aten.split_copy, aten.unbind_copy,
+           aten.alias_copy, aten.detach_copy, aten.slice_copy, aten.select_copy, aten.as_strided_copy,
+           aten.as_strided_scatter, aten.diagonal_scatter}
 
 _DISCRETE = {aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge, aten.isnan, aten.isinf, aten.isfinite,
              aten.isposinf, aten.isneginf, aten.argmax, aten.argmin, aten.sign, aten.logical_not, aten.logical_and,

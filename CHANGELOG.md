@@ -1,11 +1,11 @@
 # Changelog
 
-All notable changes to **ruskin-infer** are documented in this file.
+All notable changes to **ruskinfer** are documented in this file.
 
 ## [0.1.0] - 2026-12-07
 
 ### Added
-- **Hardware-aware serving CLI (`ruskin-serve` / `ruskin-infer serve`)**: auto-detects GPU VRAM, host RAM (cgroup-aware), and GGUF model layout to choose optimal `fused` / `hybrid` / `offload` strategy, context length (`--max-seq-len`), PLE RAM cache sizing, and unified `--preset {exact,fast,turbo}` profiles.
+- **Hardware-aware serving CLI (`ruskin-serve` / `ruskinfer serve`)**: auto-detects GPU VRAM, host RAM (cgroup-aware), and GGUF model layout to choose optimal `fused` / `hybrid` / `offload` strategy, context length (`--max-seq-len`), PLE RAM cache sizing, and unified `--preset {exact,fast,turbo}` profiles.
 - **Native GGUF LoRA serving (dense + routed experts)**:
   - **Qwen4-35B-A3B (`qwen4exp`)**: GDN (`attn_qkv_gate`, `ssm_out`), QSA (`attn_{q,k,v,output}`), PLE (`ple_{key,value}`), shared expert (`ffn_*_shexp`), and routed experts (`ffn_*_exps`).
   - **Inkling 2 Mini (`inkling2_loop`)**: attention (`attn_{q,k,v,output,rel,gate}`) and routed experts (`ffn_gate_up_exps`, `ffn_down_exps`).

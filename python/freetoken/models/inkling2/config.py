@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Inkling 2 Mini (``inkling2_loop``) hyperparameters.
 
 A 24-layer MoE decoder whose middle layers ``[loop_start, loop_end)`` run ``num_passes``

@@ -1,4 +1,4 @@
-"""Per-request GGUF LoRA adapters for ruskin-infer (FreeToken fork).
+"""Per-request GGUF LoRA adapters for ruskinfer (FreeToken fork).
 
 Supports:
 - Qwen4-35B-A3B (``qwen4exp``): GDN (``attn_qkv_gate``, ``ssm_out``), QSA (``attn_{q,k,v,output}``),

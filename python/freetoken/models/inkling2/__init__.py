@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from .config import IMAGE_TOKEN_ID, Inkling2Args, VisionConfig, parse_config, parse_vision_config
 from .gguf import iter_gguf_weights, parse_gguf_config, to_gguf
 from .model import Inkling2LoopForCausalLM, Inkling2LoopForConditionalGeneration

@@ -1,4 +1,4 @@
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang (Flash Linear Attention, MIT)
 # Copyright (c) 2025, SGLang Team (Apache-2.0)

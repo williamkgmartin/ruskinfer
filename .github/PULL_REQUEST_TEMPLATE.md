@@ -8,7 +8,7 @@
 
 ## Testing
 
-- [ ] `pytest -v tests/test_ruskin_infer.py`
+- [ ] `pytest -v tests/test_ruskinfer.py`
 - [ ] Relevant CPU test suites (`tests/server`, `tests/scheduler`, `tests/tokenizer`, `tests/daemon`, `tests/kvcache/radix`, `tests/utils`)
 - [ ] GPU / real-checkpoint verification (if applicable — note GPU, VRAM, model, and adapter below)
 

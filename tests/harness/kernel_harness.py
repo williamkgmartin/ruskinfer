@@ -1,6 +1,6 @@
-"""Property-based GPU verification harness for custom kernels (shared by ruskin and ruskin-infer).
+"""Property-based GPU verification harness for custom kernels (shared by ruskin and ruskinfer).
 
-VENDORED: this file is kept byte-identical in ``ruskin/tests/harness/`` and ``ruskin-infer/tests/harness/``.
+VENDORED: this file is kept byte-identical in ``ruskin/tests/harness/`` and ``ruskinfer/tests/harness/``.
 Edit one copy, then copy it over (``cmp`` the two before committing).
 
 Every operator is described by a :class:`KernelSpec`: an input builder, the kernel under test (``fn``), a pure,

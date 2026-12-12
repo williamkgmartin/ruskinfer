@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified by William Martin (2026) for ruskin-infer (Apache-2.0).
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 #
 # Publish a built engine wheel pair (runtime + kernel-cache) to a GitHub release.
 #
@@ -27,7 +27,7 @@
 # never touches another platform's manifest.
 #
 # Environment:
-#   FREETOKEN_RELEASE_REPO     target repo, required (e.g. williamkgmartin/ruskin-infer)
+#   FREETOKEN_RELEASE_REPO     target repo, required (e.g. williamkgmartin/ruskinfer)
 #   FREETOKEN_RELEASE_TAG      release tag, required (e.g. nightly)
 #   FREETOKEN_RELEASE_ROLLING  1 = rolling-nightly mode described above (default: 0)
 #   FREETOKEN_RELEASE_COMMIT   full sha the rolling tag moves to; must match the wheel stamp
@@ -62,8 +62,8 @@ if [ "$ROLLING" = 1 ]; then
 fi
 
 shopt -s nullglob
-wheels=("$DIST"/ruskin_infer-*.whl "$DIST"/freetoken_kernel_cache-*.whl)
-[ "${#wheels[@]}" -gt 0 ] || die "no ruskin-infer wheels in $DIST"
+wheels=("$DIST"/ruskinfer-*.whl "$DIST"/freetoken_kernel_cache-*.whl)
+[ "${#wheels[@]}" -gt 0 ] || die "no ruskinfer wheels in $DIST"
 
 # Platforms covered by this publish; pruning is per-platform, so a linux-only
 # publish leaves the win_amd64 assets alone.
@@ -89,7 +89,7 @@ while IFS= read -r p; do
   for w in "${wheels[@]}"; do
     b="${w##*/}"
     case "$b" in
-      ruskin_infer-*"$p"*.whl)
+      ruskinfer-*"$p"*.whl)
         rt_n=$((rt_n + 1))
         rt_stamp="$(grep -oE '\+g[0-9a-f]{7,}' <<<"$b" | head -1 || true)"
         ;;
@@ -136,7 +136,7 @@ existing="$(jq -r '.assets[].name' <<<"$release_json")"
 while IFS= read -r p; do
   while IFS= read -r name; do
     case "$name" in
-      ruskin_infer-*"$p"*.whl | freetoken_kernel_cache-*"$p"*.whl)
+      ruskinfer-*"$p"*.whl | freetoken_kernel_cache-*"$p"*.whl)
         say "deleting old asset $name"
         gh release delete-asset "$TAG" "$name" -R "$REPO" --yes
         ;;
@@ -166,12 +166,12 @@ while IFS= read -r p; do
   rt=""; kc=""
   for w in "${wheels[@]}"; do
     case "${w##*/}" in
-      ruskin_infer-*"$p"*.whl) rt="$w" ;;
+      ruskinfer-*"$p"*.whl) rt="$w" ;;
       freetoken_kernel_cache-*"$p"*.whl) kc="$w" ;;
     esac
   done
   rt_name="${rt##*/}"
-  # ruskin_infer-<version>-<python>-<abi>-<platform>.whl
+  # ruskinfer-<version>-<python>-<abi>-<platform>.whl
   version="$(cut -d- -f2 <<<"$rt_name")"
   python_tag="$(cut -d- -f3 <<<"$rt_name")"
   commit="$(grep -oE '\+g[0-9a-f]{7,}' <<<"$rt_name" | head -1 | sed 's/^+g//' || true)"
@@ -208,7 +208,7 @@ render_notes() {
   kc_name="$(jq -r .kernel_cache.name "$m")"; kc_url="$(jq -r .kernel_cache.url "$m")"
   kc_sha="$(jq -r .kernel_cache.sha256 "$m")"; kc_size="$(jq -r .kernel_cache.size "$m")"
   cat <<MD
-## ruskin-infer nightly (rolling)
+## ruskinfer nightly (rolling)
 
 Automated build of \`main\`. This release is **overwritten every night**: the \`$TAG\` tag moves to the built commit and the previous wheels are deleted. Do not pin to this tag; pin to a wheel URL below, whose filename embeds the commit it was built from.
 
@@ -216,7 +216,7 @@ Automated build of \`main\`. This release is **overwritten every night**: the \`
 
 \`\`\`bash
 uv pip install \\
-  "ruskin-infer[accel] @ $rt_url" \\
+  "ruskinfer[accel] @ $rt_url" \\
   "$kc_url"
 \`\`\`
 
@@ -233,7 +233,7 @@ $kc_sha  $kc_name
 </details>
 
 Machine-readable: \`engine-linux_x86_64.json\` next to the wheels (schema 1).
-Stable releases: [PyPI \`ruskin-infer\`](https://pypi.org/project/ruskin-infer/) and the \`v*\` releases here.
+Stable releases: [PyPI \`ruskinfer\`](https://pypi.org/project/ruskinfer/) and the \`v*\` releases here.
 MD
 }
 
