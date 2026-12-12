@@ -15,28 +15,34 @@ required shapes exercise, since num_experts+1 > 64):
   * cumsum[0]=0, cumsum[i] = cumsum[i-1] + ceil(count[i-1]/block)*block
   * num_tokens_post_pad = cumsum[effective_E]
   * expert_ids[cumsum[i]/block : cumsum[i+1]/block) = i
-  * sorted_token_ids: tokens scattered into [cumsum[e], cumsum[e]+count[e]); the
-    order *within* an expert region is nondeterministic (atomicAdd), exactly like
-    the reference. Unwritten slots hold the sentinel value ``numel``.
+  * sorted_token_ids: tokens scattered into [cumsum[e], cumsum[e]+count[e]) in
+    ascending flat-index order, so every output is bitwise deterministic (the sgl
+    CUDA reference ranks with atomicAdd, which makes the order within an expert
+    region run-to-run random). Every other slot, including the tail past
+    num_tokens_post_pad, holds the sentinel value ``numel``; expert_ids past the
+    padded block count hold -1 (consumers stop at num_tokens_post_pad).
 
 Two paths, mirroring the sgl CUDA kernel's small/large split:
 
   * small (numel <= 1024, every decode shape): ONE fused single-CTA launch
     (_moe_align_small). Histogram/cumsum/expert_ids live in registers
     (tl.histogram + tl.cumsum); cumsum spills through global scratch across one
-    tl.debug_barrier() so the scatter can gather per-token bases; rank via
-    atomic_add. Single launch vs sgl's 2 -- launch overhead dominates here.
-  * large (prefill): 4 parallel launches, data-dependent chain
-    count -> cumsum -> {expert_ids, scatter}:
+    tl.debug_barrier() so the scatter can gather per-token bases; a token's rank is
+    the number of earlier tokens routed to the same expert (chunked pairwise
+    compare). Single launch vs sgl's 2 -- launch overhead dominates here.
+  * large (prefill): 5 parallel launches, data-dependent chain
+    count -> prefix -> cumsum -> {expert_ids, scatter}:
       1. _fill_and_count  (fixed BLOCK_SIZE=256, H100-tuned): sentinel-fill
-         sorted_token_ids, zero fill_counter, atomic-histogram topk_ids -> counts.
+         sorted_token_ids, per-program histogram of topk_ids -> hist[program, e].
+      1b. _block_prefix   exclusive scan of hist over programs (per expert) ->
+         each program's starting rank per expert, and the counts.
       2. _cumsum_experts  (1 CTA): parallel padded prefix-sum (tl.cumsum). (A prior
          version scanned experts serially on one lane -> O(E) latency-bound,
          ~6x native at 256 experts.)
       3. _fill_expert_ids (fixed BLOCK_SIZE=256, H100-tuned): parallel binary search
          over cumsum.
       4. _scatter         (fixed BLOCK_SIZE=256, H100-tuned): pos = cumsum[e] +
-         atomic_add(fill_counter[e]).
+         prefix[program, e] + #(earlier tokens of this program with expert e).
 
 No triton.autotune anywhere in this module: all launch configs below are fixed,
 chosen from a one-time H100 sweep (see comments at each launch site), matching
@@ -54,16 +60,29 @@ import triton.language as tl
 _SMALL_CAP = 1024  # fused single-CTA path for numel <= this (covers all decode shapes)
 
 
-@triton.jit(do_not_specialize=["numel", "sentinel"])
+@triton.jit
+def _stable_rank(e_h, HIST: tl.constexpr, N: tl.constexpr):
+    """Sort the block's (expert, index) keys: returns per *sorted* lane the expert, the original lane index and the
+    lane's rank among the block's tokens of that expert (stable: ascending index), without atomics."""
+    i = tl.arange(0, N)
+    ks = tl.sort(e_h * N + i)
+    es = ks // N
+    h = tl.histogram(es, HIST)
+    start = tl.cumsum(h, 0) - h  # first sorted lane of each expert
+    return es, ks % N, i - tl.gather(start, es, 0)
+
+
+@triton.jit(do_not_specialize=["numel", "sentinel", "sorted_numel", "num_m_blocks"])
 def _moe_align_small(
     topk_ids_ptr,
     sorted_token_ids_ptr,
     expert_ids_ptr,
     num_tokens_post_pad_ptr,
     cumsum_ptr,        # scratch [effective_E+1]: spills cumsum across the barrier
-    fill_counter_ptr,  # scratch [effective_E]: scatter rank counters
     numel,
     sentinel,
+    sorted_numel,      # len(sorted_token_ids)
+    num_m_blocks,      # len(expert_ids)
     effective_E: tl.constexpr,
     block_size: tl.constexpr,
     N_PAD: tl.constexpr,   # next_pow2(numel)
@@ -87,30 +106,33 @@ def _moe_align_small(
     tl.store(cumsum_ptr + le, excl_blk * block_size, mask=m_e)
     tl.store(cumsum_ptr + effective_E, npp)
     tl.store(num_tokens_post_pad_ptr, npp)
-    tl.store(fill_counter_ptr + le, 0, mask=m_e)
 
     # expert_ids: each expert lane writes its own padded block range (register-only)
     for j in tl.range(0, tl.max(nblk, 0)):
         tl.store(expert_ids_ptr + excl_blk + j, le, mask=m_e & (j < nblk))
-
-    # sentinel-fill sorted[0:npp) (pre-barrier so the scatter stores win below)
+    # ... and -1 past the padded block count (never read, but never left uninitialised)
     fo = tl.arange(0, FILL)
-    for s in tl.range(0, npp, FILL):
-        tl.store(sorted_token_ids_ptr + s + fo, sentinel, mask=s + fo < npp)
+    for s in tl.range(npp // block_size, num_m_blocks, FILL):
+        tl.store(expert_ids_ptr + s + fo, -1, mask=s + fo < num_m_blocks)
 
-    tl.debug_barrier()  # cumsum/fill_counter stores visible; sentinel ordered before scatter
+    # sentinel-fill the whole of sorted (pre-barrier so the scatter stores win below)
+    for s in tl.range(0, sorted_numel, FILL):
+        tl.store(sorted_token_ids_ptr + s + fo, sentinel, mask=s + fo < sorted_numel)
 
-    base = tl.load(cumsum_ptr + e, mask=valid, other=0)
-    rank = tl.atomic_add(fill_counter_ptr + e, 1, mask=valid)
-    tl.store(sorted_token_ids_ptr + base + rank, tn, mask=valid)
+    tl.debug_barrier()  # cumsum stores visible; sentinel ordered before scatter
+
+    # rank = #earlier tokens routed to the same expert (deterministic, unlike an atomic counter)
+    es, ts, rank = _stable_rank(e_h, HIST, N_PAD)
+    vs = es < effective_E
+    base = tl.load(cumsum_ptr + es, mask=vs, other=0)
+    tl.store(sorted_token_ids_ptr + base + rank, ts, mask=vs)
 
 
 @triton.jit(do_not_specialize=["numel", "sorted_numel", "sentinel"])
 def _fill_and_count(
     topk_ids_ptr,
     sorted_token_ids_ptr,
-    counts_ptr,
-    fill_counter_ptr,
+    hist_ptr,          # [n_programs_scatter, HIST]: per-program expert histogram
     numel,             # #valid flattened tokens
     sorted_numel,      # len(sorted_token_ids) == max_num_tokens_padded
     sentinel,          # == numel
@@ -123,16 +145,39 @@ def _fill_and_count(
 
     # (a) sentinel-fill sorted_token_ids (covers padding slots the scatter never touches)
     tl.store(sorted_token_ids_ptr + offs, sentinel, mask=offs < sorted_numel)
-    # (b) zero the scatter fill-counter (read in the scatter kernel after a barrier)
-    tl.store(fill_counter_ptr + offs, 0, mask=offs < effective_E)
-    # (c) per-program register histogram, then one merged atomic per touched bin
-    #     (vs one scattered atomic per element -- far fewer, conflict-free atomics)
-    e = tl.load(topk_ids_ptr + offs, mask=offs < numel, other=-1)
-    valid = (offs < numel) & (e >= 0) & (e < effective_E)
-    e_h = tl.where(valid, e, HIST - 1)  # invalid -> spare top bin (>= effective_E)
-    h = tl.histogram(e_h, HIST)
-    le = tl.arange(0, HIST)
-    tl.atomic_add(counts_ptr + le, h, mask=(le < effective_E) & (h > 0))
+    # (b) per-program register histogram -> its own row of hist. No atomics: the scatter derives every token's rank
+    #     from these rows, so the result does not depend on scheduling. Token blocks are the scatter's (same size).
+    if pid * BLOCK_SIZE < numel:
+        e = tl.load(topk_ids_ptr + offs, mask=offs < numel, other=-1)
+        valid = (offs < numel) & (e >= 0) & (e < effective_E)
+        e_h = tl.where(valid, e, HIST - 1)  # invalid -> spare top bin (>= effective_E)
+        h = tl.histogram(e_h, HIST)
+        le = tl.arange(0, HIST)
+        tl.store(hist_ptr + pid * HIST + le, h)
+
+
+@triton.jit(do_not_specialize=["P"])
+def _block_prefix(
+    hist_ptr,          # [P, HIST]
+    prefix_ptr,        # [P, HIST] out: #tokens of expert e in programs < p
+    counts_ptr,        # [effective_E] out
+    P,
+    effective_E: tl.constexpr,
+    HIST: tl.constexpr,
+    BE: tl.constexpr,
+    BP: tl.constexpr,
+):
+    e = tl.program_id(0) * BE + tl.arange(0, BE)
+    me = e < effective_E
+    run = tl.zeros([BE], dtype=tl.int32)
+    pr = tl.arange(0, BP)
+    for p0 in tl.range(0, P, BP):
+        rows = p0 + pr
+        m = (rows[:, None] < P) & me[None, :]
+        t = tl.load(hist_ptr + rows[:, None] * HIST + e[None, :], mask=m, other=0)
+        tl.store(prefix_ptr + rows[:, None] * HIST + e[None, :], tl.cumsum(t, 0) - t + run[None, :], mask=m)
+        run += tl.sum(t, 0)
+    tl.store(counts_ptr + e, run, mask=me)
 
 
 @triton.jit
@@ -164,6 +209,7 @@ def _fill_expert_ids(
     cumsum_ptr,
     expert_ids_ptr,
     num_tokens_post_pad_ptr,
+    num_m_blocks,
     block_size: tl.constexpr,
     effective_E: tl.constexpr,
     STEPS: tl.constexpr,
@@ -186,6 +232,7 @@ def _fill_expert_ids(
         lo = tl.where(go, mid + 1, lo)
         hi = tl.where(go, hi, mid)
     tl.store(expert_ids_ptr + b, lo - 1, mask=mask)
+    tl.store(expert_ids_ptr + b, -1, mask=(b >= total_blk) & (b < num_m_blocks))  # tail: never left uninitialised
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -193,9 +240,10 @@ def _scatter(
     topk_ids_ptr,
     sorted_token_ids_ptr,
     cumsum_ptr,
-    fill_counter_ptr,
+    prefix_ptr,
     numel,
     effective_E: tl.constexpr,
+    HIST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -203,10 +251,12 @@ def _scatter(
     mask = offs < numel
     e = tl.load(topk_ids_ptr + offs, mask=mask, other=-1)
     valid = mask & (e >= 0) & (e < effective_E)
-    rank = tl.atomic_add(fill_counter_ptr + e, 1, mask=valid)
-    base = tl.load(cumsum_ptr + e, mask=valid, other=0)
-    pos = base + rank
-    tl.store(sorted_token_ids_ptr + pos, offs, mask=valid)
+    # rank = tokens of expert e in earlier programs + earlier tokens of this program with expert e
+    es, ls, rank = _stable_rank(tl.where(valid, e, HIST - 1), HIST, BLOCK_SIZE)
+    vs = es < effective_E
+    rank += tl.load(prefix_ptr + pid * HIST + es, mask=vs, other=0)
+    base = tl.load(cumsum_ptr + es, mask=vs, other=0)
+    tl.store(sorted_token_ids_ptr + base + rank, pid * BLOCK_SIZE + ls, mask=vs)
 
 
 def _div_ceil(a: int, b: int) -> int:
@@ -235,8 +285,8 @@ def moe_align_block_size(
     expert_ids = torch.empty((max_num_m_blocks,), dtype=torch.int32, device=device)
     num_tokens_post_pad = torch.empty((1,), dtype=torch.int32, device=device)
 
-    fill_counter = torch.empty((effective_E,), dtype=torch.int32, device=device)
     cumsum = torch.empty((effective_E + 1,), dtype=torch.int32, device=device)
+    hist_w = triton.next_power_of_2(effective_E + 1)
 
     if 0 < numel <= _SMALL_CAP:
         # Fixed via H100 sweep (9-config grid; this num_warps ladder -- w2 at
@@ -250,20 +300,24 @@ def moe_align_block_size(
             expert_ids,
             num_tokens_post_pad,
             cumsum,
-            fill_counter,
             numel,
             numel,          # sentinel
+            max_num_tokens_padded,
+            max_num_m_blocks,
             effective_E,
             block_size,
             triton.next_power_of_2(numel),
-            triton.next_power_of_2(effective_E + 1),
+            hist_w,
             1024,           # FILL
             num_warps=num_warps,
             num_stages=3,
         )
         return sorted_token_ids, expert_ids, num_tokens_post_pad
 
-    counts = torch.zeros((effective_E,), dtype=torch.int32, device=device)
+    counts = torch.empty((effective_E,), dtype=torch.int32, device=device)
+    n_prog = triton.cdiv(max(numel, 1), 256)  # the scatter's token blocks (its BLOCK_SIZE=256 below)
+    hist = torch.empty((n_prog, hist_w), dtype=torch.int32, device=device)  # every row written by _fill_and_count
+    prefix = torch.empty((n_prog, hist_w), dtype=torch.int32, device=device)
     sorted_numel = max_num_tokens_padded
     n_big = max(sorted_numel, numel, effective_E)
     grid1 = lambda meta: (triton.cdiv(n_big, meta["BLOCK_SIZE"]),)
@@ -273,16 +327,19 @@ def moe_align_block_size(
     _fill_and_count[grid1](
         topk_ids,
         sorted_token_ids,
-        counts,
-        fill_counter,
+        hist,
         numel,
         sorted_numel,
         numel,          # sentinel
         effective_E,
-        triton.next_power_of_2(effective_E + 1),
+        hist_w,
         BLOCK_SIZE=256,
         num_warps=8,
         num_stages=3,
+    )
+
+    _block_prefix[(triton.cdiv(effective_E, 64),)](
+        hist, prefix, counts, n_prog, effective_E, hist_w, BE=64, BP=64, num_warps=4,
     )
 
     _cumsum_experts[(1,)](
@@ -300,6 +357,7 @@ def moe_align_block_size(
         cumsum,
         expert_ids,
         num_tokens_post_pad,
+        max_num_m_blocks,
         block_size,
         effective_E,
         effective_E.bit_length(),
@@ -314,9 +372,10 @@ def moe_align_block_size(
         topk_ids,
         sorted_token_ids,
         cumsum,
-        fill_counter,
+        prefix,
         numel,
         effective_E,
+        hist_w,
         BLOCK_SIZE=256,
         num_warps=8,
         num_stages=3,

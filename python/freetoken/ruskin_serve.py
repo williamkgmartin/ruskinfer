@@ -152,6 +152,8 @@ class ModelSummary:
     ple_gb: float
     has_nextn_mtp: bool
     has_expert_lora: bool
+    # experts of layers not stored as merged ffn_gate_up_exps: --moe-mapped-experts must copy these into host RAM
+    unfused_expert_gb: float = 0.0
 
 
 def _split_lora_spec(spec: str) -> tuple[str | None, str]:
@@ -182,6 +184,8 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
     ple_b = idx["per_layer_token_embd.weight"].nbytes if "per_layer_token_embd.weight" in idx else 0
     dense_b = total_b - expert_b - ple_b
     has_nextn = any(".nextn.eh_proj.weight" in name for name in idx)
+    fused = {name.split(".")[1] for name in idx if name.endswith(".ffn_gate_up_exps.weight")}
+    unfused_b = sum(info.nbytes for name, info in idx.items() if "_exps." in name and name.split(".")[1] not in fused)
     return ModelSummary(
         arch=arch,
         total_gb=total_b / GiB,
@@ -190,6 +194,7 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
         ple_gb=ple_b / GiB,
         has_nextn_mtp=has_nextn,
         has_expert_lora=has_expert_lora,
+        unfused_expert_gb=unfused_b / GiB,
     )
 
 
@@ -200,6 +205,71 @@ def _has_ggml_cpu() -> bool:
         return ggml_cpu.select() is not None
     except Exception:
         return False
+
+
+# Flags that take no value (boolean switches) among those emitted by plan_serve.
+_PLANNER_BOOL_FLAGS = frozenset({
+    "--enable-timings-report",
+    "--moe-cache-auto",
+    "--moe-prefill-hit-d2d",
+    "--lora-init-without-apply",
+})
+
+# Repeatable flags emitted by plan_serve that should never be dropped when user adds more.
+_PLANNER_REPEATABLE_FLAGS = frozenset({"--lora"})
+
+# Map user passthrough flags (aliases or negations / mutually-exclusive overrides) to the
+# planner-emitted flag name(s) they supersede.
+_FLAG_OVERRIDES: dict[str, tuple[str, ...]] = {
+    "--max-extend-length": ("--max-prefill-length",),
+    "--max-running-req": ("--max-running-requests",),
+    "--moe-backend": ("--moe-strategy",),
+    "--moe-cache-size": ("--moe-cache-auto",),
+    "--moe-cache-rate": ("--moe-cache-auto",),
+    "--moe-cache-mem": ("--moe-cache-auto",),
+    "--no-moe-cache-auto": ("--moe-cache-auto",),
+    "--no-moe-prefill-hit-d2d": ("--moe-prefill-hit-d2d",),
+    "--no-enable-timings-report": ("--enable-timings-report",),
+    "--model": ("--model-path",),
+}
+
+
+def _merge_extra_args(planned: list[str], extra: list[str]) -> list[str]:
+    """Append ``extra`` passthrough flags while dropping any planner flag the user overrode."""
+    if not extra:
+        return list(planned)
+    overridden: set[str] = set()
+    for tok in extra:
+        if not tok.startswith("--"):
+            continue
+        flag = tok.split("=", 1)[0]
+        if flag in _PLANNER_REPEATABLE_FLAGS:
+            continue
+        overridden.add(flag)
+        for target in _FLAG_OVERRIDES.get(flag, ()):
+            overridden.add(target)
+        if flag.startswith("--no-"):
+            overridden.add("--" + flag[5:])
+
+    merged: list[str] = []
+    i = 0
+    while i < len(planned):
+        tok = planned[i]
+        if tok.startswith("--"):
+            flag = tok.split("=", 1)[0]
+            has_inline_val = "=" in tok
+            is_bool = flag in _PLANNER_BOOL_FLAGS
+            step = 1 if (has_inline_val or is_bool or i + 1 >= len(planned)) else 2
+            if flag in overridden:
+                i += step
+                continue
+            merged.extend(planned[i : i + step])
+            i += step
+        else:
+            merged.append(tok)
+            i += 1
+    merged.extend(extra)
+    return merged
 
 
 @dataclass
@@ -268,8 +338,19 @@ def plan_serve(
     extra_gb = 1.5 + (0.6 if use_mtp else 0.0) + (0.3 * len(lora_paths))
     fits_resident = (ms.expert_gb > 0) and ((ms.dense_gb + ms.expert_gb + kv_floor_gb + extra_gb) <= usable_vram)
 
+    # experts past host RAM: serve them from the file mmap (the page cache keeps the hot ones), every layer on the CPU executor
+    # plus hybrid fetches into GPU slots (3 GiB of RAM stays for the dense load, the PLE cache and the OS, as the copied banks assume)
+    mapped = (
+        ms.expert_gb > 0
+        and not fits_resident
+        and not ms.has_expert_lora
+        and _has_ggml_cpu()
+        and ms.expert_gb > hw.ram_avail_gb - 3.0
+    )
     if ms.expert_gb == 0.0:
         moe_strategy = None
+    elif mapped:
+        moe_strategy = "hybrid"
     elif fits_resident:
         moe_strategy = "fused"
     elif ms.has_expert_lora:
@@ -305,6 +386,8 @@ def plan_serve(
 
     if moe_strategy is not None:
         args += ["--moe-strategy", moe_strategy]
+        if mapped:
+            args += ["--moe-mapped-experts"]
         if moe_strategy in ("hybrid", "offload"):
             args += ["--moe-cache-auto"]
             if vram_avail >= 7.0:
@@ -325,7 +408,7 @@ def plan_serve(
         env["FREETOKEN_SPARSE_PREFILL_MAX_TOKENS"] = "64"
 
     if ms.ple_gb > 0:
-        ram_after = hw.ram_avail_gb - (0.0 if fits_resident else ms.expert_gb) - 3.0
+        ram_after = hw.ram_avail_gb - (0.0 if fits_resident else ms.unfused_expert_gb if mapped else ms.expert_gb) - 3.0
         if ram_after < ms.ple_gb + 4.0:
             args += ["--ple-backend", "disk"]
             env["FREETOKEN_PLE_CACHE_MB"] = "256" if hw.ram_total_gb >= 28.0 else "128"
@@ -333,7 +416,7 @@ def plan_serve(
         args += ["--embed-weights", "host"]
 
     if extra_args:
-        args += list(extra_args)
+        args = _merge_extra_args(args, list(extra_args))
 
     if preset == "fast" and moe_strategy in ("hybrid", "offload"):
         env["FREETOKEN_MOE_CACHE_BIAS"] = "0.30"
@@ -367,6 +450,16 @@ def plan_serve(
         f"mtp={'K=' + str(mtp_steps) if use_mtp else 'off'}{lora_note}\n"
         f"Endpoint : http://{host}:{port}/v1"
     )
+    if mapped:
+        summary += (
+            f"\nExperts  : {ms.expert_gb - ms.unfused_expert_gb:.1f} GiB mapped from the file (page cache), "
+            f"{ms.unfused_expert_gb:.1f} GiB copied to RAM"
+        )
+        if ms.unfused_expert_gb > hw.ram_avail_gb - 3.0:
+            summary += (
+                "\nWARNING  : most experts are stored as separate gate/up tensors and would be copied into RAM; fuse them first: "
+                "python -m freetoken.models.gguf.fuse_experts <every shard>"
+            )
     return ServePlan(args=args, env=env, summary=summary)
 
 

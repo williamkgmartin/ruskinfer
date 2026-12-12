@@ -63,6 +63,11 @@ _MODEL_SAMPLING: Dict[str, Any] = {}
 # shutdown is treated as expected — no ERROR log, no "failed" latch. See run_backend_supervisor.
 _SHUTTING_DOWN = threading.Event()
 BACKEND_DEATH_EXIT_GRACE_S = 10.0
+# Process exit status after the backend died: non-zero so a supervisor (systemd Result=,
+# Restart=on-failure) sees a crash. The graceful uvicorn stop would otherwise exit 0.
+BACKEND_DEATH_EXIT_CODE = 3
+# Set when _exit_after_backend_death fires; run_api_server turns it into BACKEND_DEATH_EXIT_CODE.
+_BACKEND_DIED = threading.Event()
 
 
 def get_global_state() -> FrontendManager:
@@ -95,6 +100,7 @@ def _exit_after_backend_death(grace_s: float) -> threading.Timer:
         if _SHUTTING_DOWN.is_set():
             return  # an external stop got here first
         logger.error("Backend worker is gone and cannot be restarted; stopping the API server")
+        _BACKEND_DIED.set()
         os.kill(os.getpid(), signal.SIGTERM)
 
     timer = threading.Timer(grace_s, _stop)
@@ -1158,3 +1164,5 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         return
     # uvicorn stays on the main thread (signal handling unchanged); ^C reaches the worker group.
     uvicorn.run(app, host=host, port=port)
+    if _BACKEND_DIED.is_set():
+        raise SystemExit(BACKEND_DEATH_EXIT_CODE)

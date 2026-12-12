@@ -92,6 +92,11 @@ int64_t host_device_ptr(int64_t host_ptr) {
   void *dev_ptr = nullptr;
   const cudaError_t err =
       cudaHostGetDevicePointer(&dev_ptr, reinterpret_cast<void *>(host_ptr), 0);
+  if (err != cudaSuccess) {
+    // unregistered memory is refused (newer drivers validate even under UVA); clear the
+    // error so a later kernel launch check does not report it as its own
+    (void)cudaGetLastError();
+  }
   TORCH_CHECK(err == cudaSuccess,
               "cudaHostGetDevicePointer failed (host memory must be pinned+mapped): ",
               cudaGetErrorString(err));

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../format.h"
+#include "../mapped_lru.h"
 #include "cpu_kernels.h"
 
 namespace freetoken::cpu_moe {
@@ -70,6 +71,14 @@ class GgufFormat final : public MoeFormat {
       gu_.vec_dot(p.H, &s, 0, w + static_cast<size_t>(row) * gu_.row_bytes, 0, xq, 0, 1);
       return sc == nullptr ? s : s * sc[row < p.I ? 0 : 1];
     });
+  }
+
+  void prefetch(int layer, int e) const override {
+    MappedLru& lru = MappedLru::get();
+    if (!lru.enabled()) return;
+    const size_t gu = static_cast<size_t>(2) * p.I * gu_.row_bytes, dn = static_cast<size_t>(p.H) * dn_.row_bytes;
+    lru.touch(static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + static_cast<size_t>(e) * gu, gu);
+    lru.touch(static_cast<const uint8_t*>(tbl_at(down_, layer)) + static_cast<size_t>(e) * dn, dn);
   }
 
   void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {

@@ -20,6 +20,18 @@ def torch_dtype(dtype: torch.dtype):
         torch.set_default_dtype(old_dtype)
 
 
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a PyTorch, CUDA driver, or Triton out-of-memory error."""
+    import torch
+
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "out of memory" in msg and ("cuda" in msg or "triton" in msg or "hip" in msg)
+    return False
+
+
 def nvtx_annotate(name: str, layer_id_field: str | None = None):
     import torch.cuda.nvtx as nvtx
 

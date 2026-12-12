@@ -354,23 +354,37 @@ class CacheManager:
     def allocate_paged(self, reqs: List[Req]) -> None:
         needed_pages = 0
         allocation_info: List[Tuple[int, int, int]] = []
+        allocated_reqs: List[Tuple[Req, int]] = []
         for req in reqs:
             first_page = div_ceil(req.cached_len, self.page_size)
             last_page = div_ceil(req.device_len, self.page_size)
             if last_page > first_page:
                 needed_pages += last_page - first_page
                 allocation_info.append((req.table_idx, first_page, last_page))
+                allocated_reqs.append((req, last_page * self.page_size))
         if needed_pages > 0:
             allocated = self._page_to_token(self._allocate(needed_pages))
-            if self.swa_paged:
-                # Each newly-allocated full token needs a swa-pool slot (where its SWA-layer KV is
-                # written; read back via the full->swa mapping). radix reuses the existing prefix's
-                # (live, mapped) swa slots and evicts tree swa if the pool is short; naive has no
-                # tree (the pool is sized concurrency x window so it always fits).
-                if self.is_swa:
-                    self.ensure_swa_slots(len(allocated))
-                self.swa_pool.alloc_swa(allocated)
-            _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
+            swa_taken = False
+            try:
+                if self.swa_paged:
+                    # Each newly-allocated full token needs a swa-pool slot (where its SWA-layer KV is
+                    # written; read back via the full->swa mapping). radix reuses the existing prefix's
+                    # (live, mapped) swa slots and evicts tree swa if the pool is short; naive has no
+                    # tree (the pool is sized concurrency x window so it always fits).
+                    if self.is_swa:
+                        self.ensure_swa_slots(len(allocated))
+                    self.swa_pool.alloc_swa(allocated)
+                    swa_taken = True
+                _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
+            except BaseException:
+                # e.g. a CUDA OOM in the pinned page-table copy: the pages left free_slots but no
+                # request records them, so the OOM recovery could never return them (a leak).
+                if swa_taken:
+                    self._free_swa(allocated)
+                self._free(allocated)
+                raise
+            for req, end in allocated_reqs:
+                req.kv_alloc_len = max(req.kv_alloc_len, end)
             for level, window in enumerate(self.windows[1:], 2):
                 self._alloc_state_rows(reqs, level, window)
 
@@ -802,6 +816,33 @@ class CacheManager:
                 for level in range(2, len(self.windows) + 1):
                     self._set_state_spans(req, level, _spans_and(self._state_spans(req, level), ((0, start),)))
             self._free(self.page_table[req.table_idx, start:end])
+
+    def discard_req(self, req: Req) -> None:
+        """Free every page and per-request state slot owned by ``req`` without inserting into
+        the prefix cache.
+
+        Used to recover cleanly from an uncompleted forward (e.g. CUDA OOM). The request owns
+        [page_ceil(handle.cached_len), page_ceil(cached_len)) from earlier chunks/steps, plus
+        whatever ``allocate_paged`` completed for it (``req.kv_alloc_len``). An OOM raised before
+        allocate_paged ran (or inside it, which rolls itself back) leaves kv_alloc_len at its
+        prior value, so pages the request never got are not freed. Incident 2026-12-10: the
+        sampler OOMed after forward_batch's complete_one() had moved device_len to 4097 past the
+        64 pages allocated for [0, 4096); freeing to page_ceil(device_len) returned a 65th page
+        the request never owned (free_pages 1025 > num_pages 1024).
+        """
+        old_handle = req.cache_handle
+        start = div_ceil(old_handle.cached_len, self.page_size) * self.page_size
+        end = div_ceil(max(req.kv_alloc_len, req.cached_len), self.page_size) * self.page_size
+        self.unlock(old_handle)
+        if end > start:
+            tail = self.page_table[req.table_idx, start:end]
+            if self.swa_paged:
+                self._free_swa(tail)
+                for level in range(2, len(self.windows) + 1):
+                    self._set_state_spans(req, level, ())
+            self._free(tail)
+        if self.is_hybrid:
+            self._free_req_slots(req, keep_live=False)
 
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
         if self.page_size == 1:

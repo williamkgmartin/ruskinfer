@@ -104,6 +104,18 @@ class ServeProbe:
         try:
             doc = self._opener(url, self._timeout)
         except urllib.error.HTTPError as exc:
+            # /health returns HTTP 503 with a structured JSON body during loading/error;
+            # preserve that payload so /engine/health keeps reporting phase and byte progress.
+            if exc.code == 503:
+                try:
+                    raw = exc.read()
+                    doc = json.loads(raw.decode("utf-8"))
+                    if isinstance(doc, dict) and doc.get("status"):
+                        result = to_camel(doc)
+                        result["reachable"] = True
+                        return result
+                except Exception:  # noqa: BLE001
+                    pass
             return {"reachable": True, "status": "error", "httpStatus": exc.code}
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return {"reachable": False, "status": "unreachable"}

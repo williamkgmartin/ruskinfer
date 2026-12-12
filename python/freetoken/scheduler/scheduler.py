@@ -1,6 +1,7 @@
 # Modified by William Martin-Gleason (2026) for ruskin-infer (Apache-2.0).
 from __future__ import annotations
 
+import gc
 import os
 import time
 
@@ -10,6 +11,7 @@ import torch
 from freetoken.core import Batch, Req
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
+from freetoken.utils.torch_utils import is_cuda_oom
 from freetoken.message import (
     AbortBackendMsg,
     BaseBackendMsg,
@@ -46,6 +48,8 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+OUT_OF_MEMORY_CODE = "out_of_memory"
 
 Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 
@@ -106,6 +110,9 @@ class Scheduler(SchedulerIOMixin):
             encoder_cache=self.engine.encoder_cache,
             keep_images_whole=self._bidirectional_mm,
             token_headroom=token_headroom,
+            min_reqs=1 if config.offline_mode else config.prefill_batch_min_reqs,
+            min_tokens=0 if config.offline_mode else config.prefill_batch_min_tokens,
+            max_wait_ms=0.0 if config.offline_mode else config.prefill_batch_max_wait_ms,
         )
 
         # some alias for easy access
@@ -127,6 +134,11 @@ class Scheduler(SchedulerIOMixin):
         # A received-but-not-yet-executed runtime cache rebuild (CacheRebuildBackendMsg),
         # run at the next idle safe point in overlap_loop. None when no rebuild is pending.
         self._pending_rebuild: CacheRebuildBackendMsg | None = None
+        # Set after recovering from a CUDA OOM so the scheduler shrinks the MoE slot cache
+        # at the next idle safe point.
+        self._pending_oom_shrink: bool = False
+        # Tracks the batch currently inside _prepare_batch so an OOM there still frees its reqs.
+        self._scheduling_batch: Batch | None = None
         # A /v1/cache/flush waiting for the idle safe point, with its time.monotonic() deadline.
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
         self.tokenizer = load_tokenizer(config.model_path)
@@ -220,6 +232,21 @@ class Scheduler(SchedulerIOMixin):
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
 
+    def _prefill_hold_remaining_s(self) -> float | None:
+        """Remaining hold time for prefill batching (synchronized across TP ranks)."""
+        hold_fn = getattr(self.prefill_manager, "hold_remaining_s", None)
+        if hold_fn is None:
+            return None
+        wait_s = hold_fn(self.prefill_budget)
+        cfg = getattr(self, "config", None)
+        if cfg is not None and cfg.tp_info.size > 1:
+            ms = -1 if wait_s is None else max(1, int(wait_s * 1000))
+            t = torch.tensor(ms, dtype=torch.int64)
+            self.tp_cpu_group.broadcast(t, root=0).wait()
+            val = int(t.item())
+            return None if val < 0 else val / 1000.0
+        return wait_s
+
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
         """
         The main loop of overlapping scheduling and execution.
@@ -231,23 +258,37 @@ class Scheduler(SchedulerIOMixin):
         # before the message loop is what makes the check airtight: the batch launched later
         # this iteration can only be probed by messages of the NEXT iteration, which sees it here.
         self._last_data = last_data
-        blocking = not (
+        hold_wait_s: float | None = None
+        has_work = (
             last_data is not None  # don't block if we have a batch to be processed
-            or self.prefill_manager.runnable
             or self.decode_manager.runnable
             or self._pending_rebuild is not None  # a queued rebuild to drain toward + execute
+            or getattr(self, "_pending_oom_shrink", False)  # a deferred OOM cache shrink at idle
             or self._pending_flush is not None  # a deferred flush to run at idle or time out
         )
-        for msg in self.receive_msg(blocking=blocking):
+        if not has_work and self.prefill_manager.runnable:
+            hold_wait_s = Scheduler._prefill_hold_remaining_s(self)
+            blocking = hold_wait_s is not None
+        else:
+            blocking = not (has_work or self.prefill_manager.runnable)
+        msgs = (
+            self.receive_msg(blocking=True, timeout_ms=max(1, int(hold_wait_s * 1000)))
+            if (blocking and hold_wait_s is not None)
+            else self.receive_msg(blocking=blocking)
+        )
+        for msg in msgs:
             self._process_one_msg(msg)
 
-        # Execute a queued cache rebuild once the scheduler is fully idle (the safe point):
-        # no last batch to process, no pending prefill, no running decode. finished_reqs is
-        # NOT a gate — those requests are already freed (no live GPU/page resources).
-        if self._pending_rebuild is not None and last_data is None and not (
+        # Execute a queued cache rebuild (or post-OOM cache shrink) once the scheduler is
+        # fully idle (the safe point): no last batch to process, no pending prefill, no
+        # running decode. finished_reqs is NOT a gate — those requests are already freed.
+        if last_data is None and not (
             self.prefill_manager.runnable or self.decode_manager.runnable
         ):
-            self._execute_pending_rebuild()
+            if self._pending_rebuild is not None:
+                self._execute_pending_rebuild()
+            if getattr(self, "_pending_oom_shrink", False):
+                Scheduler._execute_oom_cache_shrink(self)
         self._check_pending_flush()
 
         # Order this iteration's host->device token_pool copies (issued on ``self.stream``
@@ -257,16 +298,29 @@ class Scheduler(SchedulerIOMixin):
         # still-pending output write -- corrupting tokens (e.g. dropping an image
         # placeholder, which the multimodal merge then rejects).
         self.stream.wait_stream(self.engine.stream)
-        forward_input = self._schedule_next_batch()
+        forward_input: ForwardInput | None = None
         ongoing_data = None
-        if forward_input is not None:
-            with self.engine_stream_ctx:  # run the batch in the engine's stream
-                self.engine.stream.wait_stream(self.stream)
-                # COW-restore GDN snapshots for prefix hits ON THE ENGINE STREAM, after the
-                # cross-stream wait and before the forward reads the live slot (program order
-                # vs the prior batch's snapshot writes). Doing this on self.stream would race.
-                self._restore_linear_states(forward_input.batch)
-                ongoing_data = (forward_input, self._forward(forward_input))
+        try:
+            forward_input = self._schedule_next_batch()
+            if forward_input is not None:
+                with self.engine_stream_ctx:  # run the batch in the engine's stream
+                    self.engine.stream.wait_stream(self.stream)
+                    # COW-restore GDN snapshots for prefix hits ON THE ENGINE STREAM, after the
+                    # cross-stream wait and before the forward reads the live slot (program order
+                    # vs the prior batch's snapshot writes). Doing this on self.stream would race.
+                    self._restore_linear_states(forward_input.batch)
+                    ongoing_data = (forward_input, self._forward(forward_input))
+        except Exception as exc:
+            if not is_cuda_oom(exc):
+                raise
+            failed_batch = (
+                forward_input.batch
+                if forward_input is not None
+                else getattr(self, "_scheduling_batch", None)
+            )
+            self._scheduling_batch = None
+            Scheduler._handle_forward_oom(self, failed_batch, exc, last_data=last_data)
+            return None
 
         # The drain issues GPU-visible writes to state the batch just launched still reads: the
         # page-table re-point and, for the paged-SWA pools, the full->swa (DSV4: full->window)
@@ -279,30 +333,54 @@ class Scheduler(SchedulerIOMixin):
         return ongoing_data
 
     def normal_loop(self) -> None:
-        blocking = not (
-            self.prefill_manager.runnable
-            or self.decode_manager.runnable
+        hold_wait_s: float | None = None
+        has_work = (
+            self.decode_manager.runnable
             or self._pending_rebuild is not None  # a queued rebuild to execute at idle
+            or getattr(self, "_pending_oom_shrink", False)  # a deferred OOM cache shrink at idle
             or self._pending_flush is not None  # a deferred flush to run at idle or time out
         )
-        for msg in self.receive_msg(blocking=blocking):
+        if not has_work and self.prefill_manager.runnable:
+            hold_wait_s = Scheduler._prefill_hold_remaining_s(self)
+            blocking = hold_wait_s is not None
+        else:
+            blocking = not (has_work or self.prefill_manager.runnable)
+        msgs = (
+            self.receive_msg(blocking=True, timeout_ms=max(1, int(hold_wait_s * 1000)))
+            if (blocking and hold_wait_s is not None)
+            else self.receive_msg(blocking=blocking)
+        )
+        for msg in msgs:
             self._process_one_msg(msg)
 
-        # Non-overlap mode has no last_data to drain; execute a queued rebuild as soon as
-        # the scheduler is idle (no pending prefill / running decode). Without this, a
-        # rebuild in DISABLE_OVERLAP_SCHEDULING mode stays pending until the HTTP timeout.
-        if self._pending_rebuild is not None and not (
-            self.prefill_manager.runnable or self.decode_manager.runnable
-        ):
-            self._execute_pending_rebuild()
+        # Non-overlap mode has no last_data to drain; execute a queued rebuild or OOM shrink
+        # as soon as the scheduler is idle (no pending prefill / running decode).
+        if not (self.prefill_manager.runnable or self.decode_manager.runnable):
+            if self._pending_rebuild is not None:
+                self._execute_pending_rebuild()
+            if getattr(self, "_pending_oom_shrink", False):
+                Scheduler._execute_oom_cache_shrink(self)
         self._check_pending_flush()
 
-        forward_input = self._schedule_next_batch()
+        forward_input: ForwardInput | None = None
         ongoing_data = None
-        if forward_input is not None:
-            # already inside engine_stream_ctx (run_forever); restore on the engine stream
-            self._restore_linear_states(forward_input.batch)
-            ongoing_data = (forward_input, self._forward(forward_input))
+        try:
+            forward_input = self._schedule_next_batch()
+            if forward_input is not None:
+                # already inside engine_stream_ctx (run_forever); restore on the engine stream
+                self._restore_linear_states(forward_input.batch)
+                ongoing_data = (forward_input, self._forward(forward_input))
+        except Exception as exc:
+            if not is_cuda_oom(exc):
+                raise
+            failed_batch = (
+                forward_input.batch
+                if forward_input is not None
+                else getattr(self, "_scheduling_batch", None)
+            )
+            self._scheduling_batch = None
+            Scheduler._handle_forward_oom(self, failed_batch, exc, last_data=None)
+            return
 
         self._process_last_data(ongoing_data)
         self._flush_abort_acks()
@@ -733,6 +811,131 @@ class Scheduler(SchedulerIOMixin):
             ]
         )
 
+    def _handle_forward_oom(
+        self,
+        batch: Batch | None,
+        exc: BaseException,
+        *,
+        last_data: ForwardData | None = None,
+    ) -> None:
+        """Recover from a CUDA/Triton OOM during batch preparation or forward without
+        killing the backend worker.
+
+        1. Drain any already-launched prior overlap batch so healthy requests finish cleanly.
+        2. Discard and return 503 (``out_of_memory``) for every surviving request in the
+           failed batch, freeing all KV/SWA/GDN/table resources without touching the prefix cache.
+        3. Reset transient offload buffers and release PyTorch's caching allocator reserve.
+        4. Lower ``prefill_budget`` on prefill OOM and schedule an automatic MoE cache shrink
+           at the next idle safe point so subsequent requests have more VRAM headroom.
+        """
+        logger.error(f"CUDA OOM during forward ({exc}); failing batch and recovering")
+        if last_data is not None:
+            try:
+                self.stream.wait_stream(self.engine.stream)
+                self._process_last_data(last_data)
+            except Exception as drain_exc:  # noqa: BLE001
+                logger.warning_rank0(f"OOM recovery: failed to drain prior batch: {drain_exc!r}")
+
+        finished_in_last = set(self.finished_reqs)
+        replies: List[ErrorReplyMsg] = []
+        if batch is not None:
+            with self.cache_manager.lazy_free_region():
+                for req in batch.reqs:
+                    if req in finished_in_last or req.table_idx == -1:
+                        continue
+                    if isinstance(req, ChunkedReq):
+                        self.prefill_manager.abort_req(req.uid)
+                    self.decode_manager.remove_req(req)
+                    if req.mm_items and self.engine.encoder_cache is not None:
+                        self.engine.encoder_cache.release(
+                            req.uid, [item.hash for item in req.mm_items]
+                        )
+                    if self.spec is not None:
+                        self.spec.release(req)
+                    self.cache_manager.discard_req(req)
+                    self.table_manager.free(req.table_idx)
+                    req.table_idx = -1
+                    replies.append(
+                        ErrorReplyMsg(
+                            uid=req.uid,
+                            error=(
+                                f"CUDA out of memory while executing request ({exc}); "
+                                "server recovered — retry shortly"
+                            ),
+                            code=OUT_OF_MEMORY_CODE,
+                        )
+                    )
+        if replies:
+            self.send_result(replies)
+        self._flush_abort_acks()
+
+        if self.device.type == "cuda":
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:  # noqa: BLE001
+                pass
+        if getattr(self.engine, "moe_offload_cache", None) is not None:
+            try:
+                self.engine.moe_offload_cache.reset()
+            except Exception:  # noqa: BLE001
+                pass
+        gc.collect()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        if batch is not None and batch.is_prefill and self.prefill_budget > 512:
+            old_budget = self.prefill_budget
+            align = max(1, self.cache_manager.prefill_chunk_align or 1, self.config.page_size)
+            new_budget = max(512, ((old_budget // 2) // align) * align)
+            if new_budget < old_budget:
+                self.prefill_budget = new_budget
+                logger.warning_rank0(
+                    f"OOM recovery: reduced prefill_budget {old_budget} -> {new_budget}"
+                )
+
+        if (
+            getattr(self.engine, "moe_offload_cache", None) is not None
+            and self.cache_manager.supports_runtime_rebuild
+            and self.config.tp_info.size == 1
+        ):
+            self._pending_oom_shrink = True
+
+    def _execute_oom_cache_shrink(self) -> None:
+        """Shrink the MoE offload slot cache at an idle safe point after a CUDA OOM."""
+        from freetoken.engine.engine import CacheRebuildRejected
+
+        self._pending_oom_shrink = False
+        moe = getattr(self.engine, "moe_offload_cache", None)
+        if moe is None or self.config.tp_info.size > 1:
+            return
+        cur = moe.cache_size
+        floor = moe.num_experts
+        if cur <= floor:
+            return
+        target = max(floor, int(cur * 0.85))
+        if target >= cur:
+            target = max(floor, cur - 1)
+        self.engine.rebuild_teardown_started = False
+        try:
+            self.rebuild_cache(moe_cache_size=target)
+        except CacheRebuildRejected as exc:
+            logger.warning_rank0(f"OOM recovery: skipped MoE cache shrink {cur} -> {target}: {exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            if not getattr(self.engine, "rebuild_teardown_started", True):
+                logger.warning_rank0(f"OOM recovery: MoE cache shrink failed before teardown: {exc!r}")
+                return
+            logger.error(f"OOM recovery: MoE cache shrink failed ({exc!r}); rolling back to {cur}")
+            try:
+                self.rebuild_cache(moe_cache_size=cur)
+            except Exception as exc2:  # noqa: BLE001
+                logger.error(f"OOM recovery: rollback to {cur} also failed: {exc2!r}")
+            return
+        self._log_cache_geometry(f"OOM recovery shrunk MoE cache ({cur} -> {target})")
+        # Idle safe point right after an OOM discard: verify page accounting here, where a
+        # discard bug is attributable, not at the next /v1/cache/flush.
+        self.cache_manager.check_integrity()
+
     def _execute_pending_rebuild(self) -> None:
         from freetoken.engine.engine import CacheRebuildRejected
 
@@ -963,13 +1166,20 @@ class Scheduler(SchedulerIOMixin):
 
     def _schedule_next_batch(self) -> ForwardInput | None:
         # TODO: support other policies: e.g. DECODE first
+        hold_prefill = Scheduler._prefill_hold_remaining_s(self) is not None
         batch = (
-            self.prefill_manager.schedule_next_batch(self.prefill_budget)
+            (None if hold_prefill else self.prefill_manager.schedule_next_batch(self.prefill_budget))
             or self.decode_manager.schedule_next_batch()
         )
         if batch is None:
             return None
+        # Cleared on success only: when _prepare_batch raises (a CUDA OOM), the loop's handler
+        # reads _scheduling_batch to fail and discard these requests, then clears it itself.
+        # Clearing it in a `finally` dropped the batch before the handler ran, leaking its
+        # table rows and any pages allocate_paged had already given it.
+        self._scheduling_batch = batch
         forward_input = self._prepare_batch(batch)
+        self._scheduling_batch = None
         self._report_prompt_admissions(batch)
         return forward_input
 

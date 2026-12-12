@@ -65,7 +65,7 @@ class Message(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    model: str
+    model: str | None = None
     messages: list[Message]
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
@@ -106,7 +106,7 @@ class ChatCompletionRequest(BaseModel):
 class CompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    model: str
+    model: str | None = None
     prompt: str | list[str] | list[int] | list[list[int]]
     max_tokens: int | None = None
     max_completion_tokens: int | None = None

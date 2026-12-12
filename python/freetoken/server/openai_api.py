@@ -26,6 +26,7 @@ from .request_logger import log_request
 from .generation import (
     BACKEND_FAILED,
     DEFAULT_MAX_OUTPUT_TOKENS,
+    OUT_OF_MEMORY,
     ContentDelta,
     GenDone,
     GenerationError,
@@ -206,6 +207,8 @@ async def handle_chat_completion(
     state: Any,
     model_sampling: dict[str, Any],
 ):
+    if not req.model:
+        req = req.model_copy(update={"model": _served_model_name(state)})
     if req.function_call is not None:
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
@@ -473,6 +476,8 @@ async def handle_completion(
     state: Any,
     model_sampling: dict[str, Any],
 ):
+    if not req.model:
+        req = req.model_copy(update={"model": _served_model_name(state)})
     unsupported = _completion_unsupported_reason(req)
     if unsupported is not None:
         return create_error_response(unsupported)
@@ -638,11 +643,24 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
 
 
 def _reply_error_type(code: str | None) -> str:
-    return "server_error" if code == BACKEND_FAILED else "invalid_request_error"
+    return "server_error" if code in (BACKEND_FAILED, OUT_OF_MEMORY) else "invalid_request_error"
 
 
 def _reply_error_response(message: str, code: str | None) -> JSONResponse:
-    """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
+    """A failed generation reply: a recoverable OOM is 503 (retryable), a dead backend is 500, anything else a bad request."""
+    if code == OUT_OF_MEMORY:
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "2"},
+            content={
+                "error": {
+                    "message": message,
+                    "type": _reply_error_type(code),
+                    "param": None,
+                    "code": code,
+                }
+            },
+        )
     status = 500 if code == BACKEND_FAILED else 400
     return create_error_response(message, status_code=status, err_type=_reply_error_type(code), code=code)
 

@@ -495,7 +495,7 @@ def gdn_state_replay_kernel(
             b_v = tl.load(p_v, mask=mask_v, other=0)
             b_g = tl.load(p_g)
             b_beta = tl.load(p_beta)
-            b_h *= tl.exp(b_g)
+            b_h *= libdevice.exp(b_g)  # must match the decode kernel bitwise
             b_v -= tl.sum(b_h * b_k[:, None], 0)
             b_v *= b_beta
             b_h += b_k[:, None] * b_v[None, :]

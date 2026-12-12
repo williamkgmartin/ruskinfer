@@ -92,6 +92,24 @@ def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
     return [str(cuda_home / "include")], library_dirs
 
 
+def _cudart_lib(library_dirs: list[str]) -> str:
+    """The ``libraries=`` entry for the CUDA runtime of the selected toolkit.
+
+    The pip toolkit (nvidia/cu13/lib) ships only ``libcudart.so.13``, no unversioned
+    ``libcudart.so`` dev symlink, so a bare ``-lcudart`` silently resolves to a system
+    CUDA runtime of another major (e.g. /usr/lib/x86_64-linux-gnu/libcudart.so -> .so.12)
+    and the extension loads two runtimes into torch's process. Name the toolkit's own
+    versioned file instead (``-l:libcudart.so.N``); torch has already loaded that soname."""
+    for d in library_dirs:
+        p = Path(d)
+        if (p / "libcudart.so").exists():
+            return "cudart"
+        versioned = sorted(p.glob("libcudart.so.[0-9]*"), key=lambda f: len(f.name))
+        if versioned:
+            return f":{versioned[0].name}"
+    return "cudart"
+
+
 IS_ROCM = _is_rocm()
 
 if IS_ROCM:
@@ -105,7 +123,7 @@ if IS_ROCM:
     device_compile = ["-O3", "-std=c++20"]
 else:
     runtime_include_dirs, runtime_library_dirs = _cuda_runtime_paths()
-    runtime_lib = "cudart"
+    runtime_lib = _cudart_lib(runtime_library_dirs)
     runtime_link_args = []
     extra_compile = ["-O3", "-std=c++20"]
     # Device sources (.cu, built by nvcc): SASS for each major arch, which also runs on the newer minors of that major,

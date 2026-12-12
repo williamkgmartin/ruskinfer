@@ -618,6 +618,15 @@ class Engine:
         # off it; the KV pool family owns every geometry-specific formula behind the rest.
         available_memory = _startup_kv_budget(config.memory_ratio, init_free_memory, new_free)
         available_memory -= state_pool_bytes(config)
+        from freetoken.engine.cache_budget import prefill_activation_reserve_bytes
+
+        act_reserve = prefill_activation_reserve_bytes(config, init_free_memory, config.memory_ratio)
+        if act_reserve > 0 and config.num_page_override is None:
+            available_memory -= act_reserve
+            logger.info_rank0(
+                f"Reserving {mem_GB(act_reserve)} extra prefill/graph headroom "
+                f"(max_extend_tokens={getattr(config, 'max_extend_tokens', 0)})"
+            )
         if self.spec is not None:
             # the pool solves pages from its own cost; hand it the share its pages get next to the draft's
             spec_fixed, draft_page = self._spec_budget(config)
@@ -695,8 +704,8 @@ class Engine:
 
         # ======================= Graph capture initialization ========================
         self.graph_runner = self._make_graph_runner(config.cuda_graph_bs, init_free_memory, aligned_max_seq_len)
-        if config.attention_backend.split(",")[0] == "triton":
-            # Prefill runs on the first comma part; warm its autotune cache.
+        if config.attention_backend.split(",")[0] in ("triton", "qsa_sparse"):
+            # Prefill runs on the first comma part; warm its Triton/JIT kernels before /health reports ok.
             self._warmup_prefill()
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
@@ -823,12 +832,23 @@ class Engine:
         Pure glue over the Phase-1 budget policy; isolated here so it is unit-testable
         without a GPU. Reused by the Phase-2 runtime rebuild.
         """
-        from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto
+        from freetoken.engine.cache_budget import (
+            expert_bytes_per_slot,
+            prefill_activation_reserve_bytes,
+            resolve_moe_cache_auto,
+        )
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
         fixed_cache_size += state_pool_bytes(config)  # sibling GDN state pool, engine-summed
         spec_fixed, draft_page = self._spec_budget(config)
         fixed_cache_size += spec_fixed
+        act_reserve = prefill_activation_reserve_bytes(config, self._baseline_free, config.memory_ratio)
+        if act_reserve > 0:
+            fixed_cache_size += act_reserve
+            logger.info_rank0(
+                f"--moe-cache-auto reserving {mem_GB(act_reserve)} extra prefill/graph headroom "
+                f"(max_extend_tokens={getattr(config, 'max_extend_tokens', 0)})"
+            )
         cache_per_page += draft_page
         num_experts = config.model_config.num_experts
         total_experts = config.model_config.num_moe_layers * num_experts
@@ -873,7 +893,20 @@ class Engine:
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
         probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
-        if probe:
+        mapped = _check_mapped_experts(config, method, layer_methods)
+        if mapped:
+            from freetoken.moe.host_banks import HostResidency
+
+            # every layer decodes on the CPU executor from the file mmap (hybrid: plus the locked fetch into its own GPU slots);
+            # the loader registers the mapped banks with the expert residency LRU (cpu_moe/mapped_lru.h), budgeted after the load
+            probe = False
+            cpu_layer_ids = frozenset(range(num_moe_layers))
+            requested_residency = [HostResidency.PAGEABLE.value] * num_moe_layers
+            decode_target, split_residency = config.model_config.decode_target, True
+            if config.moe_prefill_overlap:
+                logger.info_rank0("--moe-mapped-experts: disabling MoE prefill overlap (mapped layers prefill via synchronous pageable copies)")
+                object.__setattr__(config, "moe_prefill_overlap", False)
+        elif probe:
             from freetoken.moe.host_banks import HostResidency
 
             requested_residency = [HostResidency.DEFERRED.value] * num_moe_layers
@@ -910,6 +943,7 @@ class Engine:
                     parallel=expert_parallel,
                     layer_residency=requested_residency,
                     layer_methods=layer_methods,
+                    mapped=mapped,
                 )
         except PinFailed as exc:
             raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
@@ -1047,6 +1081,8 @@ class Engine:
             self._resolve_hybrid_fetch(config, cache)
         if locked_fetch:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
+        if mapped:
+            _set_mapped_budget(config.model_path)
         self.moe_offload_cache = cache
         return cache
 
@@ -1348,13 +1384,16 @@ class Engine:
             if num_mamba_slots is not None
             else (self.linear_state_pool.num_slots if self.linear_state_pool is not None else None)
         )
+        from freetoken.engine.cache_budget import prefill_activation_reserve_bytes
+
         spec_fixed, draft_page = self._spec_budget(config)
+        act_reserve = prefill_activation_reserve_bytes(config, self._baseline_free, config.memory_ratio)
         self.kv_cache.validate_rebuild(
             config, num_pages=num_pages,
             num_swa_pages=num_swa_pages, target_moe=target_moe,
             per_expert_bytes=per_expert_bytes, baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes, current_num_pages=self.num_pages,
-            extra_fixed_bytes=(state_pool_bytes(config, target_mamba) if target_mamba is not None else 0) + spec_fixed,
+            extra_fixed_bytes=(state_pool_bytes(config, target_mamba) if target_mamba is not None else 0) + spec_fixed + act_reserve,
             extra_page_bytes=draft_page,
             extra_note=(
                 f", mamba={target_mamba - 1} slots" if target_mamba is not None else ""
@@ -1510,9 +1549,15 @@ class Engine:
         if self.max_seq_len < 2:
             return
 
-        warmup_lens = [min(80, self.max_seq_len)]
-        if self.max_seq_len >= 128:
-            warmup_lens.append(128)
+        if self.moe_offload_cache is not None:
+            # Keep offloaded MoE warmup short (<= sparse prefill threshold) so it compiles
+            # Triton/JIT prefill kernels before /health reports ok without sweeping every
+            # expert bank from host/NVMe.
+            warmup_lens = [min(16, self.max_seq_len)]
+        else:
+            warmup_lens = [min(80, self.max_seq_len)]
+            if self.max_seq_len >= 128:
+                warmup_lens.append(128)
         warmup_lens = sorted({length for length in warmup_lens if length >= 2})
         if not warmup_lens:
             return
@@ -1536,6 +1581,8 @@ class Engine:
                     sampling_params=None,  # type: ignore[arg-type]
                     cache_handle=None,  # type: ignore[arg-type]
                 )
+                if self.linear_state_pool is not None:
+                    warm_req.linear_slot_idx = self.dummy_req.linear_slot_idx
                 batch = Batch(reqs=[warm_req], phase="prefill")
                 batch.padded_reqs = batch.reqs
                 batch.input_ids = torch.zeros(length, dtype=torch.int32, device=self.device)
@@ -1545,9 +1592,13 @@ class Engine:
                         batch.positions.unsqueeze(0).expand(3, -1).contiguous()
                     )
                 batch.out_loc = dummy_row[:length]
+                if self.linear_backend is not None:
+                    self.linear_backend.prepare_metadata(batch)
                 self.attn_backend.prepare_metadata(batch)
-                with self.ctx.forward_batch(batch):
+                with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, False):
                     self.model.forward()
+        except Exception as exc:  # noqa: BLE001 — warmup is best-effort; never fail server startup
+            logger.warning_rank0(f"Prefill warmup skipped due to error: {exc!r}")
         finally:
             dummy_row.fill_(dummy_slot)
             if self.moe_offload_cache is not None:
@@ -1771,6 +1822,67 @@ def _resolve_cpu_layers(config: EngineConfig, num_moe_layers: int, *, reserved: 
     return _parse_cpu_layers_spec(spec, num_moe_layers)
 
 
+def _mapped_budget_bytes(reserve: int = 3 * 2**30) -> int:
+    """Bytes of mapped experts to keep resident: what this cgroup may still charge (memory.max - memory.current, which
+    counts anonymous memory and every other cached file page, CUDA libraries included), else MemAvailable, less ``reserve``
+    for what the process allocates later. Every resident byte the budget allows must fit under the cap, or the kernel
+    trims experts page by page again. FREETOKEN_MOE_MAPPED_CACHE_GB overrides."""
+    if os.environ.get("FREETOKEN_MOE_MAPPED_CACHE_GB"):
+        return int(float(os.environ["FREETOKEN_MOE_MAPPED_CACHE_GB"]) * 2**30)
+    with open("/proc/meminfo") as f:
+        room = next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable:"))
+    try:
+        with open("/proc/self/cgroup") as f:
+            rel = f.read().strip().split("::", 1)[1]
+        with open(f"/sys/fs/cgroup{rel}/memory.max") as f:
+            raw = f.read().strip()
+        with open(f"/sys/fs/cgroup{rel}/memory.current") as f:
+            current = int(f.read().strip())
+        if raw != "max":
+            room = min(room, int(raw) - current)
+    except (OSError, IndexError, ValueError):
+        pass
+    return max(2**30, room - reserve)
+
+
+def _set_mapped_budget(model_path: str) -> None:
+    from freetoken.kernel import _cpu_moe
+    from freetoken.models.gguf.reader import gguf_split_paths
+
+    # the load left the dense weights' file pages cached and mapped (they live on the GPU now), charged to this cgroup:
+    # unmap each shard's mapping (pages refault on demand) and drop its pages, so the budget below starts from what the
+    # process really holds. POSIX_FADV_DONTNEED alone skips mapped pages.
+    import ctypes
+
+    from freetoken.models.gguf.reader import _reader
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    for path in gguf_split_paths(model_path):
+        mm = _reader(path).data
+        libc.madvise(ctypes.c_void_p(mm.ctypes.data), ctypes.c_size_t(mm.nbytes), 4)  # MADV_DONTNEED
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    budget = _mapped_budget_bytes()
+    _cpu_moe.mapped_set_budget(budget)
+    logger.info_rank0(f"--moe-mapped-experts: {budget / 2**30:.1f} GiB of mapped experts kept resident, read and dropped whole (LRU)")
+
+
+def _check_mapped_experts(config: EngineConfig, method, layer_methods) -> bool:
+    """Whether --moe-mapped-experts applies; rejects the setups it cannot serve before any bank is read."""
+    if not config.moe_mapped_experts:
+        return False
+    if config.moe_strategy not in ("hybrid", "cpu"):
+        raise ValueError(f"--moe-mapped-experts decodes every MoE layer on the CPU executor: use --moe-strategy hybrid or cpu, not {config.moe_strategy}")
+    if layer_methods is not None or method is None or method.kind is not QuantKind.GGUF:
+        raise ValueError("--moe-mapped-experts serves GGUF experts only (one quant method on every MoE layer)")
+    if config.moe_cpu_layers:
+        raise ValueError("--moe-mapped-experts already puts every MoE layer on the CPU executor; drop --moe-cpu-layers")
+    return True
+
+
 def _decode_target(config: EngineConfig) -> str:
     """Where routed experts decode, from the flags alone: hybrid co-compute, the CPU executor for some or all layers, or the GPU slot cache."""
     if config.moe_strategy == "hybrid":
@@ -1894,6 +2006,7 @@ _DENSE_MOE_SETTINGS = {
     "moe_hybrid_max_fetch": -1,
     "moe_locked_fetch": -1.0,
     "moe_locked_max_fetch": 8,
+    "moe_mapped_experts": False,
     "moe_prefill_overlap": True,
     "moe_prefill_hit_d2d": False,
     "expert_load": "auto",

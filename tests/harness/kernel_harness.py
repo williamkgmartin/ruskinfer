@@ -3,23 +3,22 @@
 VENDORED: this file is kept byte-identical in ``ruskin/tests/harness/`` and ``ruskin-infer/tests/harness/``.
 Edit one copy, then copy it over (``cmp`` the two before committing).
 
-Every operator is described by a :class:`KernelSpec`: an input builder, the kernel under test (``fn``) and a pure,
-dtype-agnostic eager PyTorch reference (``ref_fn``). The harness runs ``ref_fn`` twice:
+Every operator is described by a :class:`KernelSpec`: an input builder, the kernel under test (``fn``), a pure,
+dtype-agnostic eager PyTorch reference (``ref_fn``) and a precision **contract** (``errbound.Contract``): the dtype the
+kernel computes and accumulates in, how its matmul operands are rounded, how accurate its elementary functions are,
+and (via ``errbound.store`` calls in the reference, listed in ``Contract.decisions``) which intermediates it
+deliberately stores in lower precision.
 
-* the **oracle**: every floating input upcast to ``torch.float64``; this is ground truth;
-* the **baseline**: inputs in the target dtype; this is what plain eager PyTorch achieves at that precision;
-* the **perturbed oracle**: the fp64 oracle on inputs (and upstream gradients) each moved by a random relative
-  amount of at most half an ulp of their own dtype. Its distance from the oracle measures the output's inherent
-  sensitivity (condition) at that input precision: what *any* correctly-rounded implementation may differ by.
+The acceptance rule is analytic. ``ref_fn`` runs once in fp64 on ``errbound.ErrTensor`` values, which carry, for
+every element, a rigorous bound on how far an implementation honouring the contract can be from the exact result
+(running error analysis through every forward and autograd backward op; see errbound.py). A kernel passes when, for
+every element, ``|out - exact| <= bound + u_out (|exact| + bound) + eta_out``: the contract's propagated bound plus the
+rounding into the output dtype. No eager baseline enters the rule, so a lucky or unlucky eager run cannot move it, and
+what a kernel may get wrong is written down per kernel rather than implied by how PyTorch happens to compute.
 
-A kernel result passes when, row by row, ``max|out - oracle| <= max(factor * ref_err, floor)`` with
-``ref_err = max(|baseline - oracle|, |perturbed - oracle|)`` (rows where a reference is non-finite but the oracle is
-representable contribute nothing). ``floor`` is a few ulps of the output dtype (plus the accumulation error the
-kernel declares) times the row's magnitude. The kernel may be no more than ``factor`` times worse than eager PyTorch
-or than the problem's own conditioning, and the rule adapts by itself to dtype, shape and magnitude. Specs with a
-custom ``compare`` (discontinuous ops: quantizers, top-k, sampling) are judged against the baseline only, since a
-perturbation could flip a discrete choice. Outputs must also be finite wherever the oracle is finite and
-representable in the output dtype.
+Specs with a custom ``compare`` (discontinuous semantics: quantizers, top-k, routing, sampling, ggml's q8_1 budget)
+judge against the plain fp64 oracle with their own exact or analytic criteria. Outputs must be finite wherever the
+exact result is finite, representable and its bound finite.
 
 Properties (one pytest test per property per spec, see ``make_tests``):
 
@@ -32,10 +31,15 @@ Properties (one pytest test per property per spec, see ``make_tests``):
    correct or raise an explicit Python error. Specs with ``strided="accept"`` must be correct.
 3. numerical extremes: +-1e4 logits, 1e-6 tiny values, ~1e-38 (sub)normals, zero-variance rows, outlier spikes, rows with mixed
    scales, and mixed input dtypes.
-4. autograd + torch.compile: gradients for every differentiable input vs fp64 autograd, ``torch.library.opcheck``
-   for ``torch.library`` ops, and the ``torch.compile``d call vs the oracle.
-5. multi-step training parity: 50 AdamW steps through the kernel vs the fp64 oracle, with drift bounded by the
-   drift of eager PyTorch at the same dtype.
+4. autograd + torch.compile: gradients for every differentiable input vs their contract bounds,
+   ``torch.library.opcheck`` for ``torch.library`` ops, and the ``torch.compile``d call vs the contract.
+5. multi-step training: 50 AdamW steps through the kernel. Every 10th step is checked against the contract at the
+   point the trajectory actually reached (forward and gradients, same upstream gradient). Systematic bias too small
+   to break a single-call bound shows up as drift: the kernel's loss/parameter drift from the fp64 trajectory must stay
+   within ``drift_factor`` x the largest drift of an ensemble of contract-conforming reference trajectories (the
+   reference computed in the contract's compute dtype, with its stores and output rounding, on inputs dithered by
+   half an ulp of that dtype), or ``drift_floor_ulps`` ulps of it. This is the one empirical comparison left: 50
+   optimizer steps are chaotic, so an a-priori bound on the whole trajectory would be vacuous.
 
 Failures print the full case as JSON. Reproduce one with
 ``HARNESS_REPLAY='<json>' pytest <test file> -k replay``.
@@ -53,6 +57,9 @@ from typing import Any, Callable
 
 import torch
 
+import errbound as eb
+from errbound import Contract, store  # noqa: F401 - re-exported for the spec files
+
 try:
     from hypothesis import HealthCheck, Phase, assume, given, note, settings
     from hypothesis import strategies as st
@@ -69,14 +76,12 @@ class HarnessConfig:
     max_examples: int = 25  # hypothesis examples per (spec, property); HARNESS_PROFILE=thorough -> 200
     compile_examples: int = 4  # torch.compile recompiles per shape: keep it small
     max_numel: int = 1 << 22  # per generated tensor
-    fwd_factor: float = 2.0  # kernel error may be at most this multiple of eager-same-dtype error ...
-    bwd_factor: float = 2.0
-    floor_ulps: float = 4.0  # ... or this many ulps of the output dtype times the row's magnitude ...
-    accum_ulps: float = 2.0  # ... plus accum_ulps * eps(accum dtype) * sqrt(reduction length) * row magnitude
     drift_steps: int = 50
+    drift_check_every: int = 10  # training: contract check of the kernel call at every n-th step (and the last)
     drift_lr: float = 1e-2
-    drift_factor: float = 2.0  # loss/param drift vs fp64 at most this multiple of eager-same-dtype drift ...
-    drift_floor_ulps: float = 8.0  # ... or this many ulps of the compute dtype (relative)
+    drift_ensemble: int = 4  # contract-conforming reference trajectories (1 undithered + dithered ones)
+    drift_factor: float = 2.0  # loss/param drift vs fp64 at most this multiple of the ensemble's largest drift ...
+    drift_floor_ulps: float = 8.0  # ... or this many ulps of the contract's compute dtype (relative)
 
     @classmethod
     def from_env(cls) -> "HarnessConfig":
@@ -134,8 +139,7 @@ class KernelSpec:
     magnitudes: tuple = MAGNITUDES  # magnitude modes the op is defined for
     exact: bool = False  # bit-exact comparison (decoders, integer outputs)
     compare: Callable | None = None  # custom check(out, oracle, baseline, case) for non-floating semantics
-    accum: Any = None  # (accum dtype, dim name or length) of the main reduction, or callable(case) -> that
-    out_ulps: float | None = None  # override the ulp floor where the op's output quantization is coarser by design
+    contract: Any = Contract()  # errbound.Contract, or callable(case) -> Contract
     invalid: Callable[["Gen"], dict] | None = None  # inputs the op cannot handle: it must raise, not return garbage
     inplace: tuple = ()  # inputs the kernel is documented to mutate
     compile: bool = True
@@ -144,6 +148,9 @@ class KernelSpec:
     nondeterministic: bool = False
     requires: Callable[[], str | None] | None = None  # returns a skip reason, or None when runnable
     notes: str = ""
+
+    def contract_for(self, case: "Case") -> Contract:
+        return self.contract(case) if callable(self.contract) else self.contract
 
     def skip_reason(self) -> str | None:
         if not torch.cuda.is_available():
@@ -362,16 +369,12 @@ def _upcast(v):
     return v
 
 
-def _perturb(v, gen):
-    """fp64 copy of ``v`` with each element scaled by ``1 + u * eps(dtype) / 2``, ``u ~ U[-1, 1]``."""
+def _wrap(v):
+    """Exact fp64 ErrTensor copy of every floating tensor in ``v`` (the kernel's inputs are known exactly)."""
     if isinstance(v, torch.Tensor) and v.is_floating_point():
-        x = v.detach().to(torch.float64)
-        if v.dtype == torch.float64 or not x.numel():
-            return x
-        u = torch.rand(x.shape, generator=gen, device=x.device, dtype=torch.float64) * 2 - 1
-        return x * (1 + u * (eps_of(v.dtype) / 2))
+        return eb.wrap(v)
     if isinstance(v, (tuple, list)):
-        return type(v)(_perturb(x, gen) for x in v)
+        return type(v)(_wrap(x) for x in v)
     return v
 
 
@@ -383,32 +386,46 @@ def _detach_clone(v):
 class RunResult:
     outs: list
     grads: dict
+    out_bounds: list | None = None  # impl 'bound': per-output contract bounds (None where an output is not floating)
+    grad_bounds: dict | None = None
 
 
-def _grad_outputs(outs: list, case: Case, layout: str, device="cuda") -> list:
+def _grad_outputs(outs: list, case: Case, layout: str, device="cuda", dtypes=None) -> list:
+    """Upstream gradients, one per output. ``dtypes``: the kernel's output dtypes. Every implementation must
+    differentiate at the *same* upstream gradient, i.e. the values the kernel received, rounded to its output dtype
+    (an fp64 oracle fed the unrounded fp32 draw answers a different question, by up to the full condition number)."""
     g = torch.Generator(device=device).manual_seed(case.seed + 7919)
     res = []
-    for o in outs:
+    for i, o in enumerate(outs):
         if not o.is_floating_point() or not o.requires_grad:
             res.append(None)
             continue
-        go = torch.randn(o.shape, generator=g, device=device, dtype=torch.float32).to(o.dtype)
+        go = torch.randn(o.shape, generator=g, device=device, dtype=torch.float32)
+        kd = dtypes[i] if dtypes is not None and i < len(dtypes) else None
+        if kd is not None and kd.is_floating_point:
+            go = go.to(kd)
+        go = go.to(o.dtype)
         res.append(relayout(go, layout)[0] if layout != "contiguous" else go)
     return res
 
 
-def run_impl(spec: KernelSpec, case: Case, impl: str, *, fn=None, grad_layout=None, poison: int | None = None) -> RunResult:
-    """impl: 'kernel' | 'oracle' (fp64 ref) | 'baseline' (ref in target dtype) | 'perturbed' (fp64 ref on inputs
-    moved by <= half an ulp of their dtype). ``poison``: fill the kernel's own ``torch.empty*`` allocations (forward
-    and backward) with this byte (see PoisonEmpty)."""
-    m = materialize(spec, case)
-    inputs = m.inputs
-    pgen = None
+def run_impl(spec: KernelSpec, case: Case, impl: str, *, fn=None, grad_layout=None, poison: int | None = None,
+             go_dtypes=None, inputs=None, grad_outputs=None) -> RunResult:
+    """impl: 'kernel' | 'oracle' (fp64 ref) | 'bound' (fp64 ref on ErrTensors under the spec's contract: exact values
+    plus contract bounds) | 'baseline' (ref in target dtype). ``poison``: fill the kernel's own ``torch.empty*``
+    allocations (forward and backward) with this byte (see PoisonEmpty). ``go_dtypes``: the kernel's output dtypes
+    (see _grad_outputs). ``inputs`` / ``grad_outputs``: use these instead of materializing the case (training)."""
+    m = materialize(spec, case) if inputs is None else None
+    inputs = dict(m.inputs if m is not None else inputs)
     if impl == "oracle":
         inputs = {k: _upcast(v) for k, v in inputs.items()}
-    elif impl == "perturbed":
-        pgen = torch.Generator(device="cuda").manual_seed(case.seed + 31337)
-        inputs = {k: _perturb(v, pgen) for k, v in inputs.items()}
+    elif impl == "bound":
+        inputs = {k: _wrap(v) for k, v in inputs.items()}
+    with eb.contract(spec.contract_for(case)) if impl == "bound" else contextlib.nullcontext():
+        return _run(spec, case, impl, inputs, m, fn, grad_layout, poison, go_dtypes, grad_outputs)
+
+
+def _run(spec, case, impl, inputs, m, fn, grad_layout, poison, go_dtypes, grad_outputs) -> RunResult:
     leaves = {}
     for name in spec.grads:
         t = inputs.get(name)
@@ -417,24 +434,31 @@ def run_impl(spec: KernelSpec, case: Case, impl: str, *, fn=None, grad_layout=No
             inputs[name] = leaves[name]
     call = fn or (spec.fn if impl == "kernel" else spec.ref_fn)
     mode = PoisonEmpty(poison) if poison is not None and impl == "kernel" else contextlib.nullcontext()
-    with mode, torch.enable_grad() if leaves else torch.no_grad():
-        out = call(**inputs)
-    outs = _tensors(out)
-    grads = {}
-    if leaves:
-        gos = _grad_outputs(outs, case, grad_layout or "contiguous")
-        if impl == "oracle":
-            gos = [g.to(torch.float64) if g is not None else None for g in gos]
-        elif impl == "perturbed":
-            gos = [_perturb(g, pgen) if g is not None else None for g in gos]
-        pairs = [(o, g) for o, g in zip(outs, gos) if g is not None]
-        if pairs:
-            ls = list(leaves.values())
-            mode = PoisonEmpty(poison) if poison is not None and impl == "kernel" else contextlib.nullcontext()
-            with mode:
-                gs = torch.autograd.grad([o for o, _ in pairs], ls, [g for _, g in pairs], allow_unused=True)
-            grads = {n: (gr.detach() if gr is not None else None) for n, gr in zip(leaves, gs)}
-    if impl == "kernel":
+    with contextlib.nullcontext():
+        with mode, torch.enable_grad() if leaves else torch.no_grad():
+            out = call(**inputs)
+        outs = _tensors(out)
+        grads = {}
+        if leaves:
+            gos = grad_outputs if grad_outputs is not None else _grad_outputs(
+                outs, case, grad_layout or "contiguous", dtypes=go_dtypes)
+            if impl == "oracle":
+                gos = [g.to(torch.float64) if g is not None else None for g in gos]
+            elif impl == "bound":
+                gos = [eb.wrap(g) if g is not None else None for g in gos]
+            pairs = [(o, g) for o, g in zip(outs, gos) if g is not None and o.requires_grad]
+            if pairs:
+                ls = list(leaves.values())
+                mode = PoisonEmpty(poison) if poison is not None and impl == "kernel" else contextlib.nullcontext()
+                with mode:
+                    gs = torch.autograd.grad([o for o, _ in pairs], ls, [g for _, g in pairs], allow_unused=True)
+                grads = {n: (gr.detach() if gr is not None else None) for n, gr in zip(leaves, gs)}
+        if impl == "bound":
+            ov, ob = zip(*[eb.split(o.detach()) for o in outs]) if outs else ((), ())
+            gv = {n: (eb.split(g)[0] if g is not None else None) for n, g in grads.items()}
+            gb = {n: (eb.split(g)[1] if g is not None else None) for n, g in grads.items()}
+            return RunResult(list(ov), gv, list(ob), gb)
+    if impl == "kernel" and m is not None:
         _check_guards(spec, case, m)
     return RunResult([o.detach() for o in outs], grads)
 
@@ -495,15 +519,11 @@ def _rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1]) if t.shape[-1] else t.reshape(1, -1)
 
 
-def compare(spec: KernelSpec, case: Case, what: str, out: torch.Tensor, ref: torch.Tensor,
-            base, factor: float):
-    """``base``: one reference tensor, or a list of ``(label, tensor-or-None)`` references (see module docstring)."""
-    if base is None:
-        bases = []
-    elif isinstance(base, torch.Tensor):
-        bases = [(f"eager-{DTYPE_NAMES.get(base.dtype, base.dtype)}", base)]
-    else:
-        bases = list(base)
+def compare(spec: KernelSpec, case: Case, what: str, out: torch.Tensor, ref: torch.Tensor, bound=None,
+            context: Callable | None = None):
+    """Elementwise ``|out - ref| <= bound + u_out (|ref| + bound) + eta_out`` (module docstring). ``bound``: the
+    contract bound of ``ref`` (``None`` for exact/integer comparisons). ``context(index)``: extra text for a failure
+    message (e.g. eager PyTorch's result at that element), computed only on failure."""
     if ref is None:  # e.g. an input the output does not depend on: the kernel may return None or zeros
         if out is not None and out.numel() and bool((out != 0).any()):
             raise HarnessFailure(f"{what}: oracle gradient is None (no dependence) but kernel's is non-zero", case)
@@ -523,49 +543,45 @@ def compare(spec: KernelSpec, case: Case, what: str, out: torch.Tensor, ref: tor
         return
     if out.numel() == 0:
         return
+    if bound is None:
+        raise HarnessFailure(f"{what}: no contract bound for a floating output", case)
+    c = spec.contract_for(case)
     o, r = out.double(), ref.double()
-    rep = torch.isfinite(r) & (r.abs() <= torch.finfo(out.dtype).max)
-    nonfin = ~torch.isfinite(o) & rep
+    b = bound.double().expand(r.shape)
+    fin = torch.isfinite(b)
+    eta = torch.finfo(out.dtype).smallest_normal if c.ftz else eb.underflow(out.dtype)
+    allowed = torch.where(fin, b + eb.unit_roundoff(out.dtype) * (r.abs() + b) + eta, torch.full_like(b, math.inf))
+    rep = torch.isfinite(r) & (r.abs() + torch.where(fin, b, torch.zeros_like(b)) <= torch.finfo(out.dtype).max)
+    nonfin = ~torch.isfinite(o) & rep & fin
     if bool(nonfin.any()):
         i = nonfin.nonzero()[0].tolist()
         raise HarnessFailure(f"{what}: kernel produced {o[tuple(i)].item()} at {i} where the fp64 oracle is "
                              f"{r[tuple(i)].item():.6g} ({nonfin.sum().item()} non-finite elements)", case)
-    err = torch.where(rep, (o - r).abs(), torch.zeros_like(o))
-    mag = torch.where(rep, r.abs(), torch.zeros_like(r))
-    E, M = _rows(err), _rows(mag)
-    row_err, row_mag = E.amax(1), M.amax(1)
-    ulps = spec.out_ulps if spec.out_ulps is not None else CFG.floor_ulps
-    floor = ulps * eps_of(out.dtype) * row_mag
-    acc = spec.accum(case) if callable(spec.accum) else spec.accum
-    if acc is not None:
-        adt, dname = acc
-        n = case.dims.get(dname, 1) if isinstance(dname, str) else int(dname)
-        floor = floor + CFG.accum_ulps * eps_of(adt) * math.sqrt(max(1, n)) * row_mag
-    floor = torch.maximum(floor, torch.full_like(floor, torch.finfo(out.dtype).tiny))
-    ref_err = torch.zeros_like(row_err)
-    shown = []
-    for label, b in bases:
-        if b is None or tuple(b.shape) != tuple(ref.shape) or not b.is_floating_point():
-            continue
-        b = b.double()
-        b_ok = (torch.isfinite(b) | ~rep).reshape(E.shape)
-        berr = _rows(torch.where(rep, (b - r).abs(), torch.zeros_like(b))).amax(1)
-        # rows where a reference itself overflowed give no information: it contributes nothing there
-        berr = torch.where(b_ok.all(1), berr, torch.zeros_like(berr))
-        ref_err = torch.maximum(ref_err, berr)
-        shown.append((label, _rows(b)))
-    allowed = torch.maximum(floor, factor * ref_err)
-    bad = row_err > allowed
+    err = (o - r).abs()
+    bad = rep & fin & (err > allowed)
     if bool(bad.any()):
-        ratio = (row_err / allowed.clamp_min(1e-300))
-        w = int(torch.argmax(torch.where(bad, ratio, torch.zeros_like(ratio))))
-        col = int(torch.argmax(E[w]))
-        ob, rb = _rows(o)[w, col].item(), _rows(r)[w, col].item()
-        refs = " ".join(f"{label}={t[w, col].item():.8g}" for label, t in shown) or "(no reference)"
+        ratio = torch.where(bad, err / allowed.clamp_min(1e-300), torch.zeros_like(err))
+        i = tuple(int(t) for t in torch.unravel_index(torch.argmax(ratio), ratio.shape)) if ratio.dim() else ()
+        extra = ""
+        if context is not None:
+            try:
+                extra = " " + context(i)
+            except Exception as e:  # noqa: BLE001 - context is diagnostic only
+                extra = f" (context unavailable: {type(e).__name__})"
+        vac = int((~fin & rep).sum())
         raise HarnessFailure(
-            f"{what}: {int(bad.sum())}/{bad.numel()} rows exceed tolerance; worst row {w} col {col}: kernel={ob:.8g} "
-            f"oracle={rb:.8g} {refs} "
-            f"err={row_err[w].item():.3g} allowed={allowed[w].item():.3g} (x{ratio[w].item():.1f})", case)
+            f"{what}: {int(bad.sum())}/{bad.numel()} elements exceed the {_contract_name(c)} contract; worst at "
+            f"{list(i)}: kernel={o[i].item():.9g} exact={r[i].item():.9g} err={err[i].item():.3g} "
+            f"allowed={allowed[i].item():.3g} (x{ratio[i].item():.2f}){extra}"
+            + (f"; {vac} elements have no finite bound" if vac else ""), case)
+
+
+def _contract_name(c: Contract) -> str:
+    n = DTYPE_NAMES.get(c.compute, str(c.compute))
+    a = DTYPE_NAMES.get(c.accum, str(c.accum))
+    extra = f", dot inputs {c.dot_inputs}" if c.dot_inputs is not None else ""
+    extra += f", {len(c.decisions)} declared stores" if c.decisions else ""
+    return f"{n}-compute/{a}-accumulate{extra}"
 
 
 def check_case(spec: KernelSpec, case: Case, *, fn=None, check_determinism=True):
@@ -580,28 +596,36 @@ def check_case(spec: KernelSpec, case: Case, *, fn=None, check_determinism=True)
             return "rejected"
         raise HarnessFailure(f"kernel raised {type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}", case) from e
     torch.cuda.synchronize()
-    ref = run_impl(spec, case, "oracle")
-    try:
-        base = run_impl(spec, case, "baseline", grad_layout=case.grad_layout)
-    except Exception:  # noqa: BLE001 - eager PyTorch may not support the dtype; fall back to the ulp floor
-        base = None
-    if spec.compare is None and len(k1.outs) != len(ref.outs):  # a custom compare defines its own structure
-        raise HarnessFailure(f"kernel returned {len(k1.outs)} tensors, oracle {len(ref.outs)}", case)
+    kd = [o.dtype for o in k1.outs]
+    # every reference differentiates at the kernel's upstream gradients: same values (the "expanded" layout repeats
+    # row 0, so it changes them) rounded to the kernel's output dtypes
     if spec.compare is not None:
+        ref = run_impl(spec, case, "oracle", grad_layout=case.grad_layout, go_dtypes=kd)
+        try:
+            base = run_impl(spec, case, "baseline", grad_layout=case.grad_layout, go_dtypes=kd)
+        except Exception:  # noqa: BLE001 - eager PyTorch may not support the dtype
+            base = None
         spec.compare(k1, ref, base, case)
     else:
-        pert = run_impl(spec, case, "perturbed")
-        bn = f"eager-{case.dtype}"
+        ref = run_impl(spec, case, "bound", grad_layout=case.grad_layout, go_dtypes=kd)
+        if len(k1.outs) != len(ref.outs):
+            raise HarnessFailure(f"kernel returned {len(k1.outs)} tensors, oracle {len(ref.outs)}", case)
+        base_cache = []
 
-        def refs(get):
-            return [(bn, get(base) if base else None), ("perturbed-oracle", get(pert))]
+        def eager(get):
+            def ctx(i):  # diagnostic only: what plain eager PyTorch in the case dtype gets at the failing element
+                if not base_cache:
+                    base_cache.append(run_impl(spec, case, "baseline", grad_layout=case.grad_layout, go_dtypes=kd))
+                t = get(base_cache[0])
+                return f"(eager-{case.dtype}={t[i].item():.9g})" if t is not None and t.is_floating_point() else ""
+            return ctx
 
         for i, (o, r) in enumerate(zip(k1.outs, ref.outs)):
-            compare(spec, case, f"output[{i}]", o, r,
-                    refs(lambda x: x.outs[i] if i < len(x.outs) else None), CFG.fwd_factor)
+            compare(spec, case, f"output[{i}]", o, r, ref.out_bounds[i],
+                    eager(lambda x, i=i: x.outs[i] if i < len(x.outs) else None))
         for name in spec.grads:
-            compare(spec, case, f"grad[{name}]", k1.grads.get(name), ref.grads.get(name),
-                    refs(lambda x: x.grads.get(name)), CFG.bwd_factor)
+            compare(spec, case, f"grad[{name}]", k1.grads.get(name), ref.grads.get(name), ref.grad_bounds.get(name),
+                    eager(lambda x, name=name: x.grads.get(name)))
     if check_determinism and not spec.nondeterministic:
         poison_allocator()
         k2 = run_impl(spec, case, "kernel", fn=fn, grad_layout=case.grad_layout, poison=0x00)
@@ -829,69 +853,118 @@ def prop_autograd_compile(spec: KernelSpec):
 # ----------------------------------------------------------------------------------------------------------- training
 
 
-def train_parity(spec: KernelSpec, case: Case, steps: int | None = None):
-    """50-step AdamW over perturbations of the ``grads`` inputs; loss = mean((out - target)^2) over every output.
+def _trajectory(spec: KernelSpec, case: Case, impl: str, steps: int, *, out_dtypes=None, dither: int | None = None,
+                record=()):
+    """One 50-step AdamW run; loss = mean((out - target)^2) summed over every floating output.
 
-    The same initial point and targets are run through the kernel (target dtype), the fp64 oracle and the eager
-    baseline (target dtype). Kernel drift from the oracle must stay within ``drift_factor`` x baseline drift,
-    or within ``drift_floor_ulps`` ulps of the dtype.
-    """
-    steps = steps or CFG.drift_steps
-    traj = {}
-    for impl in ("oracle", "baseline", "kernel"):
-        m = materialize(spec, case)
-        base_inputs = m.inputs
-        ad = torch.float64 if impl == "oracle" else None
-        params, fixed = {}, {}
-        for k, v in base_inputs.items():
-            if k in spec.grads and isinstance(v, torch.Tensor):
-                params[k] = torch.zeros(v.shape, dtype=torch.float64 if impl == "oracle" else torch.float32,
-                                        device=v.device, requires_grad=True)
-            fixed[k] = _upcast(v) if impl == "oracle" else v
-        tg = torch.Generator(device="cuda").manual_seed(case.seed + 104729)
-        opt = torch.optim.AdamW(list(params.values()), lr=CFG.drift_lr, weight_decay=0.01)
-        call = spec.fn if impl == "kernel" else spec.ref_fn
-        losses, targets = [], None
-        for _ in range(steps):
-            kw = dict(fixed)
-            for k, p in params.items():
-                x0 = fixed[k]
-                kw[k] = (x0.to(p.dtype) + p).to(ad or x0.dtype)
-            outs = [o for o in _tensors(call(**kw)) if o.is_floating_point()]
+    impl 'kernel': the kernel on its own input dtypes, fp32 parameters. 'oracle': the reference in fp64. 'honest': a
+    contract-conforming eager implementation -- the reference with every floating input in the contract's compute dtype
+    (multiplied by 1 + U(-u, u), u its unit roundoff, when ``dither`` seeds it), its ``store`` points rounding, each
+    output rounded to the kernel's output dtype (``out_dtypes``), and, like the kernel, trained inputs rounded to their
+    input dtype each step and their gradients rounded to it too (autograd hands a bf16 input a bf16 gradient). ``record``: steps whose kernel call is
+    returned as (inputs, upstream grads, outputs, input grads) for a contract check."""
+    m = materialize(spec, case)
+    c = spec.contract_for(case)
+    wd = {"oracle": torch.float64, "honest": c.compute}.get(impl)
+    pdt = torch.float64 if impl == "oracle" else torch.float32
+    dg = torch.Generator(device="cuda").manual_seed(dither) if dither is not None else None
+    u = eb.unit_roundoff(c.compute)
+
+    def conv(v):
+        if isinstance(v, (tuple, list)):
+            return type(v)(conv(x) for x in v)
+        if not (isinstance(v, torch.Tensor) and v.is_floating_point()) or wd is None:
+            return v
+        x = v.detach().to(wd)
+        if dg is not None and x.numel():
+            x = x * (1 + (torch.rand(x.shape, generator=dg, device=x.device, dtype=torch.float64) * 2 - 1).to(wd) * u)
+        return x
+
+    in_dt = {k: v.dtype for k, v in m.inputs.items() if isinstance(v, torch.Tensor)}
+    fixed = {k: conv(v) for k, v in m.inputs.items()}
+    params = {k: torch.zeros(v.shape, dtype=pdt, device=v.device, requires_grad=True)
+              for k, v in m.inputs.items() if k in spec.grads and isinstance(v, torch.Tensor)}
+    tg = torch.Generator(device="cuda").manual_seed(case.seed + 104729)
+    opt = torch.optim.AdamW(list(params.values()), lr=CFG.drift_lr, weight_decay=0.01)
+    call = spec.fn if impl == "kernel" else spec.ref_fn
+    ldt = torch.float64 if impl == "oracle" else torch.float32
+    losses, targets, recs = [], None, {}
+    for step in range(steps):
+        kw = dict(fixed)
+        inps = {}
+        for k, p in params.items():
+            x0 = fixed[k]
+            x = (x0.to(p.dtype) + p.detach())
+            if impl == "honest":  # the kernel's trained input is rounded to its dtype every step
+                x = conv(x.to(in_dt[k]))
+            inps[k] = x.to(x0.dtype).requires_grad_(True)
+            kw[k] = inps[k]
+        with torch.enable_grad():
+            allo = _tensors(call(**kw))
+            if impl == "honest" and out_dtypes is not None:
+                allo = [store(o, od) if o.is_floating_point() and od.is_floating_point else o
+                        for o, od in zip(allo, out_dtypes)]
+            outs = [o for o in allo if o.is_floating_point()]
             if targets is None:
                 targets = [torch.randn(o.shape, generator=tg, device=o.device, dtype=torch.float32) for o in outs]
             # sum / max(1, n): an empty batch contributes 0 (``.mean()`` of nothing is NaN in the harness, not the kernel)
-            loss = sum(((o.to(ad or torch.float32) - t.to(ad or torch.float32)) ** 2).sum() / max(1, o.numel())
-                       for o, t in zip(outs, targets))
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            losses.append(float(loss.detach()))
-        traj[impl] = (torch.tensor(losses, dtype=torch.float64),
-                      {k: p.detach().double() for k, p in params.items()})
-    lo, po = traj["oracle"]
-    dt = DTYPES[case.dtype]
-    floor = CFG.drift_floor_ulps * eps_of(dt)
-    for impl in ("kernel",):
-        lk, pk = traj[impl]
-        lb, pb = traj["baseline"]
-        if not torch.isfinite(lk).all():
-            raise HarnessFailure(f"training loss became non-finite at step {int((~torch.isfinite(lk)).nonzero()[0])}",
-                                 case)
-        rel = lambda a: ((a - lo).abs() / lo.abs().clamp_min(1e-12)).max().item()  # noqa: E731
-        dk, db = rel(lk), rel(lb)
-        if dk > max(CFG.drift_factor * db, floor):
-            raise HarnessFailure(f"loss trajectory drift {dk:.3g} vs eager-{case.dtype} {db:.3g} "
-                                 f"(allowed {max(CFG.drift_factor * db, floor):.3g}); kernel losses "
-                                 f"{lk[[0, steps // 2, -1]].tolist()} oracle {lo[[0, steps // 2, -1]].tolist()}", case)
-        for k in po:
-            no = po[k].norm().item()
-            nk, nb = pk[k].norm().item(), pb[k].norm().item()
-            ek = abs(nk - no) / max(no, 1e-12)
-            eb = abs(nb - no) / max(no, 1e-12)
-            if ek > max(CFG.drift_factor * eb, floor):
-                raise HarnessFailure(f"final param norm of '{k}' drifts {ek:.3g} from fp64 (eager-{case.dtype}: "
-                                     f"{eb:.3g}); norms kernel={nk:.6g} oracle={no:.6g}", case)
+            loss = sum(((o.to(ldt) - t.to(ldt)) ** 2).sum() / max(1, o.numel()) for o, t in zip(outs, targets))
+            live = [o for o in outs if o.requires_grad]
+            gos = list(torch.autograd.grad(loss, live, retain_graph=True)) if live else []
+            gl = list(inps.values())
+            gin = torch.autograd.grad(live, gl, gos, allow_unused=True) if live and gl else [None] * len(gl)
+        if impl == "kernel" and step in record:
+            it = iter(g.detach().to(o.dtype) for o, g in zip(live, gos))
+            go_all = [next(it) if (o.is_floating_point() and o.requires_grad) else None for o in allo]
+            snap = {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in kw.items()}
+            recs[step] = (snap, go_all, [o.detach().clone() for o in allo],
+                          {k: (g.detach().clone() if g is not None else None) for k, g in zip(inps, gin)})
+        for (k, p), g in zip(params.items(), gin):
+            if g is not None and impl == "honest":
+                g = g.to(in_dt[k])
+            p.grad = g.detach().to(p.dtype) if g is not None else torch.zeros_like(p)
+        opt.step()
+        losses.append(float(loss.detach()))
+    out_dts = [o.dtype for o in allo] if steps else None
+    return (torch.tensor(losses, dtype=torch.float64), {k: p.detach().double() for k, p in params.items()},
+            recs, out_dts)
+
+
+def train_parity(spec: KernelSpec, case: Case, steps: int | None = None):
+    """Multi-step training property (module docstring, item 5)."""
+    steps = steps or CFG.drift_steps
+    c = spec.contract_for(case)
+    record = set(range(0, steps, CFG.drift_check_every)) | {steps - 1}
+    lk, pk, recs, out_dts = _trajectory(spec, case, "kernel", steps, record=record)
+    if not torch.isfinite(lk).all():
+        raise HarnessFailure(f"training loss became non-finite at step {int((~torch.isfinite(lk)).nonzero()[0])}", case)
+    # 1) every recorded kernel call honours the contract at the point the trajectory actually reached
+    for step in sorted(recs):
+        inputs, gos, kouts, kgrads = recs[step]
+        ref = run_impl(spec, case, "bound", inputs=inputs, grad_outputs=gos)
+        for i, (o, r) in enumerate(zip(kouts, ref.outs)):
+            compare(spec, case, f"training step {step}: output[{i}]", o, r, ref.out_bounds[i])
+        for name in spec.grads:
+            compare(spec, case, f"training step {step}: grad[{name}]", kgrads.get(name), ref.grads.get(name),
+                    ref.grad_bounds.get(name))
+    # 2) drift against the fp64 trajectory, relative to contract-conforming trajectories
+    lo, po, _, _ = _trajectory(spec, case, "oracle", steps)
+    honest = [_trajectory(spec, case, "honest", steps, out_dtypes=out_dts,
+                          dither=None if j == 0 else case.seed + 7 * j)[:2] for j in range(CFG.drift_ensemble)]
+    floor = CFG.drift_floor_ulps * torch.finfo(c.compute).eps
+    rel = lambda a: ((a - lo).abs() / lo.abs().clamp_min(1e-12)).max().item()  # noqa: E731
+    dk, dh = rel(lk), max(rel(lh) for lh, _ in honest)
+    if dk > max(CFG.drift_factor * dh, floor):
+        raise HarnessFailure(f"loss trajectory drift {dk:.3g} vs contract-conforming {dh:.3g} (allowed "
+                             f"{max(CFG.drift_factor * dh, floor):.3g}); kernel losses {lk[[0, steps // 2, -1]].tolist()} "
+                             f"oracle {lo[[0, steps // 2, -1]].tolist()}", case)
+    for k in po:
+        no = po[k].norm().item()
+        ek = abs(pk[k].norm().item() - no) / max(no, 1e-12)
+        eh = max(abs(ph[k].norm().item() - no) / max(no, 1e-12) for _, ph in honest)
+        if ek > max(CFG.drift_factor * eh, floor):
+            raise HarnessFailure(f"final param norm of '{k}' drifts {ek:.3g} from fp64 (contract-conforming: "
+                                 f"{eh:.3g}); norms kernel={pk[k].norm().item():.6g} oracle={no:.6g}", case)
 
 
 def prop_training(spec: KernelSpec):

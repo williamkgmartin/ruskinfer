@@ -1087,6 +1087,54 @@ def test_locked_layer_prefill_materialize_copies_whole_layer_pageable():
     # (The pinned layers' staged JIT path is covered by the mocked tests above.)
 
 
+def test_unpinned_layer_prefill_copies_only_routed_rows_and_unregisters_the_rest():
+    # mapped / locked layers prefill through the pageable copy; with the routing given, only the routed experts move, and
+    # in a one-pool cache the rows left stale stop counting as cached experts
+    cache, sources = _make_split_cache(num_layers=2, locked=(1,))
+    gate_up_cache, down_cache = (c for _, c in cache.banks)
+    gate_up_cache.fill_(7)
+    # what materialize_layer's one-pool kernel registers: slot e holds expert e of layer 1
+    E = cache.num_experts
+    cache.slot_for_id[1] = torch.arange(E, dtype=torch.int32)
+    cache.id_of_slot[:E] = torch.arange(E, 2 * E)
+    cache.set_prefill_rows(torch.tensor([[3, 1], [1, -1]]))
+    cache._pending_src_layer = 1
+    cache._pending_whole_layer = True
+    cache.copy_missing()
+
+    for e in (1, 3):
+        assert torch.equal(gate_up_cache[e], sources["gate_up"][1][e]) and torch.equal(down_cache[e], sources["down"][1][e])
+    # rows no route names are zeroed, not left stale: kernels may still read them (weight-0 routes, MMQ overreach)
+    assert (gate_up_cache[0] == 0).all() and (gate_up_cache[2] == 0).all() and (down_cache[0] == 0).all()
+    assert cache.slot_for_id[1].tolist() == [-1, 1, -1, 3]
+    assert cache.id_of_slot[:E].tolist() == [-1, E + 1, -1, E + 3]
+    # the next materialize without routing copies the whole layer again
+    cache._pending_src_layer = 1
+    cache._pending_whole_layer = True
+    cache.copy_missing()
+    assert torch.equal(gate_up_cache[:E], sources["gate_up"][1])
+
+
+def test_copy_unpinned_rows_reads_file_mapped_banks(tmp_path):
+    # a mapped bank (numpy memmap of a file) copies like any host tensor; willneed only advises
+    import numpy as np
+
+    from freetoken.moe.offload_cache import copy_unpinned_rows
+
+    data = np.random.default_rng(0).integers(0, 256, size=(6, 3, 4096), dtype=np.uint8)
+    path = tmp_path / "bank.bin"
+    data.tofile(path)
+    src = torch.from_numpy(np.memmap(path, dtype=np.uint8, mode="r", shape=data.shape))
+    dst = torch.zeros(6, 3, 4096, dtype=torch.uint8)
+    copy_unpinned_rows([(src, dst)], torch.tensor([0, 1, 4]))
+    assert torch.equal(dst[[0, 1, 4]], torch.from_numpy(data[[0, 1, 4]]))
+    assert (dst[[2, 3, 5]] == 0).all()
+    # skipped rows are zeroed even when they held data
+    dst.fill_(9)
+    copy_unpinned_rows([(src, dst)], torch.tensor([2]))
+    assert torch.equal(dst[2], torch.from_numpy(data[2])) and (dst[[0, 1, 3, 4, 5]] == 0).all()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_copy_plan_skips_locked_layers_and_keeps_fused_path():
     # _build_copy_plan must not resolve a device alias for a LOCKED layer; its descriptor row stays a 0 placeholder while the pinned layers keep the fused path

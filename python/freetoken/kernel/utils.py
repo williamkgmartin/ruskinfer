@@ -289,6 +289,12 @@ def make_cpp_args(*args: CPP_TEMPLATE_TYPE) -> CppArgList:
     return CppArgList(_convert(arg) for arg in args)
 
 
+def _cudart_link_flags() -> List[str]:
+    from freetoken.kernel._toolchain import cudart_link_flags
+
+    return cudart_link_flags()
+
+
 def load_aot(
     *args: str,
     cpp_files: List[str] | None = None,
@@ -333,7 +339,7 @@ def load_aot(
         arch_list_env = ROCM_ARCH_LIST_ENV
     else:
         cuda_cflags = _cuda_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = []
+        runtime_ldflags = _cudart_link_flags()
         arch_list_env = CUDA_ARCH_LIST_ENV
 
     with _pin_tvm_ffi_arch_ctx(arch_list, arch_list_env):
@@ -404,7 +410,7 @@ def load_jit(
         arch_list_env = ROCM_ARCH_LIST_ENV
     else:
         cuda_cflags = _cuda_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = []
+        runtime_ldflags = _cudart_link_flags()
         arch_list_env = CUDA_ARCH_LIST_ENV
 
     with _pin_tvm_ffi_arch_ctx(arch_list, arch_list_env):

@@ -8,6 +8,25 @@ import torch
 import triton
 import triton.language as tl
 from flashlib.kernels.slot_cache import lru_ensure
+from freetoken.utils.torch_utils import is_cuda_oom
+
+
+def _retry_triton_oom(fn, *args, **kwargs):
+    """Run a Triton kernel launch; on a CUDA driver/Triton OOM outside graph capture,
+    release PyTorch's caching-allocator reserve once and retry.
+
+    Triton's kernel loader/launcher allocates through the CUDA driver directly, bypassing
+    PyTorch's caching allocator. After a large prefill chunk, PyTorch may still hold
+    hundreds of MiB in reserved-but-free blocks while the driver sees near-zero free VRAM,
+    causing a spurious ``Triton Error [CUDA]: out of memory`` on a newly-specialized launch.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except RuntimeError as exc:
+        if not is_cuda_oom(exc) or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            raise
+        torch.cuda.empty_cache()
+        return fn(*args, **kwargs)
 
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
 # count). "recency" (default) fetches the experts most-recently active before this step
@@ -39,7 +58,8 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     downstream GEMM depends on.
     """
     id_of_slot, usage = cache.pool_state(layer_id)
-    lru_ensure(
+    _retry_triton_oom(
+        lru_ensure,
         expert_ids,
         cache.slot_for_id.view(-1),
         id_of_slot,
@@ -92,7 +112,9 @@ def ensure_experts_hybrid(
     weights = weights.contiguous()
     routes = HybridRoutes(expert_ids, torch.empty_like(weights), torch.empty_like(expert_ids))
     cap = cache.num_experts if fetch_cap is None else fetch_cap
-    _ensure_experts_hybrid_gpu(cache, layer_id, expert_ids, weights, routes, clamp, max_fetch, frac_q16, cap)
+    _retry_triton_oom(
+        _ensure_experts_hybrid_gpu, cache, layer_id, expert_ids, weights, routes, clamp, max_fetch, frac_q16, cap
+    )
     return routes
 
 
@@ -106,7 +128,8 @@ def prefill_hit_compact(cache, layer_id: int) -> None:
     current stream, no host sync. Safe against the concurrent buffer invalidation
     on the copy stream: that only rewrites entries already below the threshold."""
     num_experts = cache.num_experts
-    _prefill_hit_compact_kernel[(1,)](
+    _retry_triton_oom(
+        _prefill_hit_compact_kernel[(1,)],
         cache.slot_for_id[layer_id],
         cache._prefill_hit_dst,
         cache._prefill_hit_src,

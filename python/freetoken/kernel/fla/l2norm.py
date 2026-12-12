@@ -81,8 +81,8 @@ def l2norm_fwd(
         y = torch.empty_like(x)
     else:
         y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
     T, D = x.shape[0], x.shape[-1]
+    assert y.stride(-1) == 1 or D == 1  # a size-1 dim's stride is never used (empty (0, 1) gets stride (1, 0))
     # rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()

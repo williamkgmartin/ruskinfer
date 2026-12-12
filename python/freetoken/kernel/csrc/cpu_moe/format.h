@@ -1,6 +1,7 @@
 // The interface between the CPU MoE executor and one expert weight format.
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -127,6 +128,10 @@ class MoeFormat {
   virtual void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const = 0;
   // Round each router-weighted down output to bf16 before the sum over routes.
   virtual bool rounds_routes() const { return false; }
+  // Before pass 1, once per routed expert of the step: if the expert's rows live in a registered file mapping
+  // (--moe-mapped-experts), queue their reads and refresh their residency (mapped_lru.h), so every read of the step is
+  // in flight at once instead of one fault at a time.
+  virtual void prefetch(int /*layer*/, int /*e*/) const {}
 
  protected:
   const MoeParams& p;

@@ -120,17 +120,25 @@ def test_host_device_ptr_is_identity_under_uva():
     torch.cuda.init()
     if not _host_ptr_identity():
         pytest.skip("non-UVA platform: host_device_ptr rejects unregistered memory instead")
-    # Under UVA cudaHostGetDevicePointer degenerates to identity for any host pointer
-    # (no registration validation); rejection of pageable memory only exists on
-    # non-identity CUDA platforms (Windows/WDDM), where the translation is real.
+    # Under UVA, older drivers make cudaHostGetDevicePointer an identity for any host
+    # pointer (no registration validation); newer ones (r580+) reject pageable memory there
+    # too. device_ptr() never asks on identity platforms, so either answer is fine, but a
+    # refusal must not leave a pending CUDA error for the next launch check to report.
     # HIP validates registration even though registered/pinned memory uses the
     # identity address on Linux. Calling it with pageable memory also leaves a
     # sticky HIP error, so the pinned identity case above is the relevant check.
     if torch.version.hip is not None:
         return
+    import ctypes
+
     pageable = torch.empty(64, dtype=torch.uint8)
     ext = _load_pinned_extension()
-    assert ext.host_device_ptr(pageable.data_ptr()) == pageable.data_ptr()
+    try:
+        assert ext.host_device_ptr(pageable.data_ptr()) == pageable.data_ptr()
+    except RuntimeError as exc:
+        assert "cudaHostGetDevicePointer" in str(exc)
+    cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
+    assert cudart.cudaPeekAtLastError() == 0
 
 
 def test_host_bank_pin_registers_and_translates():

@@ -345,7 +345,14 @@ def test_block_forward_matches_reference(tmp_path, block, dtype, source, tol):
     for n, row, ctx in zip(lengths, rows, draft_contexts):
         window = torch.arange(max(0, n - WINDOW + 1), n, device=DEV)
         draft.store_context(ctx[window], window, torch.full((len(window),), row, device=DEV), dflash_ring)
-    assert torch.equal(draft.forward_block(bonus, starts, rows_t, dflash_ring), hidden)
+    restored = draft.forward_block(bonus, starts, rows_t, dflash_ring)
+    if dtype == torch.float32:
+        # the restore projects a different number of rows, and cuBLAS may pick another
+        # tf32 bmm algorithm for that M on some GPUs: equal up to tf32 rounding (a stale or
+        # missing slot moves the hidden by orders of magnitude more)
+        torch.testing.assert_close(restored, hidden, atol=1e-4, rtol=1e-4)
+    else:
+        assert torch.equal(restored, hidden)
 
 
 @pytest.mark.parametrize("source", ["safetensors", "gguf", "gguf-q8"])

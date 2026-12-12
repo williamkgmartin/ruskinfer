@@ -287,7 +287,44 @@ class PrefillManager:
     encoder_cache: EncoderCache | None = None
     keep_images_whole: bool = False
     token_headroom: int = 0
+    min_reqs: int = 1
+    min_tokens: int = 0
+    max_wait_ms: float = 200.0
     pending_list: List[PendingReq] = field(default_factory=list)
+
+    def hold_remaining_s(self, prefill_budget: int, now: float | None = None) -> float | None:
+        """Return remaining seconds to hold pending prefills so they batch together, or None
+        if prefill should run immediately.
+
+        Amortizes offloaded MoE expert-bank sweeps across multiple prompts: instead of
+        prefilling 1 sequence at a time as requests arrive (or as individual decodes finish),
+        holds until ``min_reqs`` sequences or ``min_tokens`` tokens are admittable together,
+        or ``max_wait_ms`` elapses since the oldest pending request was enqueued.
+        """
+        if not self.pending_list:
+            return None
+        if (self.min_reqs <= 1 and self.min_tokens <= 0) or self.max_wait_ms <= 0:
+            return None
+        if any(r.chunked_req is not None for r in self.pending_list):
+            return None
+        avail_slots = self.table_manager.available_size
+        if avail_slots <= 0:
+            return None
+        max_slots = getattr(self.table_manager, "_max_running_reqs", avail_slots)
+        admittable = min(len(self.pending_list), avail_slots)
+        if self.min_reqs > 1:
+            effective_min_reqs = min(self.min_reqs, max_slots)
+            if admittable >= effective_min_reqs:
+                return None
+        if self.min_tokens > 0:
+            effective_min_tokens = min(self.min_tokens, prefill_budget)
+            admittable_tokens = sum(r.input_len for r in self.pending_list[:admittable])
+            if admittable_tokens >= effective_min_tokens:
+                return None
+        now = time.perf_counter() if now is None else now
+        oldest = min(r.stats.enqueued_at for r in self.pending_list)
+        remaining = (self.max_wait_ms / 1000.0) - (now - oldest)
+        return remaining if remaining > 0.0 else None
 
     def add_one_req(self, req: UserMsg) -> None:
         stats = ReqStats(enqueued_at=time.perf_counter())
