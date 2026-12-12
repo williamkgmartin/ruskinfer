@@ -66,6 +66,7 @@ from freetoken.moe.cpu_executor import physical_core_cpus, resolve_threads_and_a
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
+GiB = float(1 << 30)  # every bandwidth here is GiB/s (the fetch splits use only ratios, so older GB/s profiles still read the same)
 
 # Formats the CPU MoE C++ kernel can compute AND this bench can build banks for; anything
 # else is offload-only here.
@@ -76,7 +77,7 @@ _BUILDABLE_FORMATS = frozenset({"bf16", "nvfp4", "fp8_block", "mxfp8", "mxfp4_tr
 _FORMAT_ALIASES = {"fp8": "fp8_block", "mxfp4": "mxfp4_triton"}
 _FORMAT_DISPLAY = {"fp8_block": "fp8", "mxfp4_triton": "mxfp4"}
 # Cap synthetic bank memory per (format) so big models stay feasible; bandwidth is
-# per-byte so a smaller expert count doesn't change the measured GB/s (as long as the
+# per-byte so a smaller expert count doesn't change the measured GiB/s (as long as the
 # working set still exceeds the LLC, which this budget guarantees).
 _SYNTH_BANK_BUDGET = 2 << 30
 
@@ -200,7 +201,7 @@ def measure_cpu_mem_bw(
     min_total_bytes: int = 2 << 30,
     per_core_bytes: int = 128 << 20,
 ) -> dict:
-    """Aggregate host RAM read bandwidth (GB/s) across the physical cores (STREAM read).
+    """Aggregate host RAM read bandwidth (GiB/s) across the physical cores (STREAM read).
 
     One worker per physical core (``resolve_threads_and_affinity``), each pinned,
     first-touching then streaming a private slice with a single-threaded reduction,
@@ -259,7 +260,7 @@ def measure_cpu_mem_bw(
         torch.set_num_threads(prev_threads)
 
     return {
-        "bw_gbs": (total_bytes * iters) / wall / 1e9,
+        "bw_gbs": (total_bytes * iters) / wall / GiB,
         "threads": n_threads,
         "buffer_bytes": total_bytes,
         "iters": iters,
@@ -267,7 +268,7 @@ def measure_cpu_mem_bw(
 
 
 def measure_pcie_bw(device: torch.device, nbytes: int = 256 << 20, iters: int = 30) -> dict:
-    """Linear pinned<->device copy bandwidth (GB/s) for H2D and D2H, via CUDA events."""
+    """Linear pinned<->device copy bandwidth (GiB/s) for H2D and D2H, via CUDA events."""
     n = max(1, nbytes // 2)  # bf16 elements
     moved = n * 2
     with torch.cuda.device(device):
@@ -285,7 +286,7 @@ def measure_pcie_bw(device: torch.device, nbytes: int = 256 << 20, iters: int = 
                 copy()
             end.record()
             end.synchronize()
-            return (moved * iters) / (start.elapsed_time(end) / 1e3) / 1e9
+            return (moved * iters) / (start.elapsed_time(end) / 1e3) / GiB
 
         h2d = _timed(lambda: dst.copy_(src, non_blocking=True))
         d2h = _timed(lambda: src.copy_(dst, non_blocking=True))
@@ -353,7 +354,7 @@ def _expert_bytes(fmt: str, H: int, I: int, opts: dict | None = None) -> int:
 
 def _synth_experts(E: int, expert_bytes: int) -> int:
     """Expert count for the synthetic banks: as many as fit the memory budget (bandwidth is
-    per-byte, so fewer experts don't change the GB/s), capped at the model's E. The budget
+    per-byte, so fewer experts don't change the GiB/s), capped at the model's E. The budget
     (2 GiB) far exceeds any LLC, so the working set stays DRAM-sized whenever E is large; for
     huge-expert models each expert already exceeds the LLC, so a handful still defeats it."""
     return min(E, max(1, _SYNTH_BANK_BUDGET // max(1, expert_bytes)))
@@ -490,7 +491,7 @@ def _build_gather_rig(fmt: str, wl: Workload, device: torch.device):
 
 
 def measure_pcie_gather_bw(fmt: str, wl: Workload, device: torch.device, iters: int = 20) -> dict:
-    """Real PCIe gather bandwidth (GB/s): pinned host banks -> GPU slot cache.
+    """Real PCIe gather bandwidth (GiB/s): pinned host banks -> GPU slot cache.
 
     Drives the production ``OffloadMoeCache.copy_missing`` (fused multi-bank
     ``fast_index_copy`` when 16-byte aligned, else per-bank), refilling a full layer
@@ -515,7 +516,7 @@ def measure_pcie_gather_bw(fmt: str, wl: Workload, device: torch.device, iters: 
     end.synchronize()
     ms = start.elapsed_time(end) / iters
     return {
-        "bw_gbs": total_bytes / (ms / 1e3) / 1e9,
+        "bw_gbs": total_bytes / (ms / 1e3) / GiB,
         "expert_bytes": eb,
         "synth_experts": E,
         "fused": bool(cache._copy_fused_ok),
@@ -562,7 +563,7 @@ def _cpu_moe_step_fns(ex, wl: Workload, E: int):
 
 
 def _time_cpu_moe(ex, wl: Workload, eb: int, E: int, iters: int) -> float:
-    """bs=1 CPU MoE decode bandwidth (GB/s) for a constructed executor, median-timed."""
+    """bs=1 CPU MoE decode bandwidth (GiB/s) for a constructed executor, median-timed."""
     set_ids, run = _cpu_moe_step_fns(ex, wl, E)
     warmup = 8
     for i in range(warmup):
@@ -575,12 +576,12 @@ def _time_cpu_moe(ex, wl: Workload, eb: int, E: int, iters: int) -> float:
         run()
         samples.append(time.perf_counter() - t0)
     ms = statistics.median(samples) * 1e3
-    return (wl.top_k * eb) / (ms / 1e3) / 1e9
+    return (wl.top_k * eb) / (ms / 1e3) / GiB
 
 
 def measure_cpu_moe_bw(fmt: str, wl: Workload, iters: int = 64, num_threads: int = 0,
                        isas: list[str] | None = None) -> dict:
-    """Real CPU MoE GEMV bandwidth (GB/s) at bs=1, reading experts from pinned host banks.
+    """Real CPU MoE GEMV bandwidth (GiB/s) at bs=1, reading experts from pinned host banks.
 
     ``bw_gbs``/``isa`` are ALWAYS the kernel's auto-picked (best supported) tier -- what
     production actually runs -- so the recommendation never depends on a restricted ``--isa``
@@ -612,7 +613,7 @@ def measure_cpu_moe_bw(fmt: str, wl: Workload, iters: int = 64, num_threads: int
 
 def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
                        num_threads: int = 0, seconds: float = 2.0) -> dict:
-    """Concurrent achieved bandwidths (GB/s): the CPU MoE GEMV and the PCIe gather running
+    """Concurrent achieved bandwidths (GiB/s): the CPU MoE GEMV and the PCIe gather running
     at the same time -- the contention regime hybrid decode's overlap actually lives in.
 
     The standalone numbers cannot predict this split. Assuming full DRAM contention (CPU
@@ -652,7 +653,7 @@ def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
             set_ids(8 + steps)
             run_step()
             steps += 1
-        cpu_out["gbs"] = steps * wl.top_k * eb / (time.perf_counter() - t0) / 1e9
+        cpu_out["gbs"] = steps * wl.top_k * eb / (time.perf_counter() - t0) / GiB
 
     worker = threading.Thread(target=cpu_side)
     worker.start()
@@ -663,7 +664,7 @@ def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
         cache.copy_missing()
         torch.cuda.synchronize(device)
         copies += 1
-    pcie_gbs = copies * gather_bytes / (time.perf_counter() - t0) / 1e9
+    pcie_gbs = copies * gather_bytes / (time.perf_counter() - t0) / GiB
     stop.set()
     worker.join()
     del ex
@@ -980,7 +981,7 @@ def run_benchbw(
 
 
 def _gbs(x) -> str:
-    return f"{x:>8.1f} GB/s" if isinstance(x, (int, float)) else f"{'n/a':>13}"
+    return f"{x:>8.1f} GiB/s" if isinstance(x, (int, float)) else f"{'n/a':>14}"
 
 
 def _print_kernels(kernels: dict, iw: int) -> None:
@@ -995,13 +996,13 @@ def _print_kernels(kernels: dict, iw: int) -> None:
               f"{ratio:>9}  {e['recommended']}")
         c_ov, p_ov = e.get("cpu_moe_overlap_gbs"), e.get("pcie_gather_overlap_gbs")
         if c_ov and p_ov:
-            print(f"       overlapped: CPU-MoE {c_ov:.1f} + PCIe {p_ov:.1f} GB/s "
+            print(f"       overlapped: CPU-MoE {c_ov:.1f} + PCIe {p_ov:.1f} GiB/s "
                   f"-> hybrid fetches {p_ov / (p_ov + c_ov):.1%} of misses")
         if e.get("isa_sweep"):
             tiers = sorted(e["isa_sweep"].items(), key=lambda kv: -kv[1])
             for i, (k, v) in enumerate(tiers):
                 label = "isa:" if i == 0 else "    "
-                print(f"       {label} {k.split('(')[0]:<{iw}}  {v:>7.1f} GB/s")
+                print(f"       {label} {k.split('(')[0]:<{iw}}  {v:>7.1f} GiB/s")
         if e.get("note"):
             print(f"           └─ {e['note']}")
 
@@ -1014,9 +1015,9 @@ def _print_report(r: dict) -> None:
     print(f"  host {r['host']}   gpu cuda:{r['gpu']['index']} ({r['gpu']['name']})   "
           f"cpu {cpu['model']} ({cpu['physical_cores']}c, {cpu['numa_nodes']} NUMA)")
     print(f"  ceilings: CPU STREAM read {c['cpu_stream_read_gbs']:.1f}  |  "
-          f"PCIe linear H2D {c['pcie_linear_h2d_gbs']:.1f}  D2H {c['pcie_linear_d2h_gbs']:.1f}  GB/s")
+          f"PCIe linear H2D {c['pcie_linear_h2d_gbs']:.1f}  D2H {c['pcie_linear_d2h_gbs']:.1f}  GiB/s")
     benched = [rows[key] for key in r["benched"]]
-    # one global ISA-name width so every sweep's GB/s lands in the same column
+    # one global ISA-name width so every sweep's GiB/s lands in the same column
     iw = max((len(k.split("(")[0]) for e in benched for k in (e.get("isa_sweep") or {})), default=0)
     for e in benched:
         label = _format_label(e["format"], tuple(sorted(e["options"].items())))
