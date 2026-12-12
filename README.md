@@ -44,6 +44,17 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 30 GiB incl. 11.5 GB PLE 
 
 *Desktop GPUs with 24–32+ GB VRAM automatically run with `--moe-strategy fused` (100% GPU-resident, zero PCIe expert streaming).*
 
+### Qwen3.8-Flash-Next on the same laptop (model 2.7× larger than RAM)
+
+`unsloth/Qwen3.8-Flash-Next-GGUF` (`UD-IQ3_XXS`, 83.6 GB on disk: 46.8 GiB of routed experts, 26.8 GiB PLE table) on the 8 GB RTX 4060 Laptop with 32 GB RAM, server capped at `MemoryMax=24G`. The experts are served zero-copy from the fused GGUF's mmap (`--moe-mapped-experts`, picked automatically when experts don't fit in RAM) through an expert-granular LRU, and the PLE table uses the disk backend. Cold start (shards dropped from the page cache), bs 1, gsm8k prompts, natural stop at ≤ 512 tokens:
+
+| Configuration | Decode | Median TPOT | Mean TTFT |
+|---|---:|---:|---:|
+| Page cache only, whole-layer prefill copies | 2.23 tok/s | 450 ms | 59.1 s |
+| **Default** (expert LRU + sparse prefill + dense pages dropped after load, 15.3 GiB budget) | **6.28 tok/s** | **161 ms** | **9.3 s** |
+
+This is about 12× slower than Qwen4-35B-A3B on the same machine: most of each token's experts come from NVMe. It answers correctly, but it is for checking a QFN adapter, not for interactive use on this hardware.
+
 ### Verified Performance (Google Colab L4 — 22.0 GiB VRAM, 53.0 GiB RAM, 12 vCPUs, Ada `sm_89` 72W)
 
 End-to-end LoRA serving benchmarks with Ruskin-trained GGUF adapters (`128` output tokens, OpenAI `"model": "base"` vs `"model": "<adapter>"` routing):
