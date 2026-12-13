@@ -1,6 +1,6 @@
-# Contributing to ruskinfer
+# Contributing to RuskInfer
 
-Thank you for contributing to **ruskinfer** (a low-VRAM MoE + GGUF LoRA fork of FreeToken paired with [ruskin](https://github.com/williamkgmartin/ruskin)).
+Thank you for contributing to **RuskInfer** (`ruskinfer`), a low-VRAM MoE + GGUF LoRA fork of FreeToken paired with [Ruskin](https://github.com/williamkgmartin/ruskin).
 
 ## Development Setup
 

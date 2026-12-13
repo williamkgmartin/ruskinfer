@@ -1,215 +1,56 @@
-# Supported models
+# Supported Models
 
-`ruskinfer` inherits full base-model serving support for all architectures from upstream [FreeToken](https://github.com/FlashML-org/FreeToken) (HF safetensors checkpoints and llama.cpp [GGUF](#gguf) files), and adds native `ruskin` GGUF LoRA adapter serving (dense + routed-expert adapters) for the architectures marked below. See [docs/LORA.md](LORA.md) for supported adapter modules per architecture.
+**RuskInfer** (`ruskinfer`) inherits base-model serving for all architectures from upstream [FreeToken](https://github.com/FlashML-org/FreeToken) (Hugging Face checkpoints and `llama.cpp` GGUF files) and adds native **Ruskin GGUF LoRA** serving (dense and routed-expert adapters) for the GGUF architectures listed below. Ruskin GGUF LoRA adapters apply to **GGUF** base checkpoints; see [docs/LORA.md](LORA.md) for adapted modules per architecture.
 
-| Model | `ruskin` LoRA Support | HF checkpoints |
+---
+
+## GGUF Architectures (Recommended for Ruskin LoRA)
+
+Pass a local `.gguf` file to `ruskin-serve` (for a split GGUF, pass the first shard `*-00001-of-0000N.gguf` with the remaining shards beside it):
+
+| GGUF Architecture | Models | Ruskin GGUF LoRA Support |
 |---|---|---|
-| Qwen4 MoE (text) | **Yes** (dense + PLE + shared + routed experts, GGUF) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) |
-| Inkling 2 Mini | **Yes** (dense + routed experts, GGUF) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) |
-| Qwen3.6 / Qwen3.5 MoE | **Yes** (dense + shared + routed experts, GGUF) | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8)), [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4), [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8)) |
-| Qwen3-MoE | **Yes** (dense + routed experts, GGUF) | [Qwen/Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B) |
-| Qwen3.8-Flash-Next | Base only (upstream FreeToken) | [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8), [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4), [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) |
-| Qwen3.8 / Qwen3.6 dense | Base only (upstream FreeToken) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)), [RadixArk/Qwen3.8-27B-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4), [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-27B-FP8)), [nvidia/Qwen3.6-27B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-27B-NVFP4) |
-| Qwen3-VL | Base only (upstream FreeToken) | [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct), [Qwen/Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct) |
-| DeepSeek-V4.1-Flash | Base only (upstream FreeToken) | [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) |
-| DeepSeek-V4 | Base only (upstream FreeToken) | [deepseek-ai/DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731), [deepseek-ai/DeepSeek-V4-Flash-Vision-Exp](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp) |
-| GLM-5.3-Flash | Base only (upstream FreeToken) | [RedHatAI/GLM-5.3-Flash-NVFP4](https://huggingface.co/RedHatAI/GLM-5.3-Flash-NVFP4) |
-| GLM-5.2 | Base only (upstream FreeToken) | [nvidia/GLM-5.2-NVFP4](https://huggingface.co/nvidia/GLM-5.2-NVFP4) |
-| GLM-4.7 | Base only (upstream FreeToken) | [nvidia/GLM-4.7-NVFP4](https://huggingface.co/nvidia/GLM-4.7-NVFP4) |
-| gpt-oss | Base only (upstream FreeToken) | [openai/gpt-oss-120b](https://huggingface.co/openai/gpt-oss-120b), [openai/gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b) |
-| Gemma-4 | Base only (upstream FreeToken) | [google/gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B-it), [google/gemma-4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it), [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it), [nvidia/Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4), [google/gemma-4-12B-it](https://huggingface.co/google/gemma-4-12B-it), [nvidia/Gemma-4-31B-IT-NVFP4](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) .. |
-| MiniMax-M2.5 | Base only (upstream FreeToken) | [nvidia/MiniMax-M2.5-NVFP4](https://huggingface.co/nvidia/MiniMax-M2.5-NVFP4) |
-| MiniMax-M3 | Base only (upstream FreeToken) | [nvidia/MiniMax-M3-NVFP4](https://huggingface.co/nvidia/MiniMax-M3-NVFP4) |
-| Muse-Glimmer | Base only (upstream FreeToken) | [meta-models/Muse-Glimmer-30B](https://huggingface.co/meta-models/Muse-Glimmer-30B), [RedHatAI/Muse-Glimmer-30B-NVFP4](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-NVFP4) |
-| Flint | Base only (upstream FreeToken) | [FutureMLS-Lab/flint-nvfp4-coldgptq](https://huggingface.co/FutureMLS-Lab/flint-nvfp4-coldgptq), [RecursiveSI/flint-nvfp4-gguf](https://huggingface.co/RecursiveSI/flint-nvfp4-gguf) |
-| Ripple-65B Preview | Base only (upstream FreeToken) | [ricursiveAI/Ripple-65B-Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview), [ricursiveAI/Ripple-65B-Preview-NVFP4](https://huggingface.co/ricursiveAI/Ripple-65B-Preview-NVFP4), [AtomicChat/Ripple-65B-Preview-GGUF](https://huggingface.co/AtomicChat/Ripple-65B-Preview-GGUF) |
-
-### GGUF
-
-`ruskin-serve` (or `--model` in `python -m freetoken.server.launch`) takes a local `.gguf` file; for a split GGUF, pass its first file (`*-00001-of-0000N.gguf`) with the others beside it.
-These llama.cpp architectures (`general.architecture`) are served:
-
-| GGUF architecture | Models | `ruskin` LoRA Support |
-|---|---|---|
-| `qwen4exp` | Qwen4-35B-A3B, Qwen3.8-Flash-Next | **Yes** |
-| `inkling2_loop` | Inkling 2 Mini | **Yes** |
-| `qwen35moe`, `qwen35` | Qwen3.5 / Qwen3.6 MoE and dense, Qwen3.8 dense | **Yes** (MoE / GDN) |
-| `qwen3moe`, `qwen3` | Qwen3 MoE and dense | **Yes** (MoE) |
+| `qwen4exp` | Qwen4-35B-A3B, Qwen3.8-Flash-Next | **Yes** (dense + PLE + shared + routed experts) |
+| `inkling2_loop` | Inkling 2 Mini | **Yes** (attention + routed experts) |
+| `qwen35moe` | Qwen3.5 / Qwen3.6 MoE (35B, 122B, 397B) | **Yes** (GatedDeltaNet + attention + shared + routed experts) |
+| `qwen3next` | Qwen3-Next-80B-A3B | **Yes** (GatedDeltaNet + attention + shared + routed experts) |
+| `qwen3moe` | Qwen3-30B-A3B | **Yes** (attention + routed experts) |
+| `qwen35`, `qwen3` | Qwen3.5 / 3.6 / 3.8 / 3 dense | Base only |
 | `qwen3vlmoe`, `qwen3vl` | Qwen3-VL | Base only |
-| `qwen2` | Qwen2, Qwen2.5 | Base only |
-| `llama` | Llama, Mistral | Base only |
+| `qwen2`, `llama` | Qwen2 / 2.5, Llama, Mistral | Base only |
 | `gemma4` | Gemma-4 | Base only |
-| `glm4moe` | GLM-4.5, GLM-4.6, GLM-4.7 | Base only |
-| `glm5-next` | GLM-5.3-Flash | Base only |
-| `deepseek4` | DeepSeek-V4 Flash and Pro | Base only |
+| `glm4moe`, `glm5-next` | GLM-4.5 / 4.6 / 4.7, GLM-5.3-Flash | Base only |
+| `deepseek4`, `deepseek41` | DeepSeek-V4 / V4.1 Flash and Pro | Base only |
 | `minimax-m2`, `minimax-m3` | MiniMax-M2, MiniMax-M3 | Base only |
-| `muse-glimmer` | Muse-Glimmer | Base only |
-| `gpt-oss` | gpt-oss | Base only |
-| `flint` | Flint | Base only |
-| `ricursive` | Ripple-65B Preview | Base only |
+| `muse-glimmer`, `gpt-oss`, `flint`, `ricursive` | Muse-Glimmer, gpt-oss, Flint, Ripple-65B | Base only |
 
-### Image input
-
-These families accept image input by default; pass `--text-model-only` to skip the vision encoder. The flags are described in the
-[CLI reference](cli.md#image-input); each family reads them in its own units.
-
-| Family | Image tokens | `--image-min-tokens` / `--image-max-tokens` | `--mm-processor-kwargs` example |
-| --- | --- | --- | --- |
-| DeepSeek-V4.1-Flash (ViT tower, streamed under `--mm-encoder-weights host`) | one feature per 42x42 pixels, plus a learned row break per row and two delimiters; checkpoint cap 1024 total span tokens | maximum caps the entire span; minimum maps to a pixel-area floor before the cap; checkpoint minimum area is 544x544 | `{"max_image_tokens": 512, "min_pixels": 295936}` |
-| Qwen3.6 (both variants, every listed weight format), Qwen3.8-Flash-Next, Qwen3-VL | one token per 32x32 pixels of the resized image, dynamic resolution | pixel areas in `size.shortest_edge` / `longest_edge`; checkpoint defaults 64 to 16384 tokens | `{"size": {"longest_edge": 1048576}}` |
-| Gemma-4 26B-A4B, 31B (`gemma4`: ViT tower, streamed under `--mm-encoder-weights host`) | one of the soft-token budgets 70 / 140 / 280 / 560 / 1120, every image scaled to its budget as far as the aspect ratio allows | the maximum picks the largest budget within it, below 70 is refused at start-up; the minimum has no effect | `{"max_soft_tokens": 1120}` |
-| Gemma-4 12B (`gemma4_unified`: linear patch embedder, resident under either placement) | same budgets, one 48x48 super-patch per soft token | same as the tower releases | same |
-| GLM-5.3-Flash (`glm5_next`: ViT tower, streamed under `--mm-encoder-weights host`) | one token per 28x28 pixels of the resized image, dynamic resolution on a canvas zero-padded to a 28-multiple | token counts, passed through as the processor's `min_image_tokens` / `max_image_tokens`; checkpoint defaults 16 to 8000 tokens | `{"max_image_tokens": 2048}` |
-| Muse-Glimmer-30B (windowed ViT tower, streamed under `--mm-encoder-weights host`) | one token per 28x28 pixels of the resized image, aspect ratio kept under a token cap; checkpoint default 4096 tokens | the maximum is the cap (`max_image_tokens`); the minimum has no effect | `{"max_image_tokens": 1024}` |
-| MiniMax-M3 (`minimax_m3`: CLIP-style ViT tower, streamed under `--mm-encoder-weights host`) | one token per 28x28 pixels of the resized image, dynamic resolution | pixel areas in `size.shortest_edge` / `longest_edge`; checkpoint defaults 4 to 576 tokens | `{"size": {"longest_edge": 1048576}}` |
-| Inkling 2 Mini (`inkling2_loop`: ViT tower, streamed under `--mm-encoder-weights host`) | no resize: one token per 40x40-pixel cell of the image padded at the bottom and right to whole cells, no checkpoint cap | the maximum downscales (aspect kept) an image that needs more cells; the minimum has no effect | not read |
-| DeepSeek-V4-Flash-Vision (`deepseek_v4`: native-resolution ViT tower, streamed under `--mm-encoder-weights host`) | one token per 3x3 grid of 14x14 patches, against a per-image cap; the block carries sentinel tokens and lead pads that align it to a 4-token compression stride, so its length depends on where it lands in the prompt | the maximum is a cap on the block (`vision_max_n_token`, checkpoint default 384) and lowers it, the minimum is read as the checkpoint's upscale floor and has no effect | not read |
-
-A GGUF model takes image input from a separate llama.cpp mmproj file, found in the model file's own folder or passed with `--mmproj` (see the
-[CLI reference](cli.md#image-input)). A GGUF file that carries the vision tensors itself (the Ollama layout) serves text only. The tower runs in bf16
-whatever the mmproj stores; a quantized mmproj is dequantized at load and keeps its quantization error. Image tokens and budgets are those of the
-family's row above.
+---
 
 ## MoE strategies
 
-`ruskinfer serve <model> --moe-strategy {auto,fused,offload,cpu,hybrid}` (`--moe-backend` is the deprecated old spelling):
+`ruskin-serve` (`ruskinfer serve`) runs a hardware planner automatically:
+- **`fused`**: Experts stay resident on GPU when VRAM holds the model (for example, Inkling 2 Mini on 22+ GiB GPUs, or Qwen4-35B on 24–32+ GiB GPUs).
+- **`hybrid`**: Splits expert misses across PCIe DMA and CPU compute simultaneously. Run `ruskinfer bench bw --model <checkpoint>` once per machine and model to calibrate the split.
+- **`offload`**: Experts reside in host RAM with an LRU cache on GPU; misses stream over PCIe. Selected automatically when serving routed-expert LoRA adapters (`_exps`) on non-resident GPUs.
+- **Mapped LRU (`--moe-mapped-experts`)**: Selected automatically when routed experts exceed host RAM (such as 77.9 GiB Qwen3.8-Flash-Next on 32 GB RAM), streaming experts zero-copy from the GGUF mmap.
 
-- **fused** — experts resident on GPU (needs the VRAM). Serves every expert
-  format except DeepSeek-V4's.
-- **offload** — experts live in host RAM, an LRU cache of expert slots on GPU;
-  misses stream over PCIe.
-- **cpu** — misses are computed on the CPU instead of fetched.
-- **hybrid** — per step, fetches some misses over PCIe and computes the rest on
-  CPU, overlapped. Run `ruskinfer bench bw --model <checkpoint>` once per machine and
-  model to calibrate the split.
-- **auto** — dense models always resolve to `fused`; MoE models resolve to
-  `offload`. Unified-memory GPUs differ, see below.
+When overriding manually via `--moe-strategy {auto,fused,offload,cpu,hybrid}`, low-level `auto` resolves dense models to `fused` and MoE models to `offload`.
 
 ### Unified-memory GPUs (GB10 / DGX Spark)
-
-The GPU and the CPU share one DRAM, so offload only copies experts between two
-names for the same memory. On these GPUs `auto` resolves every MoE model to
-`fused`: the default is the resident path only. DeepSeek-V4 experts
-have no resident path and stay on `offload`. Offload-only flags
-(`--moe-cpu-layers`, `--moe-cache-size` / `-rate` / `-auto`,
-`--moe-prefill-hit-d2d`, `--disable-moe-prefill-overlap`) are ignored with a
-warning; pass `--moe-strategy offload` to use them.
+On unified-memory hosts where GPU and CPU share DRAM, low-level `auto` resolves MoE models to `fused` (except DeepSeek-V4, which stays on `offload`).
 
 ### Hosts that cap pinned memory (WSL)
+WSL2 caps CUDA pinned memory near half of system RAM. With `--moe-cpu-layers auto`, RuskInfer loads expert banks and pins layers from the middle out until CUDA refuses a pin, keeping remaining layers OS-locked and staging misses into a small pinned buffer. Override via `FREETOKEN_PIN_BUDGET_GB` if needed.
 
-WSL caps CUDA pinned memory near half of RAM, so the expert banks of a large
-model may not all pin. With `--moe-cpu-layers auto`, FreeToken loads the banks
-first, then pins them layer by layer from the middle out until CUDA refuses one;
-the remaining head and tail layers are OS-locked instead (resident, but with no
-device address). After a refusal under WDDM (WSL and native Windows) it
-unpins about 3 GiB more (`FREETOKEN_PIN_PROBE_MARGIN_GB`).
-The probe runs only where pinning is known to be capped (WDDM, or
-`FREETOKEN_SIMULATE_PIN_CAP_GB` for testing). FTW checkpoints, dummy weights
-and models the CPU executor cannot serve take the size estimate instead, as
-does `FREETOKEN_PIN_BUDGET_GB`, which fixes the budget: the locked layers are
-then picked from a size estimate before the load, and a refused pin stops the
-boot.
+### NVLink-C2C Hosts (GH200 / GB200)
+On ~450 GB/s coherent host links, set `FREETOKEN_H2D_BLOCKS_PER_BANK=32` with `--moe-strategy offload` and re-run `ruskinfer bench bw` to saturate the gather bandwidth.
 
-Under `hybrid`, a locked layer keeps GPU slots of its own pools. Each decode
-step it fetches a share of its misses (`--moe-locked-fetch`, by default from the `ruskinfer bench bw` profile): CPU threads
-copy the experts into a small pinned staging buffer
-(`--moe-locked-max-fetch` rows per bank) and the GPU copies them into the
-slots. The CPU computes the remaining misses, as on any hybrid layer. Under
-`offload`, locked layers decode on the CPU.
+---
 
-### NVLink-C2C hosts (GH200 / GB200)
+## Model-Specific Serving Notes
 
-The host link is ~450 GB/s per direction instead of PCIe's ~32-64 GB/s. The
-offload expert gather reads host memory zero-copy and is latency-bound, so it
-needs a wider grid to keep enough loads in flight. Set
-`FREETOKEN_H2D_BLOCKS_PER_BANK`:
-```
-    FREETOKEN_H2D_BLOCKS_PER_BANK=32 ruskinfer serve <model> --moe-strategy offload
-```
-On GH200 this raises the gather from ~220 to ~410 GB/s (`PCIe-gather` in
-`ruskinfer bench bw`), matching the DMA ceiling. Run `ruskinfer bench bw` with the variable
-set so the hybrid split is calibrated against the faster gather. Leave it
-unset on PCIe GPUs: wider grids add no bandwidth there.
-
-## Notes
-
-- A checkpoint that fails to load: from a source checkout, run `PYTHONPATH=python python scripts/checkpoint_diagnose/diagnose.py <checkpoint dir or HF repo id>`. It reads the headers, not the weights, says whether FreeToken or the checkpoint is at fault, and for a local checkpoint gives the commands that fix a non-standard one; see [its README](../scripts/checkpoint_diagnose/README.md). GGUF files are checked with [scripts/gguf_check](../scripts/gguf_check/README.md).
-- `ruskinfer checkpoint` conversion is optional — it pre-converts a checkpoint into
-  FreeToken's fast-load format, and `ruskinfer serve` auto-detects the result.
-- An FTW converted by an older build with `--moe-backend fused` or `triton` keeps
-  its experts as dense weights and no longer loads; reconvert it with `ruskinfer checkpoint`.
-- FTW files converted by builds before the quantization refactor may fail to load;
-  see [scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py) for the repair tool.
-- Muse-Glimmer keeps the attention gate as its own linear next to `qkv_proj`; an FTW converted
-  when the gate was fused into `qkvg_proj` no longer loads, reconvert it with `ruskinfer checkpoint`.
-- GLM-4.7 (`nvidia/GLM-4.7-NVFP4`) serves its attention and input embedding in bf16, as the checkpoint stores
-  them. `--online-quant df11` compresses them losslessly at load, about 8 GiB less VRAM, at the cost of decoding
-  them on every step; builds before the flag always did this. An FTW of GLM-4.7 converted by such a build stores
-  those weights as DF11 and no longer loads; reconvert it with `ruskinfer checkpoint`.
-- NVFP4 global scales are kept in fp32. An NVFP4 FTW that stores them as fp16 (converted by an
-  older build) is refused at load; reconvert it with `ruskinfer checkpoint`.
-- Qwen3.5 / Qwen3.6 / Qwen3.8-27B load their zero-centred norm weights as stored and add the 1 in
-  fp32 at runtime. An FTW of these models converted by an older build stores the norms with the 1
-  already added: it loads without an error but gives wrong output; reconvert it with `ruskinfer checkpoint`.
-- An FTW converted before its family served images holds no vision encoder: `ruskinfer serve`
-  refuses it unless started with `--text-model-only` (or `--mm-disable vision`); reconvert it
-  with `ruskinfer checkpoint`, or add the encoder in place with [scripts/ftw_hotfix.py](../scripts/ftw_hotfix.py).
-- DeepSeek-V4 checkpoints must keep the `inference/config.json` subdir — the
-  authoritative model args are read from there.
-- A DeepSeek-V4 GGUF takes image input from the Vision-Exp text file paired with its
-  `deepseek4v` mmproj; the text-only 0731 release has no image token and refuses the
-  mmproj. ggml-org's Vision-Exp text GGUF ships a chat template that renders no image
-  placeholder; serve unsloth's release for image requests.
-- A DeepSeek-V4.1 GGUF (llama.cpp's `deepseek41` layout, such as
-  [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF))
-  serves text; its `deepseek41v` mmproj and DSpark draft are not read. The Engram tables
-  stream from the file's `per_layer_token_embd` tensor, so keep that file on a fast NVMe.
-  A build that ships the tables as a separate shard needs it linked next to the others under
-  its shard name, as llama.cpp does. A file converted for an earlier llama.cpp branch has
-  no `ple.layers` key and is refused, and so are unsloth's UD-Q3_K_XL, UD-Q4_K_XL and UD-Q8_K_XL,
-  whose MXFP8 tables only unsloth's llama.cpp PR reads. `ruskinfer checkpoint` does not convert these
-  GGUFs: serve the `.gguf`.
-- DeepSeek-V4.1-Flash serves text and images from the HF checkpoint as shipped (fp8 block-32
-  dense weights, fp4 experts on the offload cache, 890 B/token global KV in packed
-  fp4/fp8 pools). Its two 98 GiB Engram tables stream from the checkpoint shards on
-  demand (keep them on a fast NVMe; the 6 GiB of table scales stay in host RAM), using
-  bounded pinned staging buffers; an FTW conversion copies the shards that hold them next
-  to the checkpoint.
-  SWA bounded replay (DeepSeek_V41_Tech_Report.pdf, shipped in the checkpoint, §3.2.2): a replayed
-  segment recomputes only the SWA KV of its last `n_win` tokens and truncates each query's window to
-  the segment. *Encoder* replay rebuilds the encoder SWA KV behind a prefix hit from the global KV
-  alone (approximate; the report's fallback when the SWA KV of a hit has been evicted). *Decoder*
-  replay runs the decoder layers on each prompt's last `n_win` tokens only; their SWA KV is never
-  prefix-cached and post-training simulated it. FreeToken keeps encoder SWA KV in the radix cache (no
-  encoder replay); `--swa-decoder-replay bounded` (default) is the report's decoder replay, with a
-  prefix hit stopping at least `n_win` tokens before the prompt end so those tokens are prefilled;
-  `exact` runs the decoder on every prompt token (reference numerics).
-  Bounded output differs from exact by construction and does not depend on the prefill chunk size.
-  Under expert offload the prefill time is bounded by streaming each layer's experts, so decoder
-  replay saves decoder-layer compute, not prefill time.
-  Run `ruskinfer bench bw --model <checkpoint>` to measure local PCIe and CPU bandwidth before
-  choosing a MoE strategy; `--moe-strategy hybrid` splits expert misses using those
-  measurements. With `--moe-cache-auto`, `--kv-reserve-tokens` sets the token capacity reserved
-  before the expert cache is allocated, subject to the attention pool's structural minimum; size it
-  for the intended context and concurrency. `--max-extend-length` controls the prefill chunk size
-  and its workspace. Image input uses the shared multimodal processor and encoder cache, including
-  chunked prefill and prefix replay; `--text-model-only` skips the vision weights. DSpark
-  speculative decoding is not served.
-  `reasoning_effort` takes `low`, `high` or `max`; the 1-100 integer budget goes through the
-  template kwargs with thinking on, `"chat_template_kwargs": {"enable_thinking": true,
-  "reasoning_effort": 37}`, and the checkpoint's encoder validates it. Runtime window-cache
-  controls use 128-token pages.
-- Inkling 2 Mini runs its middle 12 decoder layers three times per token (48 KV layers, 40 of them
-  with a 1024-token window). The SWA radix cache keeps its short-convolution inputs as a second,
-  3-token window, so a prompt resumes within the last 16 tokens of an earlier prompt, at the end of
-  a finished request, or at a tool-call anchor (`--enable-special-token-ckpt`); each such point holds
-  1040 window tokens and 19 convolution rows (174 MiB). The model takes about 18 GiB resident: pass
-  `--moe-strategy fused` when the GPU holds that, since under `offload` every prefill streams the
-  experts of all 48 layer visits over PCIe, and the context stays at `--kv-reserve-tokens` (8K) until
-  every expert is cached. `reasoning_effort` takes `none` to `max` (default `high`); `none` does not
-  fully disable reasoning. `--kv-cache-dtype fp8_per_token_head` or `int8_per_token_head` holds
-  1.9x the tokens of bf16 in the same budget, same GSM8K accuracy; on an RTX PRO 6000, decode is
-  +15% at 128K and prefill -2% at 32K, -8% to -12% at 128K. `--tp` > 1 and speculative decoding are
-  refused at startup.
-- Qwen3.8-Flash-Next's PLE n-gram table is 47.7 GiB (FP8) in the HF checkpoints, which keep it pinned in host RAM. The `UD-IQ3_XXS` GGUF stores it in 26.8 GiB and serves it from disk when it doesn't fit in RAM; routed experts that don't fit are served from the GGUF mmap (`--moe-mapped-experts`). See the README for laptop numbers.
-- Gemma-4 serves MTP speculative decoding from an assistant sidecar: unsloth's GGUF repos ship `mtp-*.gguf` files for it; upstream's `google/gemma-4-*-it-assistant` HF release must first go through llama.cpp's `convert_hf_to_gguf.py`, then pass the resulting GGUF with `--spec-draft-model`, see [CLI reference](cli.md#speculative-decoding).
+- **Qwen4-35B-A3B (`qwen4exp`)**: Supports native `blk.40` Multi-Token Prediction (MTP) speculative decoding and a 2-way hot-row RAM cache for the 10.7 GiB per-layer embedding (PLE) table. On 22 GiB GPUs (Colab L4), `ruskin-serve` selects `hybrid`; on 24–32+ GiB GPUs, it selects `fused`.
+- **Qwen3.8-Flash-Next (`qwen4exp`)**: The `UD-IQ3_XXS` GGUF stores a 26.8 GiB PLE table (streamed from disk when RAM is constrained) and 46.8 GiB of routed experts (served via `--moe-mapped-experts` when experts exceed host RAM).
+- **Inkling 2 Mini (`inkling2_loop`)**: Runs 12 middle decoder layers three times per token (48 logical KV layers, 40 with a 1024-token sliding window). `ruskin-serve` selects `fused` automatically on 22+ GiB GPUs (about 18 GiB resident) and enables `--kv-cache-dtype int8_per_token_head` under `--preset fast` on ≤ 12 GiB GPUs (`fp8_per_token_head` / `int8_per_token_head` store 1.9× the tokens of BF16). Tensor parallelism (`--tp > 1`) and speculative decoding are disabled for this architecture.
+- **Multimodal GGUF input**: Supported vision families accept image input via a separate `llama.cpp` `mmproj-*.gguf` file placed beside the model or passed with `--mmproj` (pass `--text-model-only` to skip the vision encoder).
+- **Upstream Hugging Face checkpoints**: RuskInfer also inherits FreeToken's direct HF safetensors / FP8 / NVFP4 serving support (Qwen3.5/3.6/3.8, Qwen4, Inkling 2 Mini, DeepSeek-V4/V4.1, GLM-4.7/5.2/5.3, Gemma-4, gpt-oss, MiniMax-M2.5/M3, Muse-Glimmer, Flint, Ripple-65B) and optional `ruskinfer checkpoint` pre-conversion; run `scripts/checkpoint_diagnose/diagnose.py` or `scripts/gguf_check/` to inspect unfamiliar checkpoints.
