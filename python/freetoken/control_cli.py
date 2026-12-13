@@ -309,8 +309,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog)
     parser.add_argument(
         "--base-url",
+        "--server",
+        dest="base_url",
         default=DEFAULT_BASE_URL,
-        help=f"FreeToken server URL (default: {DEFAULT_BASE_URL})",
+        help=f"RuskInfer server URL (default: {DEFAULT_BASE_URL})",
     )
     parser.add_argument(
         "--api-key",

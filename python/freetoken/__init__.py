@@ -1,4 +1,10 @@
-"""FreeToken inference runtime."""
+"""RuskInfer (FreeToken) inference runtime."""
+
+import os
+import warnings
+
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+warnings.filterwarnings("ignore", message=".*deprecated.*", module=r"flashinfer\..*")
 
 from freetoken.version import __version__
 

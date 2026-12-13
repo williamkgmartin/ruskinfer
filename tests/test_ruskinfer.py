@@ -732,3 +732,26 @@ def test_ruskin_serve_planner_maps_experts_past_ram(monkeypatch):
     # experts that fit RAM keep the copied banks
     q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
     assert "--moe-mapped-experts" not in plan_serve("/m/q4.gguf", ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0), q4).args
+
+
+def test_ruskin_serve_rejects_missing_local_model_and_lora(tmp_path, capsys):
+    """Nonexistent local GGUF or LoRA paths fail cleanly with exit code 1 (no silent arch=hf or raw traceback)."""
+    from freetoken.ruskin_serve import inspect_model_for_serve, main as serve_main
+
+    with pytest.raises(FileNotFoundError, match="Model path not found"):
+        inspect_model_for_serve("/nonexistent/model.gguf")
+    with pytest.raises(FileNotFoundError, match="LoRA adapter file not found"):
+        inspect_model_for_serve("org/hf-model-id", ["sft=/nonexistent/adapter.gguf"])
+
+    with pytest.raises(SystemExit) as ei:
+        serve_main(["/nonexistent/model.gguf", "--plan"])
+    assert ei.value.code == 1
+    assert "Error: Model path not found" in capsys.readouterr().err
+
+
+def test_ruskinfer_ctl_accepts_server_alias():
+    from freetoken.control_cli import _build_parser
+
+    ns = _build_parser("ruskinfer ctl").parse_args(["--server", "http://127.0.0.1:9000", "health"])
+    assert ns.base_url == "http://127.0.0.1:9000"
+    assert ns.command == "health"
