@@ -22,9 +22,9 @@ ruskin-serve model.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf
   - Pass `--lora my-adapter=runs/qwen4_sft/adapter.gguf` and select it from any stock OpenAI or Anthropic (`/v1/messages`) client or agent tool (`opencode`, `pi`, Claude Code, Cursor) with `"model": "my-adapter"` (and `"model": "base"` for the unadapted model). Adapters are automatically advertised in `/v1/models`.
   - Radix prefix caching stays **enabled** with `--lora` (isolated per adapter signature so repeated agent turns keep sub-second follow-up TTFT without cross-adapter contamination).
   - Power-user per-request mixing via `"lora": [{"id": 0, "scale": 1.0}]` (or `"lora": []`) is also supported while staying CUDA-graph capturable.
-- **Unified preset vocabulary with Ruskin**:
+- **Inference presets (`exact` / `fast` matching Ruskin, plus inference-only `turbo`)**:
   - `--preset exact` (default) — mathematically lossless decode & verify (full BF16 KV).
-  - `--preset fast` — near-lossless with exact greedy verify (enables INT8 KV on Inkling ≤ 12 GB VRAM).
+  - `--preset fast` — near-lossless with exact greedy verify (enables INT8 KV on Inkling ≤ 12 GiB VRAM).
   - `--preset turbo` — maximum decode tok/s (`MTP K=2`, cache bias, miss pruning).
 
 > **Routed-expert LoRA trade-off**: Adapters trained with `--expert-lora-k` (dense or `--sparse-experts` `.lora_map`) force the GPU `offload` strategy instead of CPU+GPU `hybrid` so every routed expert receives its exact LoRA delta. This trades some decode throughput for extra task capacity compared to attention/shared-only LoRA.

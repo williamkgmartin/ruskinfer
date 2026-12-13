@@ -1,6 +1,6 @@
-# Serving `ruskin` LoRA Adapters in `ruskinfer`
+# Serving Ruskin LoRA Adapters in RuskInfer
 
-`ruskinfer` loads standard GGUF LoRA adapters exported by `ruskin export` (both full `adapter.gguf` and `--sparse-experts` `adapter_sparse.gguf`) directly on top of quantized GGUF weights, with zero weight merging and zero base-model degradation.
+**RuskInfer** (`ruskinfer`) loads standard GGUF LoRA adapters exported by `ruskin export` (both full `adapter.gguf` and `--sparse-experts` `adapter_sparse.gguf`) directly on top of quantized GGUF weights, with zero weight merging and zero base-model degradation.
 
 ---
 
