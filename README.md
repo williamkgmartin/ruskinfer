@@ -1,4 +1,9 @@
-# RuskInfer
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/williamkgmartin/ruskinfer/main/docs/assets/ruskinfer-logo-dark.svg">
+    <img alt="RuskInfer" src="https://raw.githubusercontent.com/williamkgmartin/ruskinfer/main/docs/assets/ruskinfer-logo-light.svg" height="110">
+  </picture>
+</h1>
 
 **Low-VRAM Mixture-of-Experts (MoE) inference engine with native GGUF LoRA serving (dense and routed-expert adapters) for Qwen4-35B-A3B, Inkling 2 Mini, and Qwen3.5/3.6 — scaling automatically from 6–8 GB laptops to 24–80 GB GPUs.**
 
