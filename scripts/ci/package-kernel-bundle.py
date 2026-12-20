@@ -53,6 +53,29 @@ def _read_arches_from_build_meta(build_meta_path: Path) -> list[str]:
     return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
 
 
+def _find_jit_cache_and_meta(extract_dir: Path) -> tuple[Path | None, list[Path]]:
+    """Locate `jit_cache/` and candidate `_build_meta.py` paths inside an unpacked wheel.
+
+    Setuptools may place package-data generated during `build_wheel` under
+    `<dist>-<ver>.data/purelib/freetoken_kernel_cache/jit_cache/` (valid PEP 427 layout)
+    while leaving `_build_meta.py` at top-level `freetoken_kernel_cache/_build_meta.py`.
+    """
+    candidates = [
+        extract_dir / "freetoken_kernel_cache",
+        *sorted(extract_dir.glob("*.data/purelib/freetoken_kernel_cache")),
+        *sorted(extract_dir.glob("*.data/platlib/freetoken_kernel_cache")),
+    ]
+    jit_dir: Path | None = None
+    meta_candidates: list[Path] = []
+    for pkg in candidates:
+        if jit_dir is None and (pkg / "jit_cache").is_dir():
+            jit_dir = pkg / "jit_cache"
+        bm = pkg / "_build_meta.py"
+        if bm.is_file():
+            meta_candidates.append(bm)
+    return jit_dir, meta_candidates
+
+
 def pack_bundle(
     *,
     out_dir: Path,
@@ -76,9 +99,8 @@ def pack_bundle(
             extract_dir = tmp / "whl"
             with zipfile.ZipFile(wheel, "r") as zf:
                 zf.extractall(extract_dir)
-            pkg_dir = extract_dir / "freetoken_kernel_cache"
-            src_jit = pkg_dir / "jit_cache"
-            if not src_jit.is_dir():
+            src_jit, meta_candidates = _find_jit_cache_and_meta(extract_dir)
+            if src_jit is None:
                 raise FileNotFoundError(f"No jit_cache/ directory inside {wheel}")
             if arches is None:
                 meta_file = src_jit / "cache_meta.json"
@@ -86,7 +108,11 @@ def pack_bundle(
                     meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
                     arches = [str(a) for a in (meta_data.get("arches") or [])]
                 else:
-                    arches = _read_arches_from_build_meta(pkg_dir / "_build_meta.py")
+                    for bm in meta_candidates:
+                        found_arches = _read_arches_from_build_meta(bm)
+                        if found_arches:
+                            arches = found_arches
+                            break
         elif jit_cache_dir is not None:
             src_jit = jit_cache_dir
             if not src_jit.is_dir():

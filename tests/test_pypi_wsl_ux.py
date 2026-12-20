@@ -252,3 +252,32 @@ def test_cache_fetch_offline_and_404_graceful(tmp_path, monkeypatch):
     monkeypatch.setenv("FREETOKEN_OFFLINE", "0")
     monkeypatch.setenv("RUSKINFER_KERNEL_CACHE_URL_BASE", (tmp_path / "missing").as_uri())
     assert cache_fetch.fetch_kernel_cache(cuda_major=13, version="0.1.0", quiet=True, strict=False) is None
+
+
+def test_package_kernel_bundle_purelib_data_wheel(tmp_path):
+    """Setuptools may put generated jit_cache/ under *.data/purelib/freetoken_kernel_cache/."""
+    import zipfile
+
+    packager = _load_packager()
+    whl_path = tmp_path / "freetoken_kernel_cache-0.1.0+cu126-py3-none-linux_x86_64.whl"
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        zf.writestr(
+            "freetoken_kernel_cache/_build_meta.py",
+            '__version__ = "0.1.0+cu126"\nSUPPORTED_ARCHES = (\'7.5\', \'8.0\', \'8.6\', \'8.9\', \'9.0\')\n',
+        )
+        zf.writestr(
+            "freetoken_kernel_cache-0.1.0+cu126.data/purelib/freetoken_kernel_cache/jit_cache/freetoken__radix/freetoken__radix.so",
+            b"ELF-purelib-kernel",
+        )
+    out_dir = tmp_path / "bundles"
+    meta_path = packager.pack_bundle(wheel=whl_path, out_dir=out_dir)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["cuda_major"] == 12
+    assert meta["version"] == "0.1.0"
+    assert meta["arches"] == ["7.5", "8.0", "8.6", "8.9", "9.0"]
+    tar_path = out_dir / meta["filename"]
+    assert tar_path.is_file()
+    with tarfile.open(tar_path, "r:gz") as tf:
+        names = tf.getnames()
+        assert "cache_meta.json" in names
+        assert "freetoken__radix/freetoken__radix.so" in names

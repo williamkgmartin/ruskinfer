@@ -38,6 +38,7 @@ NO_STAMP="${FREETOKEN_BUILD_NO_STAMP:-0}"
 RELEASE="${FREETOKEN_BUILD_RELEASE:-0}"
 DEV_STAMP="${FREETOKEN_BUILD_DEV_STAMP:-}"
 SKIP_KERNEL_CACHE="${FREETOKEN_BUILD_SKIP_KERNEL_CACHE:-0}"
+SKIP_RUNTIME="${FREETOKEN_BUILD_SKIP_RUNTIME:-0}"
 
 TRUE_VALUES=" 1 true yes on "
 
@@ -228,16 +229,20 @@ BUILD_ARGS+=(--python "$PYTHON_BIN" --out-dir "$OUT_DIR")
 say "uv $(uv --version | awk '{print $2}')"
 stamp_version
 warn_arch_override
-say "building ruskinfer runtime wheel"
-uv "${BUILD_ARGS[@]}" .
+if enabled "$SKIP_RUNTIME"; then
+  say "skipping ruskinfer runtime wheel (FREETOKEN_BUILD_SKIP_RUNTIME)"
+else
+  say "building ruskinfer runtime wheel"
+  uv "${BUILD_ARGS[@]}" .
 
-# Select the wheel THIS interpreter just built by its cp tag -- a matrix build runs
-# this script once per interpreter with CLEAN=0, so several ruskinfer-*.whl coexist.
-cptag="$("$PYTHON_BIN" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')"
-rt_whl="$(find "$OUT_DIR" -maxdepth 1 -name "ruskinfer-*-${cptag}-*.whl" -printf '%T@ %p\n' \
-  | sort -n | tail -1 | cut -d' ' -f2-)"
-[ -n "$rt_whl" ] || die "runtime wheel for $cptag not found in $OUT_DIR"
-strip_wheel "$rt_whl"
+  # Select the wheel THIS interpreter just built by its cp tag -- a matrix build runs
+  # this script once per interpreter with CLEAN=0, so several ruskinfer-*.whl coexist.
+  cptag="$("$PYTHON_BIN" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')"
+  rt_whl="$(find "$OUT_DIR" -maxdepth 1 -name "ruskinfer-*-${cptag}-*.whl" -printf '%T@ %p\n' \
+    | sort -n | tail -1 | cut -d' ' -f2-)"
+  [ -n "$rt_whl" ] || die "runtime wheel for $cptag not found in $OUT_DIR"
+  strip_wheel "$rt_whl"
+fi
 
 if enabled "$SKIP_KERNEL_CACHE"; then
   say "skipping freetoken-kernel-cache wheel (FREETOKEN_BUILD_SKIP_KERNEL_CACHE)"

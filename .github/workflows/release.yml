@@ -81,9 +81,10 @@ jobs:
           FT_CUDA_TAG: ${{ matrix.cuda }}
           FT_PYTHON_MATRIX: "cp312"
           FT_MANYLINUX_RETAG: "0"
+          FREETOKEN_BUILD_SKIP_RUNTIME: "1"
           FREETOKEN_BUILD_SKIP_KERNEL_CACHE: "0"
           FREETOKEN_KERNEL_CACHE_ARCHES: ${{ matrix.arches }}
-          FREETOKEN_KERNEL_CACHE_JOBS: "2"
+          FREETOKEN_KERNEL_CACHE_JOBS: "4"
           FREETOKEN_BUILD_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
           FREETOKEN_BUILD_DEV_STAMP: ${{ github.event.inputs.dev_stamp || '' }}
           FREETOKEN_BUILD_NO_STAMP: ${{ (!startsWith(github.ref, 'refs/tags/v') && !github.event.inputs.dev_stamp) && '1' || '0' }}
