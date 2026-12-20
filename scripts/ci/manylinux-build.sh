@@ -103,21 +103,6 @@ MATRIX="${FT_PYTHON_MATRIX:-cp312}"
 RETAG="${FT_MANYLINUX_RETAG:-0}"
 SKIP_KC_GLOBAL="${FREETOKEN_BUILD_SKIP_KERNEL_CACHE:-0}"
 
-# For PyPI runtime wheels, compile `_cpu_moe`'s tiny compute_75 PTX kernels with nvcc 12.4
-# so emitted PTX (.version <= 8.4) loads on r550+ WSL2 drivers as well as r580+ CUDA 13 drivers.
-if [[ -z "${RUSKIN_PTX_NVCC:-}" ]] && [[ "$CUDA_TAG" == cu13* ]]; then
-  case " 1 true yes on " in *" $(printf '%s' "$RETAG" | tr '[:upper:]' '[:lower:]') "*)
-    say "installing nvcc 12.4 into /tmp/ptx-nvcc-venv for r550+-compatible PTX"
-    uv venv --quiet --python /opt/python/cp312-cp312/bin/python /tmp/ptx-nvcc-venv
-    uv pip install --quiet --python /tmp/ptx-nvcc-venv/bin/python \
-      "nvidia-cuda-nvcc-cu12==12.4.*" "nvidia-cuda-runtime-cu12==12.4.*"
-    PTX_NVCC="$(find /tmp/ptx-nvcc-venv/lib -path '*/nvidia/cuda_nvcc/bin/nvcc' | head -1)"
-    [[ -x "$PTX_NVCC" ]] || { echo "failed to locate nvcc 12.4 in /tmp/ptx-nvcc-venv" >&2; exit 1; }
-    export RUSKIN_PTX_NVCC="$PTX_NVCC"
-    ;;
-  esac
-fi
-
 export FREETOKEN_BUILD_OUT_DIR=/ci-out
 # One clean here instead of per-invocation: with several interpreters, each
 # build-release-wheels.sh run would otherwise wipe the previous ABI's wheel.
@@ -163,7 +148,8 @@ case " 1 true yes on " in *" $(printf '%s' "$RETAG" | tr '[:upper:]' '[:lower:]'
   done
   [[ "$found" == 1 ]] || { echo "FT_MANYLINUX_RETAG set but no linux_x86_64 runtime wheels in /ci-out" >&2; exit 1; }
 
-  # Mandatory gate: runtime wheels must NOT hard-link libcudart.so.* or libtorch_cuda.so.
+  # Mandatory gate: runtime wheels must NOT hard-link libcudart.so.* or libtorch_cuda.so,
+  # and embedded PTX (if generated) must have major version < 9 for CUDA 12.x driver compat.
   say "verifying runtime wheels have zero libcudart.so.* / libtorch_cuda.so NEEDED entries"
   "$VENV/bin/python" - <<'PY'
 import pathlib, subprocess, sys, tempfile, zipfile, re
@@ -183,6 +169,16 @@ if bad:
     for item in bad:
         print(" ", item, file=sys.stderr)
     sys.exit(1)
+
+ptx_file = pathlib.Path("/workspace/build/cpu_moe_ptx/cpu_moe_kernels.ptx")
+if ptx_file.is_file():
+    ptx_text = ptx_file.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^\s*\.version\s+(\d+)\.(\d+)", ptx_text, re.MULTILINE)
+    if not m or int(m.group(1)) >= 9:
+        print(f"ERROR: embedded PTX version {m.group(0) if m else 'unknown'!r} requires CUDA 13 drivers; build runtime wheels in a CUDA 12 builder", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK: embedded PTX version {m.group(1)}.{m.group(2)} (CUDA 12.x+ compatible)")
+
 print("OK: all runtime wheel .so files are CUDA-major-agnostic")
 PY
   ;;
