@@ -18,6 +18,8 @@ Usage:
 
 Commands:
   serve       Hardware-aware GGUF/HF server with auto-tuned MoE offload & LoRA (alias: ruskin-serve)
+  doctor      Check GPU, NVIDIA driver, PyTorch CUDA match, extensions, and kernel cache
+  cache       Inspect, fetch, or clear prebuilt CUDA kernel caches
   shell       Chat with a running RuskInfer server in the terminal
   ctl         Query and manage a running server over HTTP
   daemon      Run the supervisor (persistent engine service)
@@ -40,6 +42,18 @@ def _run_serve(argv: list[str]) -> int:
 
     serve_main(argv, prog="ruskinfer serve")
     return 0
+
+
+def _run_doctor(argv: list[str]) -> int:
+    from freetoken.doctor import main as doctor_main
+
+    return doctor_main(argv, prog="ruskinfer doctor")
+
+
+def _run_cache(argv: list[str]) -> int:
+    from freetoken.kernel.cache_fetch import main as cache_main
+
+    return cache_main(argv, prog="ruskinfer cache")
 
 
 def _run_shell(argv: list[str]) -> int:
@@ -108,6 +122,8 @@ def _run_bench(argv: list[str]) -> int:
 
 COMMANDS = {
     "serve": "_run_serve",
+    "doctor": "_run_doctor",
+    "cache": "_run_cache",
     "shell": "_run_shell",
     "ctl": "_run_ctl",
     "daemon": "_run_daemon",

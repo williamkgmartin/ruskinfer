@@ -11,4 +11,9 @@ namespace freetoken::cpu_moe {
 void locked_publish(uintptr_t stream, const int64_t* num_indices, const int32_t* src_indices, int max_rows, int64_t* meta_count,
                     int32_t* meta_rows, volatile int64_t* ready, volatile int64_t* done, int64_t task);
 
+#if defined(FREETOKEN_DYN_CUDART)
+// Eagerly load the embedded PTX module before CUDA graph capture begins.
+void ensure_locked_fetch_kernels_loaded();
+#endif
+
 }  // namespace freetoken::cpu_moe

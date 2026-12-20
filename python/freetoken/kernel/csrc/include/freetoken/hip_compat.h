@@ -173,6 +173,10 @@
 
 #define FREETOKEN_USE_ROCM 0
 
+#if defined(FREETOKEN_DYN_CUDART) && !defined(__CUDACC__) && !defined(_WIN32)
+#include <freetoken/cudart_dyn.h>
+#else
 #include <cuda_runtime_api.h>
+#endif
 
 #endif

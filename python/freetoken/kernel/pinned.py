@@ -19,8 +19,8 @@ def _load_pinned_extension():
         return importlib.import_module("freetoken.kernel._pinned_tensor")
     except ImportError as exc:
         raise ImportError(
-            "freetoken.kernel._pinned_tensor is not installed. Reinstall FreeToken "
-            "so the pinned tensor CUDA extension is built at install time."
+            "freetoken.kernel._pinned_tensor is not installed. Reinstall ruskinfer "
+            "so the pinned tensor extension is available."
         ) from exc
 
 

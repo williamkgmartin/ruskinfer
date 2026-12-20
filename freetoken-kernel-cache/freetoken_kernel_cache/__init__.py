@@ -7,6 +7,11 @@ try:
 except ModuleNotFoundError:
     __version__ = "0.0.0+unknown"
 
+try:
+    from ._build_meta import SUPPORTED_ARCHES
+except (ModuleNotFoundError, ImportError):
+    SUPPORTED_ARCHES = None
+
 jit_cache_dir = Path(__file__).parent / "jit_cache"
 
 
@@ -14,4 +19,4 @@ def get_jit_cache_dir() -> Path:
     return jit_cache_dir
 
 
-__all__ = ["__version__", "get_jit_cache_dir", "jit_cache_dir"]
+__all__ = ["SUPPORTED_ARCHES", "__version__", "get_jit_cache_dir", "jit_cache_dir"]

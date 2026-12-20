@@ -58,9 +58,12 @@ jobs:
       - name: Run CPU test suite
         env:
           PYTHONPATH: python
+          FREETOKEN_OFFLINE: "1"
         run: |
           .venv/bin/pytest -q -m "not slow and not needs_weights" \
             tests/test_ruskinfer.py \
+            tests/test_pypi_wsl_ux.py \
+            tests/kernels/test_kernel_cache_version.py \
             tests/daemon \
             tests/server \
             tests/scheduler \

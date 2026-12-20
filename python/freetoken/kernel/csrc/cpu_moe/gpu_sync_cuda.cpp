@@ -11,7 +11,7 @@
 #include <dlfcn.h>
 #endif
 
-#include <cuda_runtime_api.h>
+#include <freetoken/hip_compat.h>
 
 #include "gpu_sync.h"
 

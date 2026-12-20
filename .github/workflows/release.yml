@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: "Publish runtime wheels to PyPI / TestPyPI"
+        type: choice
+        options: ["none", "testpypi", "pypi"]
+        default: "none"
+      dev_stamp:
+        description: "Optional PEP 440 .dev<N> stamp (for TestPyPI rehearsals)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-runtime-wheels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+      - name: Build manylinux_2_28 runtime wheels (cp311, cp312, cp313)
+        env:
+          FT_CUDA_TAG: cu130
+          FT_PYTHON_MATRIX: "cp311 cp312 cp313"
+          FT_MANYLINUX_RETAG: "1"
+          FREETOKEN_BUILD_SKIP_KERNEL_CACHE: "1"
+          FREETOKEN_BUILD_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          FREETOKEN_BUILD_DEV_STAMP: ${{ github.event.inputs.dev_stamp || '' }}
+          FREETOKEN_BUILD_NO_STAMP: ${{ (!startsWith(github.ref, 'refs/tags/v') && !github.event.inputs.dev_stamp) && '1' || '0' }}
+        run: bash scripts/ci/manylinux-build.sh
+      - name: Build source distribution
+        if: ${{ !github.event.inputs.dev_stamp }}
+        run: uv build --sdist --out-dir dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-dist
+          path: |
+            dist/ruskinfer-*.whl
+            dist/ruskinfer-*.tar.gz
+          if-no-files-found: error
+
+  build-kernel-cache:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: cu130
+            arches: "7.5 8.0 8.6 8.9 9.0 10.0 12.0"
+          - cuda: cu126
+            arches: "7.5 8.0 8.6 8.9 9.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+      - name: Build ${{ matrix.cuda }} prebuilt kernel cache
+        env:
+          FT_CUDA_TAG: ${{ matrix.cuda }}
+          FT_PYTHON_MATRIX: "cp312"
+          FT_MANYLINUX_RETAG: "0"
+          FREETOKEN_BUILD_SKIP_KERNEL_CACHE: "0"
+          FREETOKEN_KERNEL_CACHE_ARCHES: ${{ matrix.arches }}
+          FREETOKEN_KERNEL_CACHE_JOBS: "2"
+          FREETOKEN_BUILD_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          FREETOKEN_BUILD_DEV_STAMP: ${{ github.event.inputs.dev_stamp || '' }}
+          FREETOKEN_BUILD_NO_STAMP: ${{ (!startsWith(github.ref, 'refs/tags/v') && !github.event.inputs.dev_stamp) && '1' || '0' }}
+        run: bash scripts/ci/manylinux-build.sh
+      - name: Pack release kernel bundle
+        run: |
+          mkdir -p bundles
+          whl="$(find dist -maxdepth 1 -name 'freetoken_kernel_cache-*.whl' | head -1)"
+          test -n "$whl"
+          cp "$whl" bundles/
+          python3 scripts/ci/package-kernel-bundle.py pack \
+            --wheel "$whl" \
+            --arches "${{ matrix.arches }}" \
+            --out-dir bundles
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-${{ matrix.cuda }}
+          path: bundles/
+          if-no-files-found: error
+
+  verify-wheels:
+    needs: build-runtime-wheels
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+        torch-cuda: ["cu130", "cu126"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-dist
+          path: dist
+      - name: Set up Python ${{ matrix.python-version }} (no nvcc)
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install torch (${{ matrix.torch-cuda }}) and built ruskinfer wheel
+        run: |
+          uv venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python \
+            --index-url "https://download.pytorch.org/whl/${{ matrix.torch-cuda }}" \
+            "torch>=2.14,<2.15" "torchvision>=0.29,<0.30"
+          cptag="cp$(echo '${{ matrix.python-version }}' | tr -d '.')"
+          whl="$(find dist -maxdepth 1 -name "ruskinfer-*-${cptag}-*.whl" | head -1)"
+          test -n "$whl"
+          uv pip install --python .venv/bin/python "$whl" "pytest>=8.0" "httpx" "ninja"
+          expected="$(echo '${{ matrix.torch-cuda }}' | sed -E 's/^cu([0-9]+)([0-9])$/\1.\2/')"
+          .venv/bin/python -c "import torch; assert torch.version.cuda == '${expected}', f'expected CUDA ${expected}, got {torch.version.cuda}'; print('torch CUDA OK:', torch.__version__, torch.version.cuda)"
+      - name: Verify CLI, doctor, and CUDA-agnostic native extensions
+        env:
+          FREETOKEN_OFFLINE: "1"
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          ruskinfer --version
+          ruskinfer cache status
+          ruskinfer doctor --json
+          python -c "import freetoken.kernel._pinned_tensor, freetoken.kernel._cpu_moe, freetoken.kernel._row_store, freetoken.kernel.ggml_cpu; print('native extensions ok')"
+      - name: Run CPU test suite
+        env:
+          FREETOKEN_OFFLINE: "1"
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          pytest -q -m "not slow and not needs_weights" \
+            tests/test_ruskinfer.py \
+            tests/test_pypi_wsl_ux.py \
+            tests/kernels/test_kernel_cache_version.py \
+            tests/daemon \
+            tests/server \
+            tests/scheduler \
+            tests/kvcache/radix \
+            tests/tokenizer \
+            tests/utils
+
+  publish-release:
+    needs: [build-runtime-wheels, build-kernel-cache, verify-wheels]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-dist
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernels-cu130
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernels-cu126
+          path: release-assets
+      - name: Merge kernels-manifest.json
+        run: |
+          python3 scripts/ci/package-kernel-bundle.py merge-manifest \
+            --inputs release-assets/meta-cu13.json release-assets/meta-cu12.json \
+            --out release-assets/kernels-manifest.json
+      - name: Upload GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              release-assets/ruskinfer-*.whl \
+              release-assets/ruskinfer-*.tar.gz \
+              release-assets/freetoken_kernel_cache-*.whl \
+              release-assets/kernels-manifest.json \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              release-assets/ruskinfer-*.whl \
+              release-assets/ruskinfer-*.tar.gz \
+              release-assets/freetoken_kernel_cache-*.whl \
+              release-assets/kernels-manifest.json \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
+
+  publish-pypi:
+    needs: [build-runtime-wheels, verify-wheels, publish-release]
+    if: ${{ always() && needs.build-runtime-wheels.result == 'success' && needs.verify-wheels.result == 'success' && ((startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success') || github.event.inputs.publish_target == 'pypi') }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-testpypi:
+    needs: [build-runtime-wheels, verify-wheels]
+    if: github.event.inputs.publish_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist

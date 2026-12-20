@@ -178,7 +178,7 @@ def _fa_sgl_impl(
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
     except ImportError as e:
         raise ImportError(
-            "sgl_kernel.flash_attn is not found. Please install it with `pip install 'freetoken[sgl]'`.\n"
+            "sgl_kernel.flash_attn is not found. Please install it with `pip install 'ruskinfer[sgl]'`.\n"
             "If you're sure it's correctly installed, try `apt update && apt install libnuma1`."
         ) from e
 

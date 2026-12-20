@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -48,22 +49,76 @@ def _cuda_version_suffix() -> str:
     return f"+cu{cuda_version.replace('.', '')}"
 
 
-def _write_build_meta() -> None:
+def _default_cuda_arches() -> str:
+    """Default multi-arch fatbin list parameterized by CUDA toolkit version.
+
+    Includes Turing `7.5` (Colab free-tier T4, RTX 20xx) alongside Ampere/Ada/Hopper,
+    plus Blackwell `10.0 12.0` on CUDA >= 12.8.
+    """
+    override = os.getenv("FREETOKEN_KERNEL_CACHE_ARCHES", "").strip()
+    if override:
+        return override
+    cuda_ver: tuple[int, int] | None = None
+    try:
+        _ensure_freetoken_importable()
+        from freetoken.kernel._toolchain import _nvcc_path, nvcc_release
+
+        nvcc = _nvcc_path()
+        if nvcc:
+            cuda_ver = nvcc_release(nvcc)
+    except Exception:
+        cuda_ver = None
+    if cuda_ver is None:
+        try:
+            import torch
+
+            raw = getattr(torch.version, "cuda", None)
+            if raw:
+                parts = raw.split(".")
+                cuda_ver = (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+        except Exception:
+            cuda_ver = None
+    if cuda_ver is not None and cuda_ver < (12, 8):
+        return "7.5 8.0 8.6 8.9 9.0"
+    return "7.5 8.0 8.6 8.9 9.0 10.0 12.0"
+
+
+def _resolved_arches() -> list[str]:
+    raw = os.environ.get("TVM_FFI_CUDA_ARCH_LIST", "").strip() or _default_cuda_arches()
+    return raw.split()
+
+
+def _resolved_version_and_cuda() -> tuple[str, int | None]:
     _ensure_freetoken_importable()
     from freetoken.version import __version__ as freetoken_version
 
-    # The runtime version may carry its own local segment (`0.1.1+g<sha>` from a
-    # stamped release build, see scripts/build-release-wheels.sh). PEP 440 allows a
-    # single `+`, so merge instead of concatenating -- cu first, so every existing
-    # `+cu` matcher keeps working (kernel/utils.py's regex, install.sh's
-    # wheel_cuda_major): 0.1.1+g<sha> and +cu130 -> 0.1.1+cu130.g<sha>.
     base, _, local = freetoken_version.partition("+")
     suffix = _cuda_version_suffix()  # "+cu130" or ""
     if suffix and local:
         version = f"{base}{suffix}.{local}"
     else:
         version = f"{freetoken_version}{suffix}"
-    BUILD_META.write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    cuda_major: int | None = None
+    try:
+        import torch
+
+        raw = getattr(torch.version, "cuda", None)
+        if raw:
+            cuda_major = int(raw.split(".")[0])
+    except Exception:
+        cuda_major = None
+    if cuda_major is None and suffix.startswith("+cu") and len(suffix) >= 5 and suffix[3:].isdigit():
+        cuda_major = int(suffix[3:-1])
+    return version, cuda_major
+
+
+def _write_build_meta() -> None:
+    version, _ = _resolved_version_and_cuda()
+    arches = tuple(_resolved_arches())
+    BUILD_META.write_text(
+        f'__version__ = "{version}"\nSUPPORTED_ARCHES = {arches!r}\n',
+        encoding="utf-8",
+    )
 
 
 def _selected_specs() -> list[str] | None:
@@ -76,6 +131,7 @@ def _selected_specs() -> list[str] | None:
 def _build_jit_cache() -> None:
     _ensure_freetoken_importable()
     from freetoken.kernel.aot import compile_and_package_kernels
+    from freetoken.version import __version__ as freetoken_version
 
     out_dir = PACKAGE_ROOT / "jit_cache"
     build_dir = Path(
@@ -102,18 +158,18 @@ def _build_jit_cache() -> None:
     }
     # Multi-arch fatbin: one SASS cubin per listed arch, plus the PTX of the highest one.
     # A GPU whose arch is not listed and is below the highest one has no usable image.
+    #   7.5  -> T4, RTX 20 series                    (Turing)
     #   8.0  -> A100, A800, A30                      (Ampere, datacenter)
     #   8.6  -> RTX 30 series, A10, A40              (Ampere, consumer / workstation)
     #   8.9  -> RTX 40 series, L4, L40, RTX 6000 Ada (Ada Lovelace)
     #   9.0  -> H100, H800, H20                      (Hopper)
-    #   10.0 -> B200, B100, GB200                    (Blackwell, datacenter)
-    #   12.0 -> RTX 50 series, RTX PRO 6000 Blackwell (Blackwell, consumer / workstation)
+    #   10.0 -> B200, B100, GB200                    (Blackwell, datacenter, CUDA >= 12.8)
+    #   12.0 -> RTX 50 series, RTX PRO 6000 Blackwell (Blackwell, consumer, CUDA >= 12.8)
     # Override with FREETOKEN_KERNEL_CACHE_ARCHES (space-separated maj.min) or
     # TVM_FFI_CUDA_ARCH_LIST directly. Needs an nvcc that supports every listed arch.
     if "TVM_FFI_CUDA_ARCH_LIST" not in os.environ:
-        os.environ["TVM_FFI_CUDA_ARCH_LIST"] = os.getenv(
-            "FREETOKEN_KERNEL_CACHE_ARCHES", "8.0 8.6 8.9 9.0 10.0 12.0"
-        )
+        os.environ["TVM_FFI_CUDA_ARCH_LIST"] = _default_cuda_arches()
+    arches = os.environ["TVM_FFI_CUDA_ARCH_LIST"].split()
     compile_and_package_kernels(
         out_dir=out_dir,
         build_dir=build_dir,
@@ -121,6 +177,16 @@ def _build_jit_cache() -> None:
         clean=clean,
         verbose=verbose,
     )
+    full_version, cuda_major = _resolved_version_and_cuda()
+    base_version, _, _ = freetoken_version.partition("+")
+    meta = {
+        "schema": 1,
+        "version": base_version,
+        "full_version": full_version,
+        "cuda_major": cuda_major,
+        "arches": arches,
+    }
+    (out_dir / "cache_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
 def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):

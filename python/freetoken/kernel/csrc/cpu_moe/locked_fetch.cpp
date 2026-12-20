@@ -47,6 +47,9 @@ class LockedFetch {
   LockedFetch(std::vector<std::vector<uintptr_t>> src, std::vector<std::vector<int64_t>> row_bytes, std::vector<uintptr_t> staging,
               int max_rows, std::vector<int> cpus, bool memops)
       : src_(std::move(src)), row_bytes_(std::move(row_bytes)), staging_(std::move(staging)), max_rows_(max_rows), memops_(memops) {
+#if defined(FREETOKEN_DYN_CUDART)
+    ensure_locked_fetch_kernels_loaded();
+#endif
     sync_ = std::make_unique<GpuSync>(memops);
     void* meta = nullptr;
     void* meta_dev = nullptr;

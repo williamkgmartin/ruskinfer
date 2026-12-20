@@ -37,6 +37,7 @@ class ServeHardware:
     vram_free_gb: float
     ram_total_gb: float
     ram_avail_gb: float
+    is_wsl: bool = False
 
 
 def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | None] | None:
@@ -175,14 +176,17 @@ def detect_serve_hardware(device: int = 0) -> ServeHardware:
             ram_avail = min(ram_avail, max(0.0, (cg_lim - cg_cur) / GiB))
         else:
             ram_avail = min(ram_avail, ram_total)
+    from freetoken.doctor import is_wsl as _is_wsl
+
+    wsl = _is_wsl()
     avail, _ = _cuda_available_quiet()
     if not avail:
-        return ServeHardware("CPU", 0.0, 0.0, ram_total, ram_avail)
+        return ServeHardware("CPU", 0.0, 0.0, ram_total, ram_avail, is_wsl=wsl)
     import torch
 
     props = torch.cuda.get_device_properties(device)
     free_b, total_b = torch.cuda.mem_get_info(device)
-    return ServeHardware(props.name, total_b / GiB, free_b / GiB, ram_total, ram_avail)
+    return ServeHardware(props.name, total_b / GiB, free_b / GiB, ram_total, ram_avail, is_wsl=wsl)
 
 
 @dataclass(frozen=True)
@@ -285,6 +289,7 @@ _FLAG_OVERRIDES: dict[str, tuple[str, ...]] = {
     "--moe-cache-rate": ("--moe-cache-auto",),
     "--moe-cache-mem": ("--moe-cache-auto",),
     "--no-moe-cache-auto": ("--moe-cache-auto",),
+    "--no-moe-cpu-layers": ("--moe-cpu-layers",),
     "--no-moe-prefill-hit-d2d": ("--moe-prefill-hit-d2d",),
     "--no-enable-timings-report": ("--enable-timings-report",),
     "--model": ("--model-path",),
@@ -447,6 +452,9 @@ def plan_serve(
             args += ["--moe-mapped-experts"]
         if moe_strategy in ("hybrid", "offload"):
             args += ["--moe-cache-auto"]
+            if hw.is_wsl and not mapped and not ms.has_expert_lora:
+                # WSL2 caps CUDA pinned host memory near half of system RAM.
+                args += ["--moe-cpu-layers", "auto"]
             if vram_avail >= 7.0:
                 args += ["--moe-prefill-hit-d2d"]
 
@@ -460,7 +468,7 @@ def plan_serve(
         args += ["--lora-init-without-apply"]
 
     # 4. Environment variables (PLE cache + unified presets)
-    env: dict[str, str] = {"FREETOKEN_DISABLE_KERNEL_CACHE": "1"}
+    env: dict[str, str] = {}
     if moe_strategy in ("hybrid", "offload"):
         env["FREETOKEN_SPARSE_PREFILL_MAX_TOKENS"] = "64"
 
@@ -517,6 +525,11 @@ def plan_serve(
                 "\nWARNING  : most experts are stored as separate gate/up tensors and would be copied into RAM; fuse them first: "
                 "python -m freetoken.models.gguf.fuse_experts <every shard>"
             )
+    if hw.is_wsl and ms.has_expert_lora and hw.ram_total_gb > 0 and ms.expert_gb > hw.ram_total_gb * 0.45:
+        summary += (
+            "\nWSL2 tip : WSL2 caps CUDA pinned memory near ~50% of RAM, and routed-expert LoRA pins expert banks. "
+            "Raise `memory=` in %USERPROFILE%\\.wslconfig or use a dense-only LoRA adapter if pinning fails."
+        )
     return ServePlan(args=args, env=env, summary=summary)
 
 
@@ -587,12 +600,17 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
             print(f"CUDA note: {cuda_warn}", file=sys.stderr)
         return
     if not cuda_ok:
-        detail = f" {cuda_warn}" if cuda_warn else ""
-        print(
-            f"Error: CUDA GPU not detected.{detail} Check `nvidia-smi` and your PyTorch CUDA installation "
-            "(e.g. `python -c \"import torch; print(torch.version.cuda, torch.cuda.is_available())\"`).",
-            file=sys.stderr,
-        )
+        from freetoken.doctor import diagnose_cuda_mismatch
+
+        mismatch = diagnose_cuda_mismatch()
+        if mismatch:
+            print(f"Error: {mismatch}", file=sys.stderr)
+        else:
+            detail = f" {cuda_warn}" if cuda_warn else ""
+            print(
+                f"Error: CUDA GPU not detected.{detail} Check `nvidia-smi` and run `ruskinfer doctor`.",
+                file=sys.stderr,
+            )
         raise SystemExit(1)
 
     import torch
@@ -616,20 +634,47 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
         if (nvcc_dir / "bin" / "nvcc").is_file() and not shutil.which("nvcc"):
             os.environ["PATH"] = f"{nvcc_dir / 'bin'}:{os.environ.get('PATH', '')}"
 
-    if os.environ.get("FREETOKEN_DISABLE_KERNEL_CACHE") == "1":
+    from freetoken.kernel.utils import _kernel_cache_dir
+
+    # Peek at cache availability without forcing a slow network fetch just to print a hint
+    # (the real load path handles auto-fetch once when kernels are first requested).
+    cache_disabled = os.environ.get("FREETOKEN_DISABLE_KERNEL_CACHE", "").strip().lower() in {"1", "true", "yes", "on"}
+    if cache_disabled:
+        cache_dir = None
+    else:
+        old_af = os.environ.get("RUSKINFER_AUTO_FETCH_KERNELS")
+        os.environ["RUSKINFER_AUTO_FETCH_KERNELS"] = "0"
+        try:
+            cache_dir = _kernel_cache_dir()
+        except Exception:
+            cache_dir = None
+        finally:
+            if old_af is None:
+                os.environ.pop("RUSKINFER_AUTO_FETCH_KERNELS", None)
+            else:
+                os.environ["RUSKINFER_AUTO_FETCH_KERNELS"] = old_af
+
+    if cache_dir is None:
         nvcc = shutil.which("nvcc")
-        if nvcc:
-            print(f"Note     : JIT-compiling custom CUDA kernels on first launch (~2-7 min using {nvcc}; cached afterward).", flush=True)
-        else:
-            install_hint = (
-                '`uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*"` or system CUDA 13'
-                if torch_major == "13"
-                else "system `nvidia-cuda-toolkit` / CUDA 12.x toolkit"
-            )
+        if cache_disabled:
+            if nvcc:
+                print(f"Note     : Kernel cache disabled; JIT-compiling CUDA kernels on first launch (~2-7 min using {nvcc}; cached afterward).", flush=True)
+            else:
+                install_hint = (
+                    '`uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*"` or system CUDA 13'
+                    if torch_major == "13"
+                    else "system `nvidia-cuda-toolkit` / CUDA 12.x toolkit"
+                )
+                print(
+                    f"WARNING  : `FREETOKEN_DISABLE_KERNEL_CACHE=1` and `nvcc` (CUDA {torch_major} toolkit) was not found on PATH. "
+                    f"JIT compilation requires a CUDA {torch_major} toolkit matching PyTorch CUDA {torch_cuda or torch_major} ({install_hint}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif not nvcc:
             print(
-                f"WARNING  : `nvcc` (CUDA {torch_major} toolkit) was not found on PATH. First-launch kernel JIT compilation "
-                f"requires a CUDA {torch_major} toolkit matching PyTorch CUDA {torch_cuda or torch_major} ({install_hint}).",
-                file=sys.stderr,
+                f"Note     : Prebuilt cu{torch_major} kernel cache not yet downloaded locally; "
+                "RuskInfer will auto-fetch it on first kernel load (or run `ruskinfer cache fetch`).",
                 flush=True,
             )
 

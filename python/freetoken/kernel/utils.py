@@ -207,6 +207,106 @@ def _kernel_cache_version_ok(cache_version: str, runtime_version: str) -> bool:
     return not (cache_stamps and runtime_stamps and cache_stamps != runtime_stamps)
 
 
+def _parse_arch_tuple(raw: str) -> Tuple[int, int] | None:
+    parts = str(raw).strip().rstrip("a").split(".")
+    if len(parts) != 2:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError:
+        return None
+
+
+def _arch_supported_by_cache(arches: List[str] | Tuple[str, ...] | None, device_cc: Tuple[int, int] | None = None) -> bool:
+    """True when ``device_cc`` has a SASS cubin in ``arches`` or can forward-JIT the highest PTX."""
+    if not arches:
+        return True
+    parsed = [t for t in (_parse_arch_tuple(a) for a in arches) if t is not None]
+    if not parsed:
+        return True
+    if device_cc is None:
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return True
+            maj, min_ = torch.cuda.get_device_capability()
+            device_cc = (int(maj), int(min_))
+        except Exception:
+            return True
+    return device_cc in parsed or device_cc >= max(parsed)
+
+
+_AUTO_FETCH_ATTEMPTED: set[Tuple[str, int]] = set()
+
+
+def _validate_cache_meta(cache_dir: pathlib.Path, runtime_version: str, torch_major: int | None) -> bool:
+    from freetoken.kernel.cache_fetch import read_cache_meta
+
+    meta = read_cache_meta(cache_dir)
+    if meta is None:
+        return False
+    cache_ver = str(meta.get("full_version") or meta.get("version") or "0.0.0+unknown")
+    if not _env_enabled(DISABLE_KERNEL_CACHE_VERSION_CHECK_ENV):
+        if not _kernel_cache_version_ok(cache_ver, runtime_version):
+            return False
+        cache_cuda = meta.get("cuda_major")
+        if torch_major is not None and cache_cuda is not None and int(cache_cuda) != torch_major:
+            return False
+    arches = meta.get("arches")
+    if isinstance(arches, (list, tuple)) and not _arch_supported_by_cache(arches):
+        return False
+    return True
+
+
+def _try_installed_kernel_package(pkg_name: str, runtime_version: str, *, strict_mismatch: bool) -> pathlib.Path | None:
+    try:
+        package = importlib.import_module(pkg_name)
+    except ModuleNotFoundError as exc:
+        if exc.name == pkg_name:
+            return None
+        raise
+
+    package_version = str(getattr(package, "__version__", "0.0.0+unknown"))
+    if not _env_enabled(DISABLE_KERNEL_CACHE_VERSION_CHECK_ENV):
+        if not _kernel_cache_version_ok(package_version, runtime_version):
+            if strict_mismatch:
+                raise RuntimeError(
+                    f"{pkg_name} version {package_version!r} does not match ruskinfer version {runtime_version!r}"
+                )
+            return None
+        cache_cuda = re.search(r"\+cu(\d{2,})", package_version)
+        if cache_cuda is not None:
+            from freetoken.kernel._toolchain import torch_cuda_major
+
+            cache_major = int(cache_cuda.group(1)[:-1])
+            torch_major = torch_cuda_major()
+            if torch_major is not None and cache_major != torch_major:
+                if strict_mismatch:
+                    raise RuntimeError(
+                        f"{pkg_name} {package_version!r} was built for CUDA "
+                        f"{cache_major}.x but torch runs CUDA {torch_major}.x -- install "
+                        "the kernel-cache wheel matching this torch build"
+                    )
+                return None
+
+    get_jit_cache_dir = getattr(package, "get_jit_cache_dir", None)
+    if get_jit_cache_dir is None:
+        raise RuntimeError(f"{pkg_name} does not expose get_jit_cache_dir()")
+    cache_dir = pathlib.Path(get_jit_cache_dir()).expanduser()
+
+    arches = getattr(package, "SUPPORTED_ARCHES", None)
+    if arches is None:
+        from freetoken.kernel.cache_fetch import read_cache_meta
+
+        meta = read_cache_meta(cache_dir)
+        if meta is not None and isinstance(meta.get("arches"), list):
+            arches = meta["arches"]
+    if arches and not _arch_supported_by_cache(arches):
+        return None
+    return cache_dir
+
+
 def _kernel_cache_dir() -> pathlib.Path | None:
     if _env_enabled(DISABLE_KERNEL_CACHE_ENV):
         return None
@@ -215,38 +315,56 @@ def _kernel_cache_dir() -> pathlib.Path | None:
     if override:
         return pathlib.Path(override).expanduser()
 
-    try:
-        package = importlib.import_module(KERNEL_CACHE_PACKAGE)
-    except ModuleNotFoundError as exc:
-        if exc.name == KERNEL_CACHE_PACKAGE:
-            return None
-        raise
-
-    package_version = str(getattr(package, "__version__", "0.0.0+unknown"))
     runtime_version = _freetoken_version()
-    if not _env_enabled(DISABLE_KERNEL_CACHE_VERSION_CHECK_ENV):
-        if not _kernel_cache_version_ok(package_version, runtime_version):
-            raise RuntimeError(
-                "freetoken-kernel-cache version "
-                f"{package_version!r} does not match freetoken version {runtime_version!r}"
-            )
-        cache_cuda = re.search(r"\+cu(\d{2,})", package_version)
-        if cache_cuda is not None:
-            from freetoken.kernel._toolchain import torch_cuda_major
 
-            cache_major = int(cache_cuda.group(1)[:-1])
+    # 1. Installed wheel packages: check optional `ruskinfer_kernels_cu{major}` first,
+    # then legacy `freetoken_kernel_cache`.
+    from freetoken.kernel._toolchain import torch_cuda_major
+
+    torch_major: int | None = None
+    is_rocm = False
+    try:
+        is_rocm = _is_rocm()
+        if not is_rocm:
             torch_major = torch_cuda_major()
-            if torch_major is not None and cache_major != torch_major:
-                raise RuntimeError(
-                    f"freetoken-kernel-cache {package_version!r} was built for CUDA "
-                    f"{cache_major}.x but torch runs CUDA {torch_major}.x -- install "
-                    "the kernel-cache wheel matching this torch build"
-                )
+    except Exception:
+        pass
 
-    get_jit_cache_dir = getattr(package, "get_jit_cache_dir", None)
-    if get_jit_cache_dir is None:
-        raise RuntimeError(f"{KERNEL_CACHE_PACKAGE} does not expose get_jit_cache_dir()")
-    return pathlib.Path(get_jit_cache_dir()).expanduser()
+    if torch_major is not None:
+        opt_pkg = f"ruskinfer_kernels_cu{torch_major}"
+        found = _try_installed_kernel_package(opt_pkg, runtime_version, strict_mismatch=False)
+        if found is not None:
+            return found
+
+    found = _try_installed_kernel_package(KERNEL_CACHE_PACKAGE, runtime_version, strict_mismatch=True)
+    if found is not None:
+        return found
+
+    # 2. Downloaded kernel-cache bundle under ~/.cache/ruskinfer/kernels/v<ver>-cu<major>/
+    if is_rocm or torch_major is None:
+        return None
+
+    from freetoken.kernel import cache_fetch
+
+    base_ver = cache_fetch.base_version_of(runtime_version)
+    cached = cache_fetch.local_cache_dir(base_ver, torch_major)
+    if cached.is_dir() and any(cached.glob("freetoken__*")):
+        if _validate_cache_meta(cached, runtime_version, torch_major):
+            return cached
+
+    # 3. Implicit one-shot auto-fetch from GitHub Releases (no-op when offline or disabled).
+    key = (base_ver, torch_major)
+    if cache_fetch.auto_fetch_enabled() and key not in _AUTO_FETCH_ATTEMPTED:
+        _AUTO_FETCH_ATTEMPTED.add(key)
+        fetched = cache_fetch.fetch_kernel_cache(
+            cuda_major=torch_major,
+            version=runtime_version,
+            strict=False,
+        )
+        if fetched is not None and _validate_cache_meta(fetched, runtime_version, torch_major):
+            return fetched
+
+    return None
 
 
 def _load_prebuilt(name: str) -> Module | None:

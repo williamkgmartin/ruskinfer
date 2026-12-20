@@ -17,11 +17,39 @@ ruskin-serve model.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf --lora-init
 
 ### 1. Install
 
-Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Turing `sm_75` through Blackwell `sm_120`, 6–8 GB+ VRAM; Turing `sm_75` uses FP16 fallback)**, and a **CUDA toolkit (`nvcc`)** matching your PyTorch CUDA major version for extension builds and first-launch kernel JIT (~1–3 min on desktop CPUs, ~3–7 min on 12-vCPU Colab L4 once, cached afterward).
+Requires **Linux** (or **WSL2**), **Python 3.11+**, and an **NVIDIA GPU (Turing `sm_75` through Blackwell `sm_120`, 6–8 GB+ VRAM; Turing `sm_75` uses FP16 fallback)**. Prebuilt runtime wheels and CUDA 12 / CUDA 13 kernel bundles require **no `nvcc` and no local compile**.
 
-*(The package exposes the `ruskin-serve` and `ruskinfer` CLI entrypoints on top of the forked `freetoken` Python package, and co-installs in the same environment as `ruskin` to enable `ruskin serve`.)*
+*(The package exposes the `ruskin-serve` and `ruskinfer` CLI entrypoints on top of the forked `freetoken` Python package, and co-installs in the same environment as `ruskin` via `pip install "ruskin[serve]"`.)*
 
-**CUDA 13 driver (`r580+`, including Google Colab — enables `[accel]` native CUDA kernels):**
+**CUDA 13 driver (`r580+`, including Google Colab — recommended):**
+```bash
+pip install ruskinfer
+# Optional native fused CUDA kernels (flashinfer + sglang-kernel):
+pip install "ruskinfer[accel]"
+```
+
+**WSL2 / older Linux (`r550–r575`, CUDA 12.x drivers):**
+```bash
+# Install CUDA 12.6 PyTorch first, then the same ruskinfer PyPI wheel:
+uv pip install --index-url https://download.pytorch.org/whl/cu126 "torch==2.14.1+cu126" "torchvision>=0.29,<0.30"
+uv pip install ruskinfer
+# Already ran `pip install ruskinfer` and hit a driver mismatch? Run:
+ruskinfer doctor --fix-cuda
+```
+RuskInfer's runtime wheel is CUDA-major-agnostic (no hard `libcudart.so.N` link) and automatically fetches matching SHA-256-verified `cu12` or `cu13` prebuilt kernels on first launch (cached in `~/.cache/ruskinfer/kernels/`). For offline or Docker builds, pre-warm with `ruskinfer cache fetch`. On WSL2, `ruskin-serve` also auto-enables `--moe-cpu-layers auto` to handle WSL2's ~50% pinned-memory cap.
+
+**Google Colab (L4 or Free-Tier T4 — CUDA 13.0 + `torch 2.14.1+cu130` preinstalled):**
+```bash
+uv pip install --system -q "ruskinfer[accel]"
+ruskinfer doctor
+# For RAM-streamed hybrid serving, calibrate CPU vs. PCIe split once per GPU/model:
+ruskinfer bench bw --model /path/to/model.gguf
+```
+
+<details>
+<summary>Build from source (development / custom CUDA toolkits)</summary>
+
+**CUDA 13 driver (`r580+`):**
 ```bash
 git clone https://github.com/williamkgmartin/ruskinfer.git
 cd ruskinfer
@@ -30,33 +58,21 @@ uv pip install --index-url https://download.pytorch.org/whl/cu130 "torch>=2.14,<
 uv pip install "setuptools>=77" wheel ninja
 # If system nvcc is absent or older than 13.x (`nvcc --version`), install the matching 13.0 pip toolkit:
 uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*"
-# RUSKIN_NATIVE_ARCH=1 builds for the host CPU ISA and local GPU SM only:
 RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation -e ".[accel]"
 ```
-At runtime, the engine locates the pip toolkit (`site-packages/nvidia/cu13`) automatically when no matching system `nvcc` is present, so kernel JIT works right after `source .venv/bin/activate`. For source builds, `source scripts/env.sh` activates the venv and exports `CUDA_HOME`/`PATH`/`CPATH` explicitly. Set `CUDA_HOME` yourself to override auto-detection.
 
-**Google Colab (CUDA 13.0 + `torch 2.14.1+cu130` + `nvcc 13.0` + `uv` preinstalled):**
+**CUDA 12.x driver (`r550–r575`):**
 ```bash
-git clone https://github.com/williamkgmartin/ruskinfer.git /content/ruskinfer
-uv pip install --system -q "setuptools>=77" wheel ninja
-RUSKIN_NATIVE_ARCH=1 uv pip install --system --no-build-isolation -e "/content/ruskinfer[accel]"
-# For RAM-streamed hybrid serving, calibrate CPU vs. PCIe split once per GPU/model:
-ruskinfer bench bw --model /path/to/model.gguf
-```
-
-**CUDA 12.x driver (`r550–r575`, common on Windows/WSL2 and older Linux hosts — Triton + ggml-cuda core):**
-```bash
-# Ensure system CUDA 12 toolkit + ninja are installed:
-# sudo apt-get install -y nvidia-cuda-toolkit ninja-build
 git clone https://github.com/williamkgmartin/ruskinfer.git
 cd ruskinfer
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install --index-url https://download.pytorch.org/whl/cu126 "torch==2.14.1+cu126" "torchvision>=0.29,<0.30"
 uv pip install "setuptools>=77" wheel ninja
-# `--no-sources` overrides the cu130 torch index pin in pyproject.toml; omits CUDA-13 `[accel]` extras
-# On Ubuntu 26.04 (gcc 15), pass CC=gcc-13 CXX=g++-13 CUDAHOSTCXX=g++-13 for nvcc 12.4
-RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation --no-sources -e .
+RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation -e .
 ```
+
+To force local `nvcc` kernel JIT instead of prebuilt bundles, set `FREETOKEN_DISABLE_KERNEL_CACHE=1`.
+</details>
 
 ### 2. Inspect the serving plan
 
