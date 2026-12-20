@@ -185,6 +185,17 @@ End-to-end LoRA serving with Ruskin-trained GGUF adapters (`128` output tokens, 
 
 ---
 
+## Known Limitations
+
+- **Platforms.** Linux or WSL2 with an NVIDIA GPU (Turing `sm_75` through Blackwell `sm_120`). Prebuilt wheels cover x86_64 with Python 3.11–3.13; other platforms must build from source. Windows native, macOS and AMD ROCm are unsupported. PyTorch is pinned to `2.14.x`.
+- **Supported models only.** Only the architectures listed under *Supported models* above are tested. The other architectures inherited from FreeToken may load, but they are untested here.
+- **Models larger than RAM are slow.** When experts stream from NVMe, decode drops to single-digit tok/s (6.28 tok/s for Qwen3.8-Flash-Next on 32 GB RAM). Qwen3.5-397B cannot be served at interactive speed on an 8 GB VRAM / 32 GB RAM machine, even though Ruskin can train it there.
+- **Only `--preset exact` is lossless.** `fast` biases routing toward experts already on the GPU, and `turbo` also prunes low-weight expert misses, so their outputs can differ from the base model's.
+- **Routed-expert LoRA costs decode speed on hybrid setups.** Adapters with routed-expert LoRA run on the `offload` or `fused` strategy so every expert gets its exact delta.
+- **First launch is slow.** The first run downloads prebuilt kernel bundles and JIT-compiles some kernels, which can take several minutes (about 6.5 minutes on a Colab L4). Later launches reuse the cache.
+
+---
+
 ## Documentation & Testing
 
 - [LoRA Serving Guide](docs/LORA.md) — dense and routed-expert adapters, sparse `.lora_map` format, per-request mixing, and supported modules per architecture.

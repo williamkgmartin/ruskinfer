@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Questions & Help
+    url: https://github.com/williamkgmartin/ruskinfer/discussions
+    about: Usage questions, setup help and ideas. Please ask here rather than opening an issue.
   - name: ruskin (LoRA Trainer) Issues
     url: https://github.com/williamkgmartin/ruskin/issues
     about: Issues related to training or exporting GGUF LoRA adapters with ruskin.
