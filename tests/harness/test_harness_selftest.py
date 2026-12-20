@@ -12,8 +12,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-import kernel_harness as kh
-from kernel_harness import Dim, KernelSpec
+pytest.importorskip("hypothesis")
+
+import kernel_harness as kh  # noqa: E402
+from kernel_harness import Dim, KernelSpec  # noqa: E402
+
+pytestmark = pytest.mark.gpu  # every property drives CUDA kernels
 
 F32 = torch.float32
 

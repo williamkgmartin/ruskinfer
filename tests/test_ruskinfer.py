@@ -95,7 +95,8 @@ def _write_gguf(
 # 1. ruskin-serve hardware auto-planner tests
 # ---------------------------------------------------------------------------
 
-def test_ruskin_serve_planner_scaling():
+def test_ruskin_serve_planner_scaling(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
     hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
     hw24 = ServeHardware("RTX 4090", 24.0, 23.4, 64.0, 56.0)
 
@@ -638,7 +639,8 @@ def test_ruskin_serve_extra_args_override_defaults():
     assert p.args[-4:] == ["--embed-weights", "gpu", "--ple-backend", "ram"]
 
 
-def test_ruskin_serve_vram_tier_scaling_and_l4_summary():
+def test_ruskin_serve_vram_tier_scaling_and_l4_summary(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
     hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
     hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
     hw24 = ServeHardware("RTX 4090", 24.0, 23.4, 64.0, 56.0)

@@ -28,13 +28,16 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }}
           uv pip install --python .venv/bin/python \
-            torch --index-url https://download.pytorch.org/whl/cpu
+            "torch==2.14.*" --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv/bin/python \
+            "apache-tvm-ffi==0.1.13.post3" \
             "einops>=0.8,<1" \
             "fastapi>=0.115,<1" \
+            "flashlib==0.4.0" \
             "httpx" \
             "huggingface_hub>=1.5,<2" \
             "msgpack>=1.1,<2" \
+            "ninja" \
             "numpy>=2.0,<3" \
             "openai>=2.0,<3" \
             "partial-json-parser>=0.2,<1" \
@@ -47,6 +50,8 @@ jobs:
             "transformers>=5.18,<6" \
             "uvicorn>=0.30,<1" \
             "pytest>=8.0"
+          # tvm_ffi JIT-builds the CPU radix kernel and looks for ninja on PATH
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Syntax check package
         run: .venv/bin/python -m compileall -q python/freetoken
       - name: Smoke-test CLI and imports
