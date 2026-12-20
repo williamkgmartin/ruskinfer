@@ -1,8 +1,8 @@
 # Serving Ruskin LoRA Adapters in RuskInfer
 
 **RuskInfer** (`ruskinfer`) loads GGUF LoRA adapters exported by `ruskin train` / `ruskin export` directly on top of quantized GGUF base weights without merging:
-- **`adapter.gguf`**: auto-exported by `ruskin train` when `--expert-lora-k 0` (attention + shared expert; also loads in recent `llama.cpp` / Ollama), or produced with full `[E, r, in]` expert tensors via `ruskin export <run_dir>`.
-- **`adapter_sparse.gguf`**: auto-exported by `ruskin train --expert-lora-k K` (or `ruskin export <run_dir> --sparse-experts`), storing only adapted experts plus a compact `.lora_map` index for RuskInfer.
+- **`adapter.gguf`**: auto-exported by `ruskin train` when `--expert-lora-k 0` (attention + shared expert; also loads in mainline `llama.cpp` via `--lora`), or produced with full `[E, r, in]` expert tensors via `ruskin export <run_dir>`.
+- **`adapter_sparse.gguf`**: auto-exported by `ruskin train --expert-lora-k K` (or `ruskin export <run_dir> --sparse-experts`), storing only adapted experts plus a compact `.lora_map` index for RuskInfer. The format is a Ruskin extension, versioned by the `ruskin.lora_map.version` key (files without it are version 1); RuskInfer refuses a newer version than it supports, and llama.cpp refuses `.lora_map` adapters.
 
 ---
 

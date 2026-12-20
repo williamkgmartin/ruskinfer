@@ -447,6 +447,26 @@ def _attach_expert_adapters(
     return attached_layers, total_bytes
 
 
+# Version of Ruskin's sparse ``.lora_map`` extension that this reader understands (see ruskin/export.py).
+LORA_MAP_VERSION_KEY = "ruskin.lora_map.version"
+LORA_MAP_VERSION = 1
+
+
+def check_lora_map_version(path: str, meta: dict) -> int:
+    """The adapter's ``.lora_map`` version; refuses one newer than this reader. Files without the key are version 1."""
+    raw = meta.get(LORA_MAP_VERSION_KEY, 1)
+    try:
+        version = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{path}: {LORA_MAP_VERSION_KEY} must be an integer, got {raw!r}") from None
+    if version < 1 or version > LORA_MAP_VERSION:
+        raise ValueError(
+            f"{path}: sparse expert map version {version} is not supported by this RuskInfer "
+            f"(supports 1..{LORA_MAP_VERSION}); upgrade ruskinfer"
+        )
+    return version
+
+
 _EXP_RE = re.compile(r"^blk\.(\d+)\.(ffn_(?:gate|up|gate_up|down)_exps)$")
 
 
@@ -476,6 +496,7 @@ def load_adapters(
         meta = load_gguf_metadata(p)
         if meta.get("general.type") not in ("adapter", None) or meta.get("adapter.type", "lora") != "lora":
             raise ValueError(f"{p} is not a LoRA adapter GGUF")
+        check_lora_map_version(p, meta)
         index = gguf_tensor_index(p)
         pairs: dict[str, dict[str, torch.Tensor]] = {}
         exp_pairs: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
