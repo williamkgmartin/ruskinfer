@@ -15,6 +15,8 @@ ruskin-serve model.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf --lora-init
 ```
 
 > **Scope**: RuskInfer is built to serve Ruskin GGUF LoRA adapters (dense and sparse routed-expert) and run Qwen4 and Inkling 2 on 6–24+ GB consumer GPUs. For general-purpose MoE serving without Ruskin LoRA support, see upstream [FreeToken](https://github.com/FlashML-org/FreeToken).
+>
+> **Supported models**: `qwen4exp` (Qwen4-35B-A3B, Qwen3.8-Flash-Next), `inkling2_loop` (Inkling 2 Mini), `qwen35moe` (Qwen3.5/3.6 MoE), `qwen3next`, and `qwen3moe`. The other architectures in the codebase (Gemma-4, GLM, DeepSeek-V4, MiniMax, gpt-oss, Llama/Mistral, Qwen dense/VL, and others) are inherited from upstream FreeToken and are **not yet supported** in RuskInfer: they may load, but they are untested here and issues with them may be closed. See [docs/models.md](docs/models.md).
 
 ---
 
@@ -186,7 +188,7 @@ End-to-end LoRA serving with Ruskin-trained GGUF adapters (`128` output tokens, 
 ## Documentation & Testing
 
 - [LoRA Serving Guide](docs/LORA.md) — dense and routed-expert adapters, sparse `.lora_map` format, per-request mixing, and supported modules per architecture.
-- [Supported Models](docs/models.md) — models with Ruskin GGUF LoRA support and base-model serving inherited from upstream FreeToken.
+- [Supported Models](docs/models.md) — supported architectures with Ruskin GGUF LoRA, and the upstream FreeToken architectures that are not yet supported.
 - [CLI Reference](docs/cli.md) — full `ruskinfer` / `ruskin-serve` flags, server tuning, and benchmarking.
 
 ```bash
