@@ -122,7 +122,7 @@ for cptag in $MATRIX; do
   uv pip install --quiet --python "$VENV/bin/python" \
     --index-url "https://download.pytorch.org/whl/${CUDA_TAG}" "torch>=2.14,<2.15"
   uv pip install --quiet --python "$VENV/bin/python" \
-    "setuptools>=77" wheel ninja "apache-tvm-ffi==0.1.13.post3"
+    "setuptools>=77" wheel ninja "apache-tvm-ffi>=0.1.16,<0.2"
 
   export FREETOKEN_BUILD_PYTHON="$VENV/bin/python"
   if [[ "$SKIP_KC_GLOBAL" == "1" || "$SKIP_KC_GLOBAL" == "true" ]]; then

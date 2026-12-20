@@ -2,6 +2,15 @@
 
 All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
+## [0.1.1] - 2026-12-20
+
+### Fixed
+- Unpinned yanked `apache-tvm-ffi==0.1.13.post3` to `apache-tvm-ffi>=0.1.16,<0.2` in `ruskinfer`, `freetoken-kernel-cache`, CI, and manylinux release builds so `uv pip install ruskinfer` / `pip install ruskinfer` resolves cleanly.
+- Published GitHub Release `v0.1.1` with `kernels-manifest.json` and prebuilt `cu12`/`cu13` kernel cache bundles alongside PyPI runtime wheels.
+
+### Added
+- Sparse expert LoRA `ruskin.lora_map.version` compatibility check and README Known Limitations section (landed on `main` after `0.1.0`).
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

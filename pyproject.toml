@@ -44,7 +44,7 @@ classifiers = [
 # resolve, tight enough to bar a silent breaking bump). These ranges are the contract;
 # there is no lockfile.
 dependencies = [
-    "apache-tvm-ffi==0.1.13.post3", # pin it
+    "apache-tvm-ffi>=0.1.16,<0.2",
     "einops>=0.8,<1",
     "fastapi>=0.115,<1",
     # slot_cache: the device-side LRU admission kernel behind the MoE expert cache.

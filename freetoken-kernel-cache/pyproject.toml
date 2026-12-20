@@ -11,7 +11,7 @@ requires = [
     "setuptools>=77",
     "wheel",
     "torch>=2.14,<2.15",
-    "apache-tvm-ffi==0.1.13.post3",
+    "apache-tvm-ffi>=0.1.16,<0.2",
 ]
 build-backend = "build_backend"
 backend-path = ["."]
@@ -29,7 +29,7 @@ authors = [
     { name = "William Martin" },
     { name = "FlashML Team (upstream FreeToken)" },
 ]
-dependencies = ["apache-tvm-ffi==0.1.13.post3"]
+dependencies = ["apache-tvm-ffi>=0.1.16,<0.2"]
 
 [project.urls]
 Homepage = "https://github.com/williamkgmartin/ruskinfer"

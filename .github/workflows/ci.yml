@@ -30,7 +30,7 @@ jobs:
           uv pip install --python .venv/bin/python \
             "torch==2.14.*" --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv/bin/python \
-            "apache-tvm-ffi==0.1.13.post3" \
+            "apache-tvm-ffi>=0.1.16,<0.2" \
             "einops>=0.8,<1" \
             "fastapi>=0.115,<1" \
             "flashlib==0.4.0" \
