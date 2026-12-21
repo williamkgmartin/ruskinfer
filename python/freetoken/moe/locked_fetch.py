@@ -19,8 +19,29 @@ logger = init_logger(__name__)
 
 
 def locked_fetch_wanted(config) -> bool:
-    """Whether hybrid layers fetch through pinned staging instead of staying CPU-only."""
-    return config.moe_strategy == "hybrid" and config.moe_locked_fetch != 0
+    """Whether unpinned layers fetch through pinned staging instead of staying CPU-only."""
+    return (config.moe_strategy == "hybrid" and config.moe_locked_fetch != 0) or (
+        config.moe_strategy == "offload" and bool(getattr(config, "moe_mapped_experts", False))
+    )
+
+
+def locked_fetch_max_rows(config) -> int:
+    """Maximum experts staged per decode step for locked/mapped fetch."""
+    if config.moe_strategy == "offload" and getattr(config, "moe_mapped_experts", False):
+        max_decode_tokens = (
+            max(
+                config.max_running_req,
+                config.cuda_graph_max_bs or 0,
+                *(config.cuda_graph_bs or []),
+                1,
+            )
+            * config.decode_rows_per_req
+        )
+        return min(
+            config.model_config.num_experts,
+            max(config.moe_locked_max_fetch, max_decode_tokens * config.model_config.num_experts_per_tok),
+        )
+    return config.moe_locked_max_fetch
 
 
 def check_locked_fetch_config(config) -> None:
@@ -37,7 +58,7 @@ def staging_reserve(config, bank_bytes) -> int:
     if not (config.moe_cpu_layers and locked_fetch_wanted(config)) or not (total := bank_bytes()):
         return 0
     mc = config.model_config
-    return 2 * (total // (mc.num_moe_layers * mc.num_experts)) * config.moe_locked_max_fetch
+    return 2 * (total // (mc.num_moe_layers * mc.num_experts)) * locked_fetch_max_rows(config)
 
 
 def settle_banks(config, banks, *, probe: bool, has_locked: bool):
@@ -49,7 +70,7 @@ def settle_banks(config, banks, *, probe: bool, has_locked: bool):
 
     staging = None
     if locked_fetch_wanted(config) and (probe or has_locked):
-        staging = pin_staging(banks.sources, config.moe_locked_max_fetch)
+        staging = pin_staging(banks.sources, locked_fetch_max_rows(config))
     locked = None
     if probe:
         banks, locked = probe_banks(banks, config.model_config.num_moe_layers)
@@ -65,10 +86,14 @@ def locked_pool_tags(layer_tags: list | None, locked, num_layers: int) -> list:
 
 
 def attach_locked_fetch(cache, config, staging: dict[str, torch.Tensor], layer_rows) -> None:
-    """Set ``cache.locked_fetch`` for ``cache.locked_hybrid``; needs the cache's CPU executor. ``layer_rows`` as in fetch_plan."""
+    """Set ``cache.locked_fetch`` for ``cache.locked_hybrid``; ``executor`` may be None for offload+mapped. ``layer_rows`` as in fetch_plan."""
     locked = sorted(cache.locked_hybrid)
-    plan = fetch_plan(config.moe_locked_fetch, locked, layer_rows)
-    cache.locked_fetch = LockedLayerFetch(cache, locked, plan, config.moe_locked_max_fetch, cache.cpu_executor, staging=staging)
+    max_rows = locked_fetch_max_rows(config)
+    if config.moe_strategy == "offload":
+        plan = {layer: (max_rows, 1.0) for layer in locked}
+    else:
+        plan = fetch_plan(config.moe_locked_fetch, locked, layer_rows)
+    cache.locked_fetch = LockedLayerFetch(cache, locked, plan, max_rows, cache.cpu_executor, staging=staging)
 
 
 def staging_bytes(sources: dict[str, list[torch.Tensor]], max_fetch: int) -> dict[str, int]:
@@ -167,6 +192,8 @@ def _copy_cpus(executor, count: int) -> list[int]:
     """CPUs for the copy threads: SMT siblings of the executor's workers, else physical cores the executor leaves free."""
     from freetoken.moe.cpu_executor import physical_core_cpus
 
+    if executor is None:
+        return physical_core_cpus()[:count]
     busy = set(executor.core_ids) | {getattr(executor, "_coord_core", -1)}
     cpus = [c for c in dict.fromkeys(_smt_siblings(executor.core_ids)) if c not in busy]
     cpus = cpus or [c for c in physical_core_cpus() if c not in busy]
@@ -174,9 +201,17 @@ def _copy_cpus(executor, count: int) -> list[int]:
 
 
 class LockedLayerFetch:
-    """Staging and copy threads for the locked layers of one ``OffloadMoeCache``."""
+    """Staging and copy threads for the locked/mapped layers of one ``OffloadMoeCache``."""
 
-    def __init__(self, cache, layers: list[int], plan: dict[int, tuple[int, float]], max_fetch: int, executor, staging: dict[str, torch.Tensor] | None = None) -> None:
+    def __init__(
+        self,
+        cache,
+        layers: list[int],
+        plan: dict[int, tuple[int, float]],
+        max_fetch: int,
+        executor=None,
+        staging: dict[str, torch.Tensor] | None = None,
+    ) -> None:
         from freetoken.kernel import _cpu_moe
         from freetoken.kernel.pinned import device_ptr
         from freetoken.moe.legacy_format import canonical_role
@@ -189,16 +224,38 @@ class LockedLayerFetch:
         roles = [canonical_role(name) for name in cache.bank_schema]
         nbanks = len(cache.banks)
         src = [[0] * nbanks for _ in range(cache.num_layers)]
+        src2 = [[0] * nbanks for _ in range(cache.num_layers)]
         row_bytes = [[0] * nbanks for _ in range(cache.num_layers)]
         need = [16] * nbanks
-        for b, (per_layer, _) in enumerate(cache.banks):
+        split_sources = getattr(cache, "split_bank_sources", {})
+        has_split = False
+        self._keep_alive: list[torch.Tensor] = []
+        for b, (name, (per_layer, _)) in enumerate(zip(cache.bank_schema, cache.banks)):
+            sp_role = split_sources.get(name, {})
             for layer in layers:
                 rb = int(cache._row_bytes[cache.layer_layout[layer]][b])
-                if per_layer[layer].numel() == 0 or rb == 0:
+                if rb == 0:
                     continue
-                src[layer][b] = per_layer[layer].data_ptr()
+                if layer in sp_role:
+                    g, u = sp_role[layer]
+                    if g.numel() == 0 and u.numel() == 0:
+                        continue
+                    src[layer][b] = g.data_ptr()
+                    src2[layer][b] = u.data_ptr()
+                    self._keep_alive.extend((g, u))
+                    has_split = True
+                else:
+                    if per_layer[layer].numel() == 0:
+                        continue
+                    src[layer][b] = per_layer[layer].data_ptr()
+                    self._keep_alive.append(per_layer[layer])
                 row_bytes[layer][b] = rb
                 need[b] = max(need[b], rb * max_fetch)
+        if has_split and not getattr(_cpu_moe, "supports_split_gate_up", lambda: False)():
+            raise RuntimeError(
+                "the compiled _cpu_moe extension predates zero-copy split gate/up mapped banks; "
+                "rebuild it with `python setup.py build_ext --inplace` (or reinstall the wheel)"
+            )
         if staging is None:
             staging = alloc_staging(dict(zip(roles, need)))
         for b, role in enumerate(roles):
@@ -206,9 +263,16 @@ class LockedLayerFetch:
         self.staging = [staging[role] for role in roles]
         self.staging_ptrs = torch.tensor([device_ptr(t) for t in self.staging], dtype=torch.int64, device=cache.device)
         cpus = _copy_cpus(executor, _copy_threads())
-        # the executor's doorbell decision (FREETOKEN_CPU_MOE_FLAG_SYNC and the memop probe); without memops the gather spins on the GPU
-        memops = bool(getattr(executor, "_flag_sync", False))
-        self._ext = _cpu_moe.LockedFetch(src, row_bytes, [t.data_ptr() for t in self.staging], max_fetch, cpus, memops)
+        if executor is not None:
+            # the executor's doorbell decision (FREETOKEN_CPU_MOE_FLAG_SYNC and the memop probe); without memops the gather spins on the GPU
+            memops = bool(getattr(executor, "_flag_sync", False))
+        else:
+            want_flag = os.getenv("FREETOKEN_CPU_MOE_FLAG_SYNC", "1") != "0"
+            memops = bool(want_flag and _cpu_moe.memops_probe(torch.cuda.current_stream().cuda_stream))
+        if has_split:
+            self._ext = _cpu_moe.LockedFetch(src, row_bytes, [t.data_ptr() for t in self.staging], max_fetch, cpus, memops, src2=src2)
+        else:
+            self._ext = _cpu_moe.LockedFetch(src, row_bytes, [t.data_ptr() for t in self.staging], max_fetch, cpus, memops)
         self._wait_flag = 0 if memops else self._ext.done_word()
         logger.info_rank0(
             f"locked layers {layers}: GPU slots + fetch up to {max_fetch} misses per step through "

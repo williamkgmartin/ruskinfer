@@ -206,8 +206,12 @@ class ModelSummary:
     ple_gb: float
     has_nextn_mtp: bool
     has_expert_lora: bool
-    # experts of layers not stored as merged ffn_gate_up_exps: --moe-mapped-experts must copy these into host RAM
+    # experts of layers not stored as merged ffn_gate_up_exps (still zero-copy mapped when _cpu_moe supports split gate/up)
     unfused_expert_gb: float = 0.0
+    # total size of requested LoRA adapter tensors (accounted for in host-RAM / pin-ceiling planning)
+    lora_ram_gb: float = 0.0
+    # gpt-oss per-expert biases (not supported by --moe-mapped-experts)
+    has_expert_bias: bool = False
     # sibling mtp.safetensors sidecar discovered next to an inkling2_loop GGUF
     dspark_draft_path: str | None = None
 
@@ -236,17 +240,19 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
         raise FileNotFoundError(f"Model path not found: {model_path}")
 
     has_expert_lora = False
+    lora_bytes = 0
     for spec in lora_paths or ():
         _, lp = _split_lora_spec(spec)
         if not os.path.isfile(lp):
             raise FileNotFoundError(f"LoRA adapter file not found: {lp} (expected a .gguf path or 'name=path')")
         idx = gguf_tensor_index(lp)
-        if any("_exps.weight.lora_" in k for k in idx):
+        lora_bytes += sum(info.nbytes for info in idx.values())
+        if not has_expert_lora and any("_exps.weight.lora_" in k for k in idx):
             has_expert_lora = True
-            break
+    lora_ram_gb = lora_bytes / GiB
 
     if not is_gguf_path(expanded_model):
-        return ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, has_expert_lora)
+        return ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, has_expert_lora, lora_ram_gb=lora_ram_gb)
 
     arch = gguf_architecture(expanded_model)
     idx = gguf_tensor_index(expanded_model)
@@ -257,6 +263,7 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
     has_nextn = any(".nextn.eh_proj.weight" in name for name in idx)
     fused = {name.split(".")[1] for name in idx if name.endswith(".ffn_gate_up_exps.weight")}
     unfused_b = sum(info.nbytes for name, info in idx.items() if "_exps." in name and name.split(".")[1] not in fused)
+    has_expert_bias = any(".ffn_gate_exps.bias" in name for name in idx)
     dspark_draft_path: str | None = None
     if arch == "inkling2_loop":
         sibling = os.path.join(os.path.dirname(os.path.abspath(expanded_model)), "mtp.safetensors")
@@ -271,6 +278,8 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
         has_nextn_mtp=has_nextn,
         has_expert_lora=has_expert_lora,
         unfused_expert_gb=unfused_b / GiB,
+        lora_ram_gb=lora_ram_gb,
+        has_expert_bias=has_expert_bias,
         dspark_draft_path=dspark_draft_path,
     )
 
@@ -280,6 +289,15 @@ def _has_ggml_cpu() -> bool:
         from freetoken.kernel import ggml_cpu
 
         return ggml_cpu.select() is not None
+    except Exception:
+        return False
+
+
+def _has_mapped_split() -> bool:
+    try:
+        from freetoken.kernel import _cpu_moe
+
+        return bool(getattr(_cpu_moe, "supports_split_gate_up", lambda: False)())
     except Exception:
         return False
 
@@ -434,24 +452,43 @@ def plan_serve(
     fits_resident = (ms.expert_gb > 0) and ((ms.dense_gb + ms.expert_gb + kv_floor_gb + extra_gb) <= usable_vram)
     mtp_steps = 2 if (preset == "turbo" or fits_resident) else 1
 
-    # experts past host RAM: serve them from the file mmap (the page cache keeps the hot ones), every layer on the CPU executor
-    # plus hybrid fetches into GPU slots (3 GiB of RAM stays for the dense load, the PLE cache and the OS, as the copied banks assume)
-    mapped = (
-        ms.expert_gb > 0
-        and not fits_resident
-        and not ms.has_expert_lora
-        and _has_ggml_cpu()
-        and ms.expert_gb > hw.ram_avail_gb - 3.0
-    )
+    # Native-Linux pin ceiling (matches engine._pin_budget_bytes / host_banks.host_pin_ceiling_bytes): total RAM (cgroup-
+    # clamped) less a reserve and the LoRA tensors. Pinned or pageable, banks take the same RAM, so this is a backstop only.
+    from freetoken.moe.host_banks import pin_budget_override, pin_reserve_bytes
+
+    budget_set, budget_bytes = pin_budget_override()
+    if budget_set:
+        pin_ceiling_gb = None if budget_bytes is None else budget_bytes / GiB
+    elif hw.is_wsl and hw.ram_total_gb > 0:
+        # WSL2's CUDA caps pinning near half of RAM; engine._pin_budget_bytes budgets 40%
+        pin_ceiling_gb = max(0.0, hw.ram_total_gb * 0.40 - ms.lora_ram_gb)
+    elif hw.ram_total_gb > 0:
+        pin_ceiling_gb = max(0.0, hw.ram_total_gb - pin_reserve_bytes() / GiB - ms.lora_ram_gb)
+    else:
+        pin_ceiling_gb = None
+
+    # Zero-copy mapped experts (page cache): works for both fused and unfused gate/up GGUFs without committing anon RAM.
+    # - Without expert LoRA: activates on hybrid when experts exceed available RAM less headroom + LoRA.
+    # - With routed-expert LoRA: activates on offload (fetching routed rows through pinned staging) when experts exceed
+    #   the safe host-RAM pin ceiling or available RAM, keeping exact routed-expert LoRA with zero pinned expert banks.
+    mapped = False
+    if ms.expert_gb > 0 and not fits_resident and not ms.has_expert_bias:
+        if not ms.has_expert_lora:
+            mapped = _has_ggml_cpu() and ms.expert_gb > hw.ram_avail_gb - 4.0 - ms.lora_ram_gb
+        else:
+            mapped = _has_mapped_split() and (
+                (pin_ceiling_gb is not None and ms.expert_gb > pin_ceiling_gb)
+                or ms.expert_gb > hw.ram_avail_gb - 4.0 - ms.lora_ram_gb
+            )
     if ms.expert_gb == 0.0:
         moe_strategy = None
-    elif mapped:
-        moe_strategy = "hybrid"
     elif fits_resident:
         moe_strategy = "fused"
     elif ms.has_expert_lora:
         # Routed-expert LoRA runs on GPU offload decode so every route gets its exact LoRA delta
         moe_strategy = "offload"
+    elif mapped:
+        moe_strategy = "hybrid"
     else:
         moe_strategy = "hybrid" if _has_ggml_cpu() else "offload"
 
@@ -480,15 +517,29 @@ def plan_serve(
     else:
         resolved_kv = "bf16"
 
+    env: dict[str, str] = {}
+    pin_cap_applied_gb: float | None = None
+    pin_cap_warning = False
+
     if moe_strategy is not None:
         args += ["--moe-strategy", moe_strategy]
         if mapped:
             args += ["--moe-mapped-experts"]
         if moe_strategy in ("hybrid", "offload"):
             args += ["--moe-cache-auto"]
-            if hw.is_wsl and not mapped and not ms.has_expert_lora:
-                # WSL2 caps CUDA pinned host memory near half of system RAM.
-                args += ["--moe-cpu-layers", "auto"]
+            if not mapped:
+                if not ms.has_expert_lora:
+                    if hw.is_wsl:
+                        # WSL2 caps CUDA pinned host memory near half of system RAM.
+                        args += ["--moe-cpu-layers", "auto"]
+                    elif pin_ceiling_gb is not None and ms.expert_gb > pin_ceiling_gb:
+                        # Native Linux: experts past total RAM less the reserve; leave the overflow layers pageable.
+                        args += ["--moe-cpu-layers", "auto"]
+                        env["FREETOKEN_PIN_BUDGET_GB"] = f"{pin_ceiling_gb:.2f}"
+                        pin_cap_applied_gb = pin_ceiling_gb
+                elif not fits_resident and not hw.is_wsl and pin_ceiling_gb is not None and ms.expert_gb > pin_ceiling_gb:
+                    env["FREETOKEN_PIN_BUDGET_GB"] = f"{pin_ceiling_gb:.2f}"
+                    pin_cap_warning = True
             if vram_avail >= 7.0:
                 args += ["--moe-prefill-hit-d2d"]
 
@@ -506,12 +557,12 @@ def plan_serve(
         args += ["--lora-init-without-apply"]
 
     # 4. Environment variables (PLE cache + unified presets)
-    env: dict[str, str] = {}
     if moe_strategy in ("hybrid", "offload"):
         env["FREETOKEN_SPARSE_PREFILL_MAX_TOKENS"] = "64"
 
     if ms.ple_gb > 0:
-        ram_after = hw.ram_avail_gb - (0.0 if fits_resident else ms.unfused_expert_gb if mapped else ms.expert_gb) - 3.0
+        expert_anon_gb = 0.0 if (fits_resident or mapped) else ms.expert_gb
+        ram_after = hw.ram_avail_gb - expert_anon_gb - ms.lora_ram_gb - 3.0
         if ram_after < ms.ple_gb + 4.0:
             args += ["--ple-backend", "disk"]
             env["FREETOKEN_PLE_CACHE_MB"] = "256" if hw.ram_total_gb >= 28.0 else "128"
@@ -560,16 +611,22 @@ def plan_serve(
         f"Endpoint : http://{host}:{port}/v1"
     )
     if mapped:
-        summary += (
-            f"\nExperts  : {ms.expert_gb - ms.unfused_expert_gb:.1f} GiB mapped from the file (page cache), "
-            f"{ms.unfused_expert_gb:.1f} GiB copied to RAM"
-        )
-        if ms.unfused_expert_gb > hw.ram_avail_gb - 3.0:
+        unfused_note = f", {ms.unfused_expert_gb:.1f} GiB unfused gate/up" if ms.unfused_expert_gb > 0 else ""
+        summary += f"\nExperts  : {ms.expert_gb:.1f} GiB mapped zero-copy from the file (page cache{unfused_note})"
+        if ms.unfused_expert_gb > 0:
             summary += (
-                "\nWARNING  : most experts are stored as separate gate/up tensors and would be copied into RAM; fuse them first: "
-                "python -m freetoken.models.gguf.fuse_experts <every shard>"
+                "\nTip      : optional: fuse gate/up in-place for single-read prefetch via "
+                "`python -m freetoken.models.gguf.fuse_experts <every shard>`"
             )
-    if hw.is_wsl and ms.has_expert_lora and hw.ram_total_gb > 0 and ms.expert_gb > hw.ram_total_gb * 0.45:
+    if pin_cap_applied_gb is not None:
+        summary += f"\nPin cap  : {pin_cap_applied_gb:.1f} GiB host-RAM ceiling (overflow layers stay pageable on CPU)"
+    if pin_cap_warning:
+        summary += (
+            f"\nWARNING  : {ms.expert_gb:.1f} GiB of experts exceeds the {pin_ceiling_gb:.1f} GiB host-RAM pin ceiling "
+            f"(with {ms.lora_ram_gb:.1f} GiB LoRA), and routed-expert LoRA requires pinned GPU offload. "
+            "Free host RAM, load fewer adapters, use dense-only LoRA, or set FREETOKEN_PIN_BUDGET_GB to override."
+        )
+    if not mapped and hw.is_wsl and ms.has_expert_lora and hw.ram_total_gb > 0 and ms.expert_gb > hw.ram_total_gb * 0.45:
         summary += (
             "\nWSL2 tip : WSL2 caps CUDA pinned memory near ~50% of RAM, and routed-expert LoRA pins expert banks. "
             "Raise `memory=` in %USERPROFILE%\\.wslconfig or use a dense-only LoRA adapter if pinning fails."

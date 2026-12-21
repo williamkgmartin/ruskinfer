@@ -125,11 +125,21 @@ def test_ruskin_serve_wsl_auto_moe_cpu_layers(monkeypatch):
     plan_disabled = plan_serve("/m/q4.gguf", hw_wsl, q4, extra_args=["--no-moe-cpu-layers"])
     assert "--moe-cpu-layers" not in plan_disabled.args
 
-    # Routed-expert LoRA on WSL2 does not emit --moe-cpu-layers auto, and warns about ~50% cap.
+    # Routed-expert LoRA on WSL2 uses zero-copy mapped offload when split-mapped is supported.
     q4_elora = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=True)
     plan_el = plan_serve("/m/q4.gguf", hw_wsl, q4_elora, lora_paths=["/m/ad.gguf"])
+    assert "--moe-strategy" in plan_el.args and plan_el.args[plan_el.args.index("--moe-strategy") + 1] == "offload"
+    assert "--moe-mapped-experts" in plan_el.args
     assert "--moe-cpu-layers" not in plan_el.args
-    assert "WSL2 tip" in plan_el.summary
+
+    # When mapped is unavailable (e.g. biased experts), WSL2 tip warns about the ~50% cap.
+    q4_elora_bias = ModelSummary(
+        "qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=True, has_expert_bias=True
+    )
+    plan_el_b = plan_serve("/m/q4.gguf", hw_wsl, q4_elora_bias, lora_paths=["/m/ad.gguf"])
+    assert "--moe-mapped-experts" not in plan_el_b.args
+    assert "--moe-cpu-layers" not in plan_el_b.args
+    assert "WSL2 tip" in plan_el_b.summary
 
     # Mapped experts on WSL2 do not emit --moe-cpu-layers auto (engine rejects that combo).
     hw_small_ram = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 16.0, 12.0, is_wsl=True)
@@ -137,10 +147,21 @@ def test_ruskin_serve_wsl_auto_moe_cpu_layers(monkeypatch):
     assert "--moe-mapped-experts" in plan_mapped.args
     assert "--moe-cpu-layers" not in plan_mapped.args
 
-    # Non-WSL2 host does not emit --moe-cpu-layers auto.
-    hw_linux = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0, is_wsl=False)
-    plan_linux = plan_serve("/m/q4.gguf", hw_linux, q4)
-    assert "--moe-cpu-layers" not in plan_linux.args
+    # Native Linux 32 GB box pins all 16.2 GiB of experts: under total - 4 GiB reserve (26.6), no pin cap.
+    monkeypatch.delenv("FREETOKEN_PIN_BUDGET_GB", raising=False)
+    monkeypatch.delenv("FREETOKEN_PIN_RESERVE_GB", raising=False)
+    hw_linux_32 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0, is_wsl=False)
+    plan_linux_32 = plan_serve("/m/q4.gguf", hw_linux_32, q4)
+    assert "--moe-cpu-layers" not in plan_linux_32.args
+    assert "--moe-mapped-experts" not in plan_linux_32.args
+    assert "FREETOKEN_PIN_BUDGET_GB" not in plan_linux_32.env
+    assert "Pin cap" not in plan_linux_32.summary
+
+    # Native Linux 64 GB box with ample free RAM does not cap pinning.
+    hw_linux_64 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 64.0, 56.0, is_wsl=False)
+    plan_linux_64 = plan_serve("/m/q4.gguf", hw_linux_64, q4)
+    assert "--moe-cpu-layers" not in plan_linux_64.args
+    assert "FREETOKEN_PIN_BUDGET_GB" not in plan_linux_64.env
 
 
 # ---------------------------------------------------------------------------

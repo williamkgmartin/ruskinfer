@@ -535,11 +535,22 @@ def test_reserved_subtracts_from_the_cap(monkeypatch):
     assert _pin_budget_bytes(reserved=4 * 2**30) == 0
 
 
-def test_uncapped_platform_stays_uncapped(monkeypatch):
+def test_native_linux_enforces_pin_ceiling(monkeypatch):
     monkeypatch.delenv("FREETOKEN_PIN_BUDGET_GB", raising=False)
+    monkeypatch.delenv("FREETOKEN_PIN_RESERVE_GB", raising=False)
     if hasattr(os, "uname") and "microsoft" in os.uname().release.lower():
-        pytest.skip("WSL caps pinning")
-    assert _pin_budget_bytes(reserved=2**30) is None
+        pytest.skip("WSL uses 40% pin budget")
+    import freetoken.moe.host_banks as hb
+
+    gib = 2**30
+    monkeypatch.setattr(hb, "read_mem_total_bytes", lambda: 32 * gib)
+    # total - 4 GiB reserve - reserved = 32 - 4 - 1 = 27 GiB (MemAvailable plays no part)
+    assert _pin_budget_bytes(reserved=1 * gib) == 27 * gib
+    monkeypatch.setenv("FREETOKEN_PIN_RESERVE_GB", "8")
+    assert _pin_budget_bytes(reserved=1 * gib) == 23 * gib
+    # Explicit override disables the ceiling
+    monkeypatch.setenv("FREETOKEN_PIN_BUDGET_GB", "unlimited")
+    assert _pin_budget_bytes(reserved=1 * gib) is None
 
 
 def test_moe_slot_pool_split(tmp_path):

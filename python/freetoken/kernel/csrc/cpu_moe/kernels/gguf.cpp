@@ -36,7 +36,17 @@ namespace {
 class GgufFormat final : public MoeFormat {
  public:
   GgufFormat(const MoeParams& p, const FormatArgs& a, bool scaled)
-      : MoeFormat(p), ggml_(ggml_api()), gate_up_(a.bank("gate_up")), down_(a.bank("down")), scales_(scaled ? a.bank("global") : nullptr) {
+      : MoeFormat(p),
+        ggml_(ggml_api()),
+        gate_up_(a.optional_bank("gate_up")),
+        gate_(a.optional_bank("gate")),
+        up_(a.optional_bank("up")),
+        down_(a.bank("down")),
+        scales_(scaled ? a.bank("global") : nullptr) {
+    if ((gate_ == nullptr) != (up_ == nullptr))
+      throw std::invalid_argument("CPU MoE gguf experts need both gate and up banks when split");
+    if (gate_up_ == nullptr && gate_ == nullptr)
+      throw std::invalid_argument("CPU MoE gguf experts need either gate_up or split gate/up banks");
     static std::once_flag tables;
     std::call_once(tables, ggml_.init);
     gu_ = kernel(static_cast<int>(a.option("gate_up_type")), p.H, "gate_up");
@@ -63,12 +73,25 @@ class GgufFormat final : public MoeFormat {
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float w_in, bf16_t* g) const override {
-    const uint8_t* w = static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + static_cast<size_t>(e) * 2 * p.I * gu_.row_bytes;
     const uint8_t* xq = xq_.data() + static_cast<size_t>(tok) * gu_.act_row_bytes;
     const float* sc = expert_scales(layer, e);
+    const uint8_t* w_merged = gate_up_ != nullptr ? static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) : nullptr;
+    if (w_merged != nullptr) {
+      const uint8_t* w = w_merged + static_cast<size_t>(e) * 2 * p.I * gu_.row_bytes;
+      gated_rows(p, i0, i1, w_in, g, [&](int row) {
+        float s;
+        gu_.vec_dot(p.H, &s, 0, w + static_cast<size_t>(row) * gu_.row_bytes, 0, xq, 0, 1);
+        return sc == nullptr ? s : s * sc[row < p.I ? 0 : 1];
+      });
+      return;
+    }
+    const uint8_t* wg = static_cast<const uint8_t*>(tbl_at(gate_, layer)) + static_cast<size_t>(e) * p.I * gu_.row_bytes;
+    const uint8_t* wu = static_cast<const uint8_t*>(tbl_at(up_, layer)) + static_cast<size_t>(e) * p.I * gu_.row_bytes;
     gated_rows(p, i0, i1, w_in, g, [&](int row) {
       float s;
-      gu_.vec_dot(p.H, &s, 0, w + static_cast<size_t>(row) * gu_.row_bytes, 0, xq, 0, 1);
+      const uint8_t* src = row < p.I ? (wg + static_cast<size_t>(row) * gu_.row_bytes)
+                                     : (wu + static_cast<size_t>(row - p.I) * gu_.row_bytes);
+      gu_.vec_dot(p.H, &s, 0, src, 0, xq, 0, 1);
       return sc == nullptr ? s : s * sc[row < p.I ? 0 : 1];
     });
   }
@@ -76,8 +99,16 @@ class GgufFormat final : public MoeFormat {
   void prefetch(int layer, int e) const override {
     MappedLru& lru = MappedLru::get();
     if (!lru.enabled()) return;
-    const size_t gu = static_cast<size_t>(2) * p.I * gu_.row_bytes, dn = static_cast<size_t>(p.H) * dn_.row_bytes;
-    lru.touch(static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + static_cast<size_t>(e) * gu, gu);
+    const size_t half = static_cast<size_t>(p.I) * gu_.row_bytes;
+    const size_t dn = static_cast<size_t>(p.H) * dn_.row_bytes;
+    const uint8_t* w_merged = gate_up_ != nullptr ? static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) : nullptr;
+    if (w_merged != nullptr) {
+      const size_t gu = 2 * half;
+      lru.touch(w_merged + static_cast<size_t>(e) * gu, gu);
+    } else {
+      lru.touch(static_cast<const uint8_t*>(tbl_at(gate_, layer)) + static_cast<size_t>(e) * half, half);
+      lru.touch(static_cast<const uint8_t*>(tbl_at(up_, layer)) + static_cast<size_t>(e) * half, half);
+    }
     lru.touch(static_cast<const uint8_t*>(tbl_at(down_, layer)) + static_cast<size_t>(e) * dn, dn);
   }
 
@@ -112,6 +143,8 @@ class GgufFormat final : public MoeFormat {
 
   const ft_ggml_cpu_api& ggml_;
   const uint64_t* gate_up_;
+  const uint64_t* gate_;
+  const uint64_t* up_;
   const uint64_t* down_;
   const uint64_t* scales_;
   ft_ggml_row_kernel gu_{}, dn_{};

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import mmap
 import os
+import threading
 
 import torch
 
@@ -19,7 +21,7 @@ from freetoken.layers.quantization.ggml_types import float_dtype, has_expert_sca
 from freetoken.utils import init_logger
 
 from .reader import GgufTensorInfo, gguf_tensor_index
-from .tensors import float_tensor, weight_scale
+from .tensors import _from_readonly_numpy, float_tensor, weight_scale
 
 logger = init_logger(__name__)
 
@@ -28,9 +30,85 @@ def _expert_rows(info: GgufTensorInfo) -> torch.Tensor:
     """[E, rows, row_bytes] packed ggml rows, or an [E, rows, K] view in the file's float dtype; the
     bank allocation that copies decides bf16 (a whole-layer float layer) or the file's dtype (a mixed one)."""
     k, rows, experts = info.ne
-    raw = torch.from_numpy(info.data()).view(experts, rows, info.nbytes // (experts * rows))
+    raw = _from_readonly_numpy(info.data()).view(experts, rows, info.nbytes // (experts * rows))
     dtype = float_dtype(info.ggml_type)
     return raw if dtype is None else raw.view(dtype)
+
+
+def _expert_tensor_spec(info: GgufTensorInfo) -> tuple[tuple[int, int, int], torch.dtype]:
+    """``((E, rows, last_dim), file_dtype)`` computed purely from GGUF metadata without touching ``info.data()``."""
+    k, rows, experts = info.ne
+    dtype = float_dtype(info.ggml_type)
+    if dtype is None:
+        return (experts, rows, info.nbytes // (experts * rows)), torch.uint8
+    return (experts, rows, k), dtype
+
+
+_READ_CHUNK_BYTES = 8 << 20
+_BLK = 4096
+
+
+def _get_scratch_mmap(
+    scratch_pool: threading.local,
+    scratch_list: list[mmap.mmap],
+    scratch_lock: threading.Lock,
+    min_bytes: int,
+) -> mmap.mmap:
+    """Reusable page-aligned anonymous mmap buffer (closed in load_gguf_expert_banks finally)."""
+    aligned = ((min_bytes + _BLK - 1) // _BLK) * _BLK
+    buf = getattr(scratch_pool, "buf", None)
+    if buf is not None and len(buf) >= aligned:
+        return buf
+    buf = mmap.mmap(-1, aligned)
+    scratch_pool.buf = buf
+    with scratch_lock:
+        scratch_list.append(buf)
+    return buf
+
+
+def _read_part_into_bank(
+    info: GgufTensorInfo,
+    dst_bank: torch.Tensor,
+    *,
+    col_offset: int,
+    file_shape: tuple[int, int, int],
+    file_dtype: torch.dtype,
+    read_range_into,
+    scratch_pool: threading.local,
+    scratch_list: list[mmap.mmap],
+    scratch_lock: threading.Lock,
+    copy_pool: ThreadPoolExecutor | None,
+) -> None:
+    """Stream one GGUF expert tensor into ``dst_bank[:, col_offset : col_offset + rows]`` via chunked O_DIRECT reads.
+
+    Never touches ``info.data()`` (the GGUF mmap), avoiding double-buffering in the page cache during weight load.
+    """
+    experts, rows_p, last_dim = file_shape
+    elsize = torch.empty((), dtype=file_dtype).element_size()
+    exp_bytes = rows_p * last_dim * elsize
+    assert exp_bytes * experts == info.nbytes, (info.name, exp_bytes * experts, info.nbytes)
+    if experts == 0 or exp_bytes == 0:
+        return
+    chunk_experts = max(1, _READ_CHUNK_BYTES // exp_bytes)
+    ranges = [(e0, min(e0 + chunk_experts, experts)) for e0 in range(0, experts, chunk_experts)]
+
+    def _read_chunk(e0: int, e1: int) -> None:
+        count = e1 - e0
+        nbytes = count * exp_bytes
+        file_off = info.offset + e0 * exp_bytes
+        scratch = _get_scratch_mmap(scratch_pool, scratch_list, scratch_lock, nbytes)
+        read_range_into(scratch, info.path, file_offset=file_off, nbytes=nbytes, workers=1, drop_cache=True)
+        view = torch.frombuffer(scratch, dtype=file_dtype, count=nbytes // elsize).view(count, rows_p, last_dim)
+        with torch.inference_mode():
+            dst_bank[e0:e1, col_offset : col_offset + rows_p].copy_(view)
+
+    if copy_pool is not None and len(ranges) > 1:
+        futures = [copy_pool.submit(_read_chunk, e0, e1) for e0, e1 in ranges]
+        for fut in futures:
+            fut.result()
+    else:
+        for e0, e1 in ranges:
+            _read_chunk(e0, e1)
 
 
 def _drop_page_cache(info: GgufTensorInfo) -> None:
@@ -74,14 +152,50 @@ def _expert_scales(gate_up: list[GgufTensorInfo], down: GgufTensorInfo, experts:
     return out
 
 
-def _mapped_layer(index, blk: str, gate_up_name: str, down: GgufTensorInfo) -> dict[str, tuple[torch.Tensor, GgufTensorInfo]] | None:
-    """The layer's banks as zero-copy views of the file mmap (with their tensors), or None when its file layout is not
-    the bank layout. Only a merged ``ffn_gate_up_exps`` of quantized rows matches ``gate_up [E, 2I, row]`` byte for byte
-    (see fuse_experts)."""
-    gate_up = index.get(gate_up_name)
-    if gate_up is None or float_dtype(gate_up.ggml_type) is not None or float_dtype(down.ggml_type) is not None:
+def _cpu_moe_supports_split_gate_up() -> bool:
+    """Whether the compiled ``_cpu_moe`` extension serves zero-copy split ``(gate, up)`` banks."""
+    try:
+        from freetoken.kernel import _cpu_moe
+
+        return bool(getattr(_cpu_moe, "supports_split_gate_up", lambda: False)())
+    except ImportError:
+        return False
+
+
+def _is_mappable_layer(gu_type: int, down_type: int) -> bool:
+    """Whether a layer's on-disk dtype layout matches the runtime bank dtype without conversion."""
+    gu_dt = float_dtype(gu_type)
+    dn_dt = float_dtype(down_type)
+    if gu_dt is None and dn_dt is None:
+        return True
+    return gu_dt is torch.bfloat16 and dn_dt is torch.bfloat16
+
+
+def _mapped_layer(index, blk: str, down: GgufTensorInfo, *, split_ok: bool):
+    """Zero-copy mmap views for one MoE layer, or ``None`` when the layer must be copied.
+
+    Returns either:
+    - ``("merged", gate_up_info, (gate_up_t, gate_up_info), (down_t, down))`` for fused ``ffn_gate_up_exps``
+    - ``("split", (gate_info, up_info), (gate_t, gate_info), (up_t, up_info), (down_t, down))`` for unfused
+      ``ffn_gate_exps`` + ``ffn_up_exps`` when ``split_ok`` is True
+    """
+    gu_name = f"{blk}.ffn_gate_up_exps.weight"
+    gate_up = index.get(gu_name)
+    if gate_up is not None:
+        if not _is_mappable_layer(gate_up.ggml_type, down.ggml_type):
+            return None
+        return ("merged", gate_up, (_expert_rows(gate_up), gate_up), (_expert_rows(down), down))
+    if not split_ok:
         return None
-    return {"gate_up": (_expert_rows(gate_up), gate_up), "down": (_expert_rows(down), down)}
+    gate = index.get(f"{blk}.ffn_gate_exps.weight")
+    up = index.get(f"{blk}.ffn_up_exps.weight")
+    if gate is None or up is None:
+        return None
+    if gate.ggml_type != up.ggml_type:
+        raise NotImplementedError(f"{blk}: gate and up experts have different ggml types")
+    if not _is_mappable_layer(gate.ggml_type, down.ggml_type):
+        return None
+    return ("split", (gate, up), (_expert_rows(gate), gate), (_expert_rows(up), up), (_expert_rows(down), down))
 
 
 _MAPPED_FDS: dict[str, int] = {}  # one read-only fd per shard, open for the process's life: the LRU drops pages through it
@@ -101,37 +215,50 @@ def register_mapped_bank(bank: torch.Tensor, info: GgufTensorInfo) -> None:
     _cpu_moe.mapped_register(bank.data_ptr(), bank.numel() * bank.element_size(), fd, info.offset)
 
 
-def _check_mapped_fits(index, num_layers: int, first_layer: int) -> None:
-    """Refuse a mapped load whose unfused layers (copied into host RAM) cannot fit what the host has free, before reading any."""
-    copied = sum(
-        index[f"blk.{first_layer + l}.ffn_{p}_exps.weight"].nbytes
-        for l in range(num_layers)
-        if f"blk.{first_layer + l}.ffn_gate_up_exps.weight" not in index
-        for p in ("gate", "up", "down")
-    )
+def _check_mapped_fits(index, num_layers: int, first_layer: int, *, split_ok: bool) -> None:
+    """Refuse a mapped load whose non-mappable layers (copied into host RAM) cannot fit what the host has free, before reading any."""
+    copied = 0
+    for l in range(num_layers):
+        blk = f"blk.{first_layer + l}"
+        down = index[f"{blk}.ffn_down_exps.weight"]
+        gu = index.get(f"{blk}.ffn_gate_up_exps.weight")
+        if gu is not None:
+            if not _is_mappable_layer(gu.ggml_type, down.ggml_type):
+                copied += gu.nbytes + down.nbytes
+            continue
+        gate = index[f"{blk}.ffn_gate_exps.weight"]
+        up = index[f"{blk}.ffn_up_exps.weight"]
+        if not (split_ok and gate.ggml_type == up.ggml_type and _is_mappable_layer(gate.ggml_type, down.ggml_type)):
+            copied += gate.nbytes + up.nbytes + down.nbytes
+    if copied == 0:
+        return
     try:
         with open("/proc/meminfo") as f:
             avail = next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable:"))
     except (OSError, StopIteration):
         return
     if copied > avail - 4 * 2**30:
+        hint = (
+            "fuse them in the file first: python -m freetoken.models.gguf.fuse_experts <every shard>"
+            if not split_ok
+            else "rebuild _cpu_moe or serve a quantized/BF16 GGUF"
+        )
         raise RuntimeError(
-            f"--moe-mapped-experts: {copied / 2**30:.1f} GiB of experts are stored as separate gate/up tensors and must be copied "
-            f"into host RAM ({avail / 2**30:.1f} GiB available); fuse them in the file first: "
-            f"python -m freetoken.models.gguf.fuse_experts <every shard>"
+            f"--moe-mapped-experts: {copied / 2**30:.1f} GiB of experts cannot be zero-copy mapped and must be copied "
+            f"into host RAM ({avail / 2**30:.1f} GiB available); {hint}"
         )
 
 
 def load_gguf_expert_banks(
     model_path: str, num_layers: int, *, first_layer: int = 0, dummy: bool = False, device: torch.device | None = None, mapped: bool = False,
 ):
-    """``ExpertBanks`` with one bank per (layer, role): pinned host banks for the offload cache, filled from the file and pinned while later layers load, or resident banks on ``device``.
+    """``ExpertBanks`` with one bank per (layer, role): pinned host banks for the offload cache, filled from the file via O_DIRECT (no mmap double-buffer) and pinned while later layers load, or resident banks on ``device``.
 
     ``mapped`` (--moe-mapped-experts): a layer whose file layout is the bank layout keeps zero-copy views of the file
     mmap, which the page cache backs (no host RAM is committed for it); any other layer is copied into a bank under the
     ambient residency plan. Every layer is then labeled PAGEABLE, so the cache serves them through the CPU executor."""
     from freetoken.moe.expert_banks import ExpertBanks
-    from freetoken.moe.host_banks import HostBank, HostResidency, PinPipeline
+    from freetoken.moe.host_banks import HostBank, HostResidency, PinPipeline, check_pin_pressure, read_range_into
 
     index = gguf_tensor_index(model_path)
     scaled = has_expert_scales({name: info.ggml_type for name, info in index.items()})
@@ -140,135 +267,231 @@ def load_gguf_expert_banks(
     roles = ("gate_up", "down", "global") if scaled else ("gate_up", "down")
     roles += ("gate_up_bias", "down_bias") if biased else ()
     sources: dict[str, list[torch.Tensor]] = {role: [] for role in roles}
+    split_sources: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
     tails: dict[str, list[int]] = {role: [] for role in roles}
     tags = []
-    if mapped and (device is not None or dummy or scaled or biased):
-        raise NotImplementedError("--moe-mapped-experts serves host banks of real, unscaled, unbiased GGUF experts")
-    mapped_bytes = n_mapped = 0
+    if mapped and (device is not None or dummy or biased):
+        raise NotImplementedError("--moe-mapped-experts serves host banks of real, unbiased GGUF experts")
+    mapped_bytes = n_mapped = n_mapped_split = 0
+    split_ok = _cpu_moe_supports_split_gate_up() if mapped else False
     if mapped:
-        _check_mapped_fits(index, num_layers, first_layer)
+        _check_mapped_fits(index, num_layers, first_layer, split_ok=split_ok)
     workers = min(8, os.cpu_count() or 4) if (device is None and not dummy) else 1
-    with (PinPipeline() if device is None else contextlib.nullcontext()) as pins, (
-        ThreadPoolExecutor(max_workers=workers) if workers > 1 else contextlib.nullcontext()
-    ) as copy_pool:
-        for layer in range(num_layers):
-            blk = f"blk.{first_layer + layer}"
-            down = index[f"{blk}.ffn_down_exps.weight"]
-            views = _mapped_layer(index, blk, f"{blk}.ffn_gate_up_exps.weight", down) if mapped else None
-            if views is not None:
-                gate = index[f"{blk}.ffn_gate_up_exps.weight"]
+    scratch_pool = threading.local()
+    scratch_list: list[mmap.mmap] = []
+    scratch_lock = threading.Lock()
+    try:
+        with (PinPipeline() if device is None else contextlib.nullcontext()) as pins, (
+            ThreadPoolExecutor(max_workers=workers) if workers > 1 else contextlib.nullcontext()
+        ) as copy_pool:
+            for layer in range(num_layers):
+                if device is None and not mapped and not dummy:
+                    if pins.aborted:
+                        break
+                    pressure = check_pin_pressure() if pins._pressure_guard else None
+                    if pressure is not None:
+                        pins.stop_pinning(pressure)
+                        if pins.aborted:
+                            break
+                blk = f"blk.{first_layer + layer}"
+                down = index[f"{blk}.ffn_down_exps.weight"]
+                mv = _mapped_layer(index, blk, down, split_ok=split_ok) if mapped else None
+                if mv is not None:
+                    kind = mv[0]
+                    if kind == "merged":
+                        _, gate_info, (gu_bank, gu_info), (dn_bank, dn_info) = mv
+                        tags.append(("ggml", type_name(gate_info.ggml_type), type_name(down.ggml_type)))
+                        tails["gate_up"].append(mmq_tail_bytes(gate_info.ggml_type, gate_info.ne[0]))
+                        tails["down"].append(mmq_tail_bytes(down.ggml_type, down.ne[0]))
+                        sources["gate_up"].append(gu_bank)
+                        sources["down"].append(dn_bank)
+                        mapped_bytes += gu_bank.numel() * gu_bank.element_size() + dn_bank.numel() * dn_bank.element_size()
+                        register_mapped_bank(gu_bank, gu_info)
+                        register_mapped_bank(dn_bank, dn_info)
+                        if scaled:
+                            experts = gu_bank.shape[0]
+                            tails["global"].append(0)
+                            g_host = HostBank((experts, 4), torch.float32)
+                            g_host.tensor.copy_(_expert_scales([gate_info], down, experts))
+                            sources["global"].append(g_host.tensor)
+                    else:
+                        _, (gate_info, up_info), (g_bank, g_info), (u_bank, u_info), (dn_bank, dn_info) = mv
+                        tags.append(("ggml", type_name(gate_info.ggml_type), type_name(down.ggml_type)))
+                        tails["gate_up"].append(mmq_tail_bytes(gate_info.ggml_type, gate_info.ne[0]))
+                        tails["down"].append(mmq_tail_bytes(down.ggml_type, down.ne[0]))
+                        experts = g_bank.shape[0]
+                        meta_gu = torch.empty(
+                            (experts, g_bank.shape[1] + u_bank.shape[1], g_bank.shape[2]),
+                            dtype=g_bank.dtype,
+                            device="meta",
+                        )
+                        sources["gate_up"].append(meta_gu)
+                        sources["down"].append(dn_bank)
+                        split_sources.setdefault("gate_up", {})[layer] = (g_bank, u_bank)
+                        mapped_bytes += (
+                            g_bank.numel() * g_bank.element_size()
+                            + u_bank.numel() * u_bank.element_size()
+                            + dn_bank.numel() * dn_bank.element_size()
+                        )
+                        register_mapped_bank(g_bank, g_info)
+                        register_mapped_bank(u_bank, u_info)
+                        register_mapped_bank(dn_bank, dn_info)
+                        if scaled:
+                            tails["global"].append(0)
+                            g_host = HostBank((experts, 4), torch.float32)
+                            g_host.tensor.copy_(_expert_scales([gate_info, up_info], down, experts))
+                            sources["global"].append(g_host.tensor)
+                        n_mapped_split += 1
+                    n_mapped += 1
+                    continue
+                if f"{blk}.ffn_gate_up_exps.weight" in index:
+                    gate = index[f"{blk}.ffn_gate_up_exps.weight"]
+                    parts = [gate]
+                else:
+                    gate, up = index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]
+                    if gate.ggml_type != up.ggml_type:
+                        raise NotImplementedError(f"{blk}: gate and up experts have different ggml types")
+                    parts = [gate, up]
                 tags.append(("ggml", type_name(gate.ggml_type), type_name(down.ggml_type)))
                 tails["gate_up"].append(mmq_tail_bytes(gate.ggml_type, gate.ne[0]))
                 tails["down"].append(mmq_tail_bytes(down.ggml_type, down.ne[0]))
-                for role, (bank, info) in views.items():
-                    sources[role].append(bank)
-                    mapped_bytes += bank.numel() * bank.element_size()
-                    register_mapped_bank(bank, info)
-                n_mapped += 1
-                continue
-            if f"{blk}.ffn_gate_up_exps.weight" in index:
-                gate = index[f"{blk}.ffn_gate_up_exps.weight"]
-                parts = [gate]
-            else:
-                gate, up = index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]
-                if gate.ggml_type != up.ggml_type:
-                    raise NotImplementedError(f"{blk}: gate and up experts have different ggml types")
-                parts = [gate, up]
-            tags.append(("ggml", type_name(gate.ggml_type), type_name(down.ggml_type)))
-            tails["gate_up"].append(mmq_tail_bytes(gate.ggml_type, gate.ne[0]))
-            tails["down"].append(mmq_tail_bytes(down.ggml_type, down.ne[0]))
-            if scaled:
-                tails["global"].append(0)
-            if biased:
-                tails["gate_up_bias"].append(0)
-                tails["down_bias"].append(0)
-            # a whole-layer float layer runs the bf16 fused MoE; a mixed float/quant layer keeps the float half's own dtype
-            pure_float = float_dtype(gate.ggml_type) is not None and float_dtype(down.ggml_type) is not None
-            rows = [_expert_rows(info) for info in parts]
-            d = _expert_rows(down)
-            gate_up_shape = (rows[0].shape[0], sum(r.shape[1] for r in rows), rows[0].shape[2])
-            experts = rows[0].shape[0]
-            gu_dtype, down_dtype = (torch.bfloat16, torch.bfloat16) if pure_float else (rows[0].dtype, d.dtype)
-            if device is None:
-                host = {"gate_up": HostBank(gate_up_shape, gu_dtype), "down": HostBank(tuple(d.shape), down_dtype)}
                 if scaled:
-                    host["global"] = HostBank((experts, 4), torch.float32)
-                banks = {role: bank.tensor for role, bank in host.items()}
-            else:
-                banks = {
-                    "gate_up": _device_bank(gate_up_shape, gate.ggml_type, gate.ne[0], gu_dtype, device),
-                    "down": _device_bank(tuple(d.shape), down.ggml_type, down.ne[0], down_dtype, device),
-                }
-                if scaled:
-                    banks["global"] = torch.empty(experts, 4, dtype=torch.float32, device=device)
-            if scaled:
-                banks["global"].copy_(_expert_scales(parts, down, experts))
-            if biased:
-                missing = [f"{blk}.ffn_{p}_exps.bias" for p in ("gate", "up", "down") if f"{blk}.ffn_{p}_exps.bias" not in index]
-                if missing:
-                    raise NotImplementedError(f"{model_path}: {', '.join(missing)}: the per-expert biases ship on every layer of a gpt-oss file")
-                # gpt-oss per-expert biases: gate|up as one [E, 2I] row block, down as [E, H]
-                gate_b, up_b, down_b = (
-                    float_tensor(index[f"{blk}.ffn_{p}_exps.bias"]).to(torch.bfloat16) for p in ("gate", "up", "down")
-                )
-                gate_up_bias, down_bias = torch.cat([gate_b, up_b], dim=1), down_b
-                for role, rows_bias in (("gate_up_bias", gate_up_bias), ("down_bias", down_bias)):
-                    if rows_bias.shape[0] != experts:
-                        raise NotImplementedError(f"{blk}.{role}: {tuple(rows_bias.shape)} for {experts} experts")
-                    if device is None:
-                        host[role] = HostBank(tuple(rows_bias.shape), torch.bfloat16)
-                        banks[role] = host[role].tensor
-                    else:
-                        banks[role] = torch.empty_like(rows_bias, device=device)
-                    banks[role].copy_(rows_bias)
-            if dummy:
-                banks["gate_up"].zero_()
-                banks["down"].zero_()
+                    tails["global"].append(0)
                 if biased:
-                    banks["gate_up_bias"].zero_()
-                    banks["down_bias"].zero_()
-            else:
-                if copy_pool is not None and experts >= workers * 2:
-                    step = (experts + workers - 1) // workers
-
-                    def _copy_chunk(e0: int, e1: int) -> None:
-                        with torch.inference_mode():
-                            col = 0
-                            for r in rows:
-                                banks["gate_up"][e0:e1, col : col + r.shape[1]].copy_(r[e0:e1])
-                                col += r.shape[1]
-                            banks["down"][e0:e1].copy_(d[e0:e1])
-
-                    futures = [
-                        copy_pool.submit(_copy_chunk, e0, min(e0 + step, experts))
-                        for e0 in range(0, experts, step)
-                    ]
-                    for fut in futures:
-                        fut.result()
+                    tails["gate_up_bias"].append(0)
+                    tails["down_bias"].append(0)
+                # a whole-layer float layer runs the bf16 fused MoE; a mixed float/quant layer keeps the float half's own dtype
+                pure_float = float_dtype(gate.ggml_type) is not None and float_dtype(down.ggml_type) is not None
+                part_specs = [_expert_tensor_spec(info) for info in parts]
+                down_shape, file_down_dtype = _expert_tensor_spec(down)
+                experts = part_specs[0][0][0]
+                gate_up_shape = (experts, sum(s[0][1] for s in part_specs), part_specs[0][0][2])
+                gu_dtype, down_dtype = (torch.bfloat16, torch.bfloat16) if pure_float else (part_specs[0][1], file_down_dtype)
+                if device is None:
+                    host = {"gate_up": HostBank(gate_up_shape, gu_dtype), "down": HostBank(down_shape, down_dtype)}
+                    if scaled:
+                        host["global"] = HostBank((experts, 4), torch.float32)
+                    banks = {role: bank.tensor for role, bank in host.items()}
                 else:
-                    start = 0
-                    for r in rows:
-                        banks["gate_up"][:, start : start + r.shape[1]].copy_(r)
-                        start += r.shape[1]
-                    banks["down"].copy_(d)
-                for info in (*parts, down):
-                    _drop_page_cache(info)
-            if device is None:
-                pins(layer, host)
-            for role, bank in banks.items():
-                sources[role].append(bank)
-    total = sum(t.numel() * t.element_size() for ts in sources.values() for t in ts)
+                    banks = {
+                        "gate_up": _device_bank(gate_up_shape, gate.ggml_type, gate.ne[0], gu_dtype, device),
+                        "down": _device_bank(down_shape, down.ggml_type, down.ne[0], down_dtype, device),
+                    }
+                    if scaled:
+                        banks["global"] = torch.empty(experts, 4, dtype=torch.float32, device=device)
+                if scaled:
+                    banks["global"].copy_(_expert_scales(parts, down, experts))
+                if biased:
+                    missing = [f"{blk}.ffn_{p}_exps.bias" for p in ("gate", "up", "down") if f"{blk}.ffn_{p}_exps.bias" not in index]
+                    if missing:
+                        raise NotImplementedError(f"{model_path}: {', '.join(missing)}: the per-expert biases ship on every layer of a gpt-oss file")
+                    # gpt-oss per-expert biases: gate|up as one [E, 2I] row block, down as [E, H]
+                    gate_b, up_b, down_b = (
+                        float_tensor(index[f"{blk}.ffn_{p}_exps.bias"]).to(torch.bfloat16) for p in ("gate", "up", "down")
+                    )
+                    gate_up_bias, down_bias = torch.cat([gate_b, up_b], dim=1), down_b
+                    for role, rows_bias in (("gate_up_bias", gate_up_bias), ("down_bias", down_bias)):
+                        if rows_bias.shape[0] != experts:
+                            raise NotImplementedError(f"{blk}.{role}: {tuple(rows_bias.shape)} for {experts} experts")
+                        if device is None:
+                            host[role] = HostBank(tuple(rows_bias.shape), torch.bfloat16)
+                            banks[role] = host[role].tensor
+                        else:
+                            banks[role] = torch.empty_like(rows_bias, device=device)
+                        banks[role].copy_(rows_bias)
+                if dummy:
+                    banks["gate_up"].zero_()
+                    banks["down"].zero_()
+                    if biased:
+                        banks["gate_up_bias"].zero_()
+                        banks["down_bias"].zero_()
+                elif device is None:
+                    # Direct O_DIRECT reads (with pread+DONTNEED fallback) bypass reader.data() mmap completely.
+                    if len(parts) == 1 and gu_dtype == part_specs[0][1]:
+                        read_range_into(
+                            host["gate_up"].memoryview(), parts[0].path,
+                            file_offset=parts[0].offset, nbytes=parts[0].nbytes,
+                            workers=workers, drop_cache=True,
+                        )
+                    else:
+                        col = 0
+                        for info, (p_shape, p_dtype) in zip(parts, part_specs):
+                            _read_part_into_bank(
+                                info, banks["gate_up"], col_offset=col,
+                                file_shape=p_shape, file_dtype=p_dtype,
+                                read_range_into=read_range_into,
+                                scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
+                                copy_pool=copy_pool,
+                            )
+                            col += p_shape[1]
+                    if down_dtype == file_down_dtype:
+                        read_range_into(
+                            host["down"].memoryview(), down.path,
+                            file_offset=down.offset, nbytes=down.nbytes,
+                            workers=workers, drop_cache=True,
+                        )
+                    else:
+                        _read_part_into_bank(
+                            down, banks["down"], col_offset=0,
+                            file_shape=down_shape, file_dtype=file_down_dtype,
+                            read_range_into=read_range_into,
+                            scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
+                            copy_pool=copy_pool,
+                        )
+                else:
+                    col = 0
+                    for info, (p_shape, p_dtype) in zip(parts, part_specs):
+                        _read_part_into_bank(
+                            info, banks["gate_up"], col_offset=col,
+                            file_shape=p_shape, file_dtype=p_dtype,
+                            read_range_into=read_range_into,
+                            scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
+                            copy_pool=copy_pool,
+                        )
+                        col += p_shape[1]
+                    _read_part_into_bank(
+                        down, banks["down"], col_offset=0,
+                        file_shape=down_shape, file_dtype=file_down_dtype,
+                        read_range_into=read_range_into,
+                        scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
+                        copy_pool=copy_pool,
+                    )
+                if device is None:
+                    pins(layer, host)
+                for role, bank in banks.items():
+                    sources[role].append(bank)
+    finally:
+        for buf in scratch_list:
+            try:
+                buf.close()
+            except Exception:
+                pass
+    total = 0
+    for role, ts in sources.items():
+        sp_role = split_sources.get(role, {})
+        for l_idx, t in enumerate(ts):
+            if l_idx in sp_role:
+                g_t, u_t = sp_role[l_idx]
+                total += g_t.numel() * g_t.element_size() + u_t.numel() * u_t.element_size()
+            else:
+                total += t.numel() * t.element_size()
     if mapped:
+        split_note = f" ({n_mapped_split} unfused split gate/up)" if n_mapped_split else ""
         logger.info_rank0(
             f"GGUF expert banks: {num_layers} layers, {total / 2**30:.1f} GiB; {mapped_bytes / 2**30:.1f} GiB in {n_mapped} layers "
-            f"mapped from the file (page cache), {(total - mapped_bytes) / 2**30:.1f} GiB copied to host RAM"
+            f"mapped from the file{split_note} (page cache), {(total - mapped_bytes) / 2**30:.1f} GiB copied to host RAM"
         )
     else:
         logger.info_rank0(f"GGUF expert banks: {num_layers} layers, {total / 2**30:.1f} GiB {'on ' + str(device) if device is not None else 'in host RAM'}")
+    layer_residency = (
+        [HostResidency.PAGEABLE.value] * num_layers
+        if mapped
+        else (pins.layer_residency(num_layers) if device is None and pins.has_degraded else None)
+    )
     # the _bias formats are the gguf layouts plus the per-expert bias bank rows (_BANK_SCHEMAS)
     return ExpertBanks(
         ("gguf_scaled" if scaled else "gguf") + ("_bias" if biased else ""), sources, kind=QuantKind.GGUF, kernel="ggml", layout=None,
-        layer_tags=tags, row_tail_bytes=tails, layer_residency=[HostResidency.PAGEABLE.value] * num_layers if mapped else None,
+        layer_tags=tags, row_tail_bytes=tails, layer_residency=layer_residency, split_sources=split_sources or None,
     )
 
 

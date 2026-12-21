@@ -55,6 +55,8 @@ class ExpertBanks:
     layer_formats: list[str] | None = None
     # the residency plan holding DEFERRED layers' banks, for host_banks.probe_pin; None when nothing was deferred
     deferred_plan: object | None = None
+    # optional split (gate, up) mmap views for zero-copy unfused mapped layers: canonical role -> {layer_id: (gate, up)}
+    split_sources: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor]]] | None = field(default=None)
 
 
 def _dummy_fill(role: str, tensor: torch.Tensor) -> None:
@@ -338,6 +340,8 @@ def load_expert_banks(
     resident: bool = False,
     mapped: bool = False,
     layer_methods: list | None = None,
+    pin_limit_bytes: int | None = None,
+    allow_degrade: bool = True,
 ) -> ExpertBanks:
     """Load (or fabricate, with ``dummy=True``) the expert banks. Two paths, both returning
     the same normalized ``ExpertBanks`` and both pinning after fill:
@@ -432,7 +436,9 @@ def load_expert_banks(
             raise ValueError("the experts of a raw checkpoint are packed by the offload layers' MoE quant method; pass method=")
         return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident)
 
-    with requested_residency(layer_residency) as residency_plan:
+    with requested_residency(
+        layer_residency, pin_limit_bytes=pin_limit_bytes, allow_degrade=allow_degrade,
+    ) as residency_plan:
         try:
             banks = _build(parallel)
         except NotImplementedError as exc:

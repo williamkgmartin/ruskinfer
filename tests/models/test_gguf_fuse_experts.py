@@ -190,7 +190,12 @@ def test_mapped_copies_unfused_layers(tmp_path):
     rng = np.random.default_rng(5)
     p = tmp_path / "m.gguf"
     _bank_model(p, rng)
-    ref, got = _load(p, mapped=False), _load(p, mapped=True)  # nothing fused: every layer is copied, pageable
+    ref, got = _load(p, mapped=False), _load(p, mapped=True)  # unfused quantized layers zero-copy map via split_sources
     assert got.layer_residency == ["pageable", "pageable"]
-    for a, b in zip(ref.sources["gate_up"], got.sources["gate_up"]):
-        assert torch.equal(a, b)
+    assert got.split_sources is not None and set(got.split_sources["gate_up"]) == {0, 1}
+    for l in range(2):
+        assert got.sources["gate_up"][l].is_meta
+        g_t, u_t = got.split_sources["gate_up"][l]
+        assert not g_t.is_pinned() and not u_t.is_pinned()
+        assert torch.equal(torch.cat([g_t, u_t], dim=1), ref.sources["gate_up"][l])
+        assert torch.equal(got.sources["down"][l], ref.sources["down"][l])

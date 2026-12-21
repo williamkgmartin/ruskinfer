@@ -68,6 +68,13 @@ class MappedLru {
       if (it != map_.end()) {
         lru_.splice(lru_.begin(), lru_, it->second);
         ++hits_;
+        if (it->second->second < (b - a)) {
+          bytes_ += static_cast<int64_t>((b - a) - it->second->second);
+          it->second->second = b - a;
+          evict_locked(a);
+          queue(a, b, nullptr);
+          return;
+        }
       } else {
         lru_.emplace_front(a, b - a);
         map_.emplace(a, lru_.begin());

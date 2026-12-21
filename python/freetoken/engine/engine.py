@@ -894,36 +894,59 @@ class Engine:
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
         probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
         mapped = _check_mapped_experts(config, method, layer_methods)
-        if mapped:
-            from freetoken.moe.host_banks import HostResidency
+        import freetoken.lora as _ft_lora
+        from freetoken.moe.host_banks import HostResidency, _wddm
 
-            # every layer decodes on the CPU executor from the file mmap (hybrid: plus the locked fetch into its own GPU slots);
+        has_expert_lora = bool(getattr(_ft_lora.STATE, "has_expert_lora", False))
+        has_bias = bool(getattr(getattr(method, "cfg", None), "has_bias", False))
+        can_degrade = (
+            config.moe_strategy in ("hybrid", "cpu", "offload")
+            and not has_expert_lora
+            and not has_bias
+            and layer_methods is None
+            and _cpu_moe_executor_viable(config.model_config)
+        )
+        pin_limit_bytes: int | None = None
+        if mapped:
+            # every layer streams from the file mmap (hybrid/cpu: CPU executor + optional locked fetch;
+            # offload: GPU decode with exact routed-expert LoRA, fetching routed rows through pinned staging);
             # the loader registers the mapped banks with the expert residency LRU (cpu_moe/mapped_lru.h), budgeted after the load
             probe = False
             cpu_layer_ids = frozenset(range(num_moe_layers))
             requested_residency = [HostResidency.PAGEABLE.value] * num_moe_layers
-            decode_target, split_residency = config.model_config.decode_target, True
+            decode_target, split_residency = (
+                ("gpu", True) if config.moe_strategy == "offload" else (config.model_config.decode_target, True)
+            )
             if config.moe_prefill_overlap:
                 logger.info_rank0("--moe-mapped-experts: disabling MoE prefill overlap (mapped layers prefill via synchronous pageable copies)")
                 object.__setattr__(config, "moe_prefill_overlap", False)
         elif probe:
-            from freetoken.moe.host_banks import HostResidency
-
             requested_residency = [HostResidency.DEFERRED.value] * num_moe_layers
             cpu_layer_ids, decode_target, split_residency = frozenset(), None, False
         else:
             reserved = self._host_tables_bytes + staging_reserve(config, lambda: _bank_bytes(config, method, layer_methods))
+            pin_limit_bytes = _pin_budget_bytes(reserved)
             cpu_layer_ids = _resolve_cpu_layers(config, num_moe_layers, reserved=reserved, method=method)
-            _check_pin_budget(config, reserved=reserved, method=method, layer_methods=layer_methods)
+            if (
+                config.moe_strategy == "hybrid"
+                and not config.moe_cpu_layers
+                and not cpu_layer_ids
+                and can_degrade
+                and pin_limit_bytes is not None
+            ):
+                bb = _bank_bytes(config, method, layer_methods)
+                if bb and bb > pin_limit_bytes:
+                    cpu_layer_ids = _auto_cpu_layers(config, num_moe_layers, reserved=reserved, method=method)
+            if not cpu_layer_ids:
+                _check_pin_budget(config, reserved=reserved, method=method, layer_methods=layer_methods)
             decode_target, split_residency = self._residency_split(
-                config, cpu_layer_ids, method, capped=_pin_budget_bytes(reserved) is not None, layer_methods=layer_methods
+                config, cpu_layer_ids, method, capped=pin_limit_bytes is not None, layer_methods=layer_methods
             )
             requested_residency = None
             if split_residency:
-                from freetoken.moe.host_banks import HostResidency
-
+                overflow_residency = HostResidency.LOCKED.value if _wddm() else HostResidency.PAGEABLE.value
                 requested_residency = [
-                    HostResidency.LOCKED.value if i in cpu_layer_ids
+                    overflow_residency if i in cpu_layer_ids
                     else HostResidency.PINNED.value
                     for i in range(config.model_config.num_moe_layers)
                 ]
@@ -944,9 +967,27 @@ class Engine:
                     layer_residency=requested_residency,
                     layer_methods=layer_methods,
                     mapped=mapped,
+                    pin_limit_bytes=pin_limit_bytes,
+                    allow_degrade=can_degrade,
                 )
         except PinFailed as exc:
             raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
+        if not mapped and not probe and banks.layer_residency is not None:
+            degraded = frozenset(
+                i for i, r in enumerate(banks.layer_residency)
+                if r != HostResidency.PINNED.value and i not in cpu_layer_ids
+            )
+            if degraded:
+                cpu_layer_ids = cpu_layer_ids | degraded
+                split_residency = True
+                if decode_target == "gpu":
+                    decode_target = "cpu"
+                if config.moe_prefill_overlap:
+                    object.__setattr__(config, "moe_prefill_overlap", False)
+                logger.warning_rank0(
+                    f"host-RAM pressure/pin ceiling degraded layers {sorted(degraded)} to PAGEABLE on the CPU executor; "
+                    f"disabled MoE prefill overlap"
+                )
         banks, probed, staging = settle_banks(config, banks, probe=probe, has_locked=split_residency)
         if probe:
             cpu_layer_ids = probed
@@ -1068,7 +1109,13 @@ class Engine:
         cache.cpu_layer_ids = cpu_layer_ids
         if locked_fetch:
             cache.locked_hybrid = cpu_layer_ids
-        cache.set_bank_sources(banks.sources, layer_residency=banks.layer_residency, layer_tags=layer_tags, row_tail_bytes=banks.row_tail_bytes)
+        cache.set_bank_sources(
+            banks.sources,
+            layer_residency=banks.layer_residency,
+            layer_tags=layer_tags,
+            row_tail_bytes=banks.row_tail_bytes,
+            split_sources=banks.split_sources,
+        )
         cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
         # Must be set before CUDA graph capture so the (device-side) accumulation ops are
         # captured and re-run on every decode replay.
@@ -1874,12 +1921,12 @@ def _check_mapped_experts(config: EngineConfig, method, layer_methods) -> bool:
     """Whether --moe-mapped-experts applies; rejects the setups it cannot serve before any bank is read."""
     if not config.moe_mapped_experts:
         return False
-    if config.moe_strategy not in ("hybrid", "cpu"):
-        raise ValueError(f"--moe-mapped-experts decodes every MoE layer on the CPU executor: use --moe-strategy hybrid or cpu, not {config.moe_strategy}")
+    if config.moe_strategy not in ("hybrid", "cpu", "offload"):
+        raise ValueError(f"--moe-mapped-experts requires --moe-strategy hybrid, cpu, or offload, not {config.moe_strategy}")
     if layer_methods is not None or method is None or method.kind is not QuantKind.GGUF:
         raise ValueError("--moe-mapped-experts serves GGUF experts only (one quant method on every MoE layer)")
     if config.moe_cpu_layers:
-        raise ValueError("--moe-mapped-experts already puts every MoE layer on the CPU executor; drop --moe-cpu-layers")
+        raise ValueError("--moe-mapped-experts already puts every MoE layer on unpinned mapped banks; drop --moe-cpu-layers")
     return True
 
 
@@ -1925,21 +1972,36 @@ def _cpu_moe_executor_viable(model_config) -> bool:
 
 
 def _pin_budget_bytes(reserved: int = 0) -> int | None:
-    """Bytes this process can still safely cudaHostRegister, or None when the platform does not cap pinning (plain Linux).
+    """Bytes this process can still safely cudaHostRegister, or None when explicitly unlimited.
 
-    WSL's WDDM-backed CUDA caps pinning near half of RAM, shared across processes -- budget 40%. FREETOKEN_PIN_BUDGET_GB overrides anywhere. ``reserved`` subtracts host bytes already pinned outside the expert banks (qwen4_exp's PLE table)."""
-    if env := os.environ.get("FREETOKEN_PIN_BUDGET_GB"):
-        cap = int(float(env) * 2**30)
-    elif not hasattr(os, "uname") or "microsoft" not in os.uname().release.lower():  # WSL kernel tag
-        return None
-    else:
+    WSL's WDDM-backed CUDA caps pinning near half of RAM, shared across processes -- budget 40%.
+    Native Linux: ``total - FREETOKEN_PIN_RESERVE_GB (default 4) - reserved``, with total clamped by any cgroup limit.
+    Banks take the same RAM pinned or pageable, so this only stops pinning from claiming the OS's last few GiB.
+    ``FREETOKEN_PIN_BUDGET_GB`` overrides anywhere (``unlimited``/``none``/``off`` disables the ceiling).
+    ``reserved`` subtracts host bytes already pinned outside the expert banks (qwen4_exp's PLE table, host embeddings)."""
+    from freetoken.moe.host_banks import host_pin_ceiling_bytes, pin_budget_override
+
+    is_set, cap = pin_budget_override()
+    if is_set:
+        return None if cap is None else max(0, cap - reserved)
+    if hasattr(os, "uname") and "microsoft" in os.uname().release.lower():  # WSL kernel tag
         cap = int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * 0.4)
-    return max(0, cap - reserved)
+        return max(0, cap - reserved)
+    return host_pin_ceiling_bytes(reserved_bytes=reserved)
 
 
 def _bank_bytes(config: EngineConfig, method=None, layer_methods=None) -> int | None:
+    from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
     from freetoken.moe.expert_banks import bank_bytes_estimate, ftw_bank_bytes
 
+    if config.model_path and is_gguf_path(config.model_path):
+        try:
+            idx = gguf_tensor_index(config.model_path)
+            total = sum(info.nbytes for name, info in idx.items() if "_exps." in name)
+            if total > 0:
+                return total
+        except Exception:
+            pass
     return ftw_bank_bytes(config.model_path) or bank_bytes_estimate(config.model_config, method, layer_methods)
 
 
@@ -1947,21 +2009,23 @@ def _pin_hint(reserved: int) -> str:
     if _pin_budget_bytes(reserved) is None:
         return "the expert banks need more page-locked host RAM than this host has; free host RAM or serve a smaller model"
     return (
-        "pass --moe-cpu-layers auto to lock the layers over the pin budget for CPU decode, "
+        "pass --moe-cpu-layers auto to leave layers over the pin ceiling pageable for CPU decode, "
         "or --moe-cpu-layers <count|fraction|ids> to choose them yourself"
     )
 
 
 def _check_pin_budget(config: EngineConfig, *, reserved: int, method=None, layer_methods=None) -> None:
-    """Stop a plain offload boot whose banks exceed a known pin budget before any bank is read."""
+    """Stop a plain offload boot whose banks exceed the host pin budget before any bank is read."""
     if config.moe_cpu_layers or config.moe_strategy not in ("offload", "hybrid"):
         return
     budget = _pin_budget_bytes(reserved)
     bank_bytes = _bank_bytes(config, method, layer_methods) if budget is not None else None
     if bank_bytes and bank_bytes > budget:
+        is_wsl = hasattr(os, "uname") and "microsoft" in os.uname().release.lower()
+        why = "WSL caps CUDA pinning" if is_wsl else "host-RAM pin ceiling"
         raise ValueError(
             f"expert banks need {bank_bytes / 2**30:.1f} GiB of pinned host RAM but the pin budget is "
-            f"{budget / 2**30:.1f} GiB (WSL caps CUDA pinning; FREETOKEN_PIN_BUDGET_GB overrides); {_pin_hint(reserved)}"
+            f"{budget / 2**30:.1f} GiB ({why}; FREETOKEN_PIN_BUDGET_GB overrides); {_pin_hint(reserved)}"
         )
 
 

@@ -51,6 +51,12 @@ On unified-memory hosts where GPU and CPU share DRAM, low-level `auto` resolves 
 ### Hosts that cap pinned memory (WSL)
 WSL2 caps CUDA pinned memory near half of system RAM. With `--moe-cpu-layers auto`, RuskInfer loads expert banks and pins layers from the middle out until CUDA refuses a pin, keeping remaining layers OS-locked and staging misses into a small pinned buffer. Override via `FREETOKEN_PIN_BUDGET_GB` if needed.
 
+### Host-RAM pin ceiling (native Linux)
+Expert banks are loaded with O_DIRECT reads, so a model's experts do not also sit in the page cache during load. Pinning a bank takes no extra RAM, so on native Linux the only default limit is a backstop: page-locked bytes stay below total RAM (clamped by any cgroup limit, such as a `systemd-run -p MemoryMax=` unit) minus `FREETOKEN_PIN_RESERVE_GB` (default 4) and the LoRA tensors. Layers over the ceiling stay pageable and decode on the CPU executor.
+
+- `FREETOKEN_PIN_BUDGET_GB=<GiB>` sets the ceiling explicitly; `FREETOKEN_PIN_BUDGET_GB=unlimited` removes it.
+- `FREETOKEN_PIN_PRESSURE_GUARD`: `warn` (default) logs when memory PSI `full avg10` passes `FREETOKEN_PIN_PSI_FULL_AVG10` (default 25%) while pinning; `1` stops pinning at that point (remaining layers stay pageable, or the load aborts when they cannot); `0` skips the check.
+
 ### NVLink-C2C Hosts (GH200 / GB200)
 On ~450 GB/s coherent host links, set `FREETOKEN_H2D_BLOCKS_PER_BANK=32` with `--moe-strategy offload` and re-run `ruskinfer bench bw` to saturate the gather bandwidth.
 

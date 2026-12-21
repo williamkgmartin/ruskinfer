@@ -301,42 +301,91 @@ def _plan(model_config, op_names: dict[str, object]):
     return plan
 
 
-def _unpack_expert_ab(d: dict[str, torch.Tensor], num_experts: int) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
-    """Decode one adapter's routed-expert ``(lora_a, lora_b[, lora_map])`` into ``{expert_id: (A, B)}`` (non-zero only)."""
-    A, B = d["a"], d["b"]  # [K_or_E, r, in], [K_or_E, out, r]
+def _view_float_tensor(info) -> torch.Tensor:
+    """Zero-copy view of a float GGUF tensor in its file dtype (no full float32 copy)."""
+    from freetoken.models.gguf.tensors import table_matrix
+
+    return table_matrix(info)
+
+
+def _drop_gguf_mmap_cache(path: str) -> None:
+    """Drop page-cache backing of a loaded LoRA GGUF shard after copying weights to device."""
+    import ctypes
+    import os
+
+    from freetoken.models.gguf.reader import _reader, gguf_split_paths
+
+    try:
+        paths = gguf_split_paths(path)
+    except Exception:
+        paths = (path,)
+    libc = ctypes.CDLL(None, use_errno=True)
+    for sp in paths:
+        try:
+            mm = _reader(sp).data
+            libc.madvise(ctypes.c_void_p(mm.ctypes.data), ctypes.c_size_t(mm.nbytes), 4)  # MADV_DONTNEED
+        except (OSError, AttributeError, ValueError):
+            pass
+        try:
+            fd = os.open(sp, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def _unpack_expert_ab_info(
+    info_dict: dict[str, object],
+    num_experts: int,
+    *,
+    adj: float,
+    dtype: torch.dtype,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+    """Decode one adapter's routed-expert ``(lora_a, lora_b[, lora_map])`` infos directly into ``dtype`` (non-zero only)."""
+    A = _view_float_tensor(info_dict["a"])  # [K_or_E, r, in]
+    B = _view_float_tensor(info_dict["b"])  # [K_or_E, out, r]
     out: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-    if "map" in d:
-        emap = d["map"]  # [E, 2] -> (slot, is_zero)
+    scale = adj != 1.0
+
+    def _convert(a_e: torch.Tensor, b_e: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        a_out = a_e.to(dtype=dtype)
+        b_out = (b_e.float() * adj).to(dtype=dtype) if scale else b_e.to(dtype=dtype)
+        return a_out, b_out
+
+    if "map" in info_dict:
+        emap = _view_float_tensor(info_dict["map"])  # [E, 2] -> (slot, is_zero)
         for e in range(min(num_experts, emap.shape[0])):
             if float(emap[e, 1].item()) == 0.0:
                 slot = int(round(float(emap[e, 0].item())))
                 a_e, b_e = A[slot], B[slot]
                 if a_e.any() or b_e.any():
-                    out[e] = (a_e, b_e)
+                    out[e] = _convert(a_e, b_e)
     else:
         for e in range(min(num_experts, A.shape[0])):
             a_e, b_e = A[e], B[e]
             if a_e.any() or b_e.any():
-                out[e] = (a_e, b_e)
+                out[e] = _convert(a_e, b_e)
     return out
 
 
 def _attach_expert_adapters(
     model,
-    adapters_exp: list[dict[tuple[int, str], dict[str, torch.Tensor]]],
+    adapters_exp_infos: list[dict[tuple[int, str], dict[str, object]]],
     ref_ranks: list[int],
     device: torch.device,
     dtype: torch.dtype,
 ) -> tuple[int, int]:
-    """Attach ``_ExpertLora`` onto each adapted ``MoELayer``. Returns ``(n_layers, nbytes)``."""
+    """Stream ``_ExpertLora`` layer-by-layer directly into ``dtype`` on ``device``. Returns ``(n_layers, nbytes)``."""
     from freetoken.layers.base import iter_ops
     from freetoken.layers.moe import MoELayer
 
     moe_by_layer: dict[int, MoELayer] = {
         op.layer_id: op for op in iter_ops(model) if isinstance(op, MoELayer) and op.layer_id is not None
     }
-    n_adapters = len(adapters_exp)
-    layers_adapted = sorted({l for ad in adapters_exp for (l, _) in ad})
+    n_adapters = len(adapters_exp_infos)
+    layers_adapted = sorted({l for ad in adapters_exp_infos for (l, _) in ad})
     total_bytes = 0
     attached_layers = 0
 
@@ -348,25 +397,40 @@ def _attach_expert_adapters(
         H = moe.hidden_size
         I = moe.intermediate_size
 
-        # Unpack each adapter's gate_up (merged or separate gate/up) and down per expert
+        # Unpack only layer l across adapters directly in target dtype
         per_ad_gu: list[dict[int, tuple[torch.Tensor, torch.Tensor]]] = []
         per_ad_d: list[dict[int, tuple[torch.Tensor, torch.Tensor]]] = []
         r_gu = 0
         r_d = 0
         active_experts: set[int] = set()
 
-        for ad in adapters_exp:
+        for k_ad, ad in enumerate(adapters_exp_infos):
             gu_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             if (l, "ffn_gate_up_exps") in ad:
-                gu_map = _unpack_expert_ab(ad[(l, "ffn_gate_up_exps")], E)
+                info_gu = ad[(l, "ffn_gate_up_exps")]
+                r_cur = tuple(reversed(info_gu["a"].ne))[1]
+                adj = float(ref_ranks[k_ad]) / float(r_cur)
+                gu_map = _unpack_expert_ab_info(info_gu, E, adj=adj, dtype=dtype)
             else:
-                g_map = _unpack_expert_ab(ad[(l, "ffn_gate_exps")], E) if (l, "ffn_gate_exps") in ad else {}
-                u_map = _unpack_expert_ab(ad[(l, "ffn_up_exps")], E) if (l, "ffn_up_exps") in ad else {}
-                for e in sorted(set(g_map) | set(u_map)):
-                    ag, bg = g_map.get(e, (None, None))
-                    au, bu = u_map.get(e, (None, None))
+                g_raw: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                u_raw: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                if (l, "ffn_gate_exps") in ad:
+                    info_g = ad[(l, "ffn_gate_exps")]
+                    g_raw = _unpack_expert_ab_info(info_g, E, adj=1.0, dtype=torch.float32)
+                if (l, "ffn_up_exps") in ad:
+                    info_u = ad[(l, "ffn_up_exps")]
+                    u_raw = _unpack_expert_ab_info(info_u, E, adj=1.0, dtype=torch.float32)
+                for e in sorted(set(g_raw) | set(u_raw)):
+                    ag, bg = g_raw.get(e, (None, None))
+                    au, bu = u_raw.get(e, (None, None))
                     if ag is not None and au is not None and ag.shape == au.shape and torch.equal(ag, au):
-                        gu_map[e] = (ag, torch.cat([bg, bu], dim=0))
+                        r_e = ag.shape[0]
+                        adj = float(ref_ranks[k_ad]) / float(r_e)
+                        b_cat = torch.cat([bg, bu], dim=0)
+                        gu_map[e] = (
+                            ag.to(dtype=dtype),
+                            (b_cat * adj).to(dtype=dtype) if adj != 1.0 else b_cat.to(dtype=dtype),
+                        )
                     else:
                         rg = ag.shape[0] if ag is not None else 0
                         ru = au.shape[0] if au is not None else 0
@@ -376,8 +440,19 @@ def _attach_expert_adapters(
                             b_cat[:I, :rg] = bg
                         if bu is not None:
                             b_cat[I:, rg:] = bu
-                        gu_map[e] = (a_cat, b_cat)
-            d_map = _unpack_expert_ab(ad[(l, "ffn_down_exps")], E) if (l, "ffn_down_exps") in ad else {}
+                        r_e = a_cat.shape[0]
+                        adj = float(ref_ranks[k_ad]) / float(r_e)
+                        gu_map[e] = (
+                            a_cat.to(dtype=dtype),
+                            (b_cat * adj).to(dtype=dtype) if adj != 1.0 else b_cat.to(dtype=dtype),
+                        )
+                del g_raw, u_raw
+            d_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            if (l, "ffn_down_exps") in ad:
+                info_d = ad[(l, "ffn_down_exps")]
+                r_cur = tuple(reversed(info_d["a"].ne))[1]
+                adj = float(ref_ranks[k_ad]) / float(r_cur)
+                d_map = _unpack_expert_ab_info(info_d, E, adj=adj, dtype=dtype)
             for e, (a_e, _) in gu_map.items():
                 r_gu = max(r_gu, a_e.shape[0])
                 active_experts.add(e)
@@ -397,8 +472,8 @@ def _attach_expert_adapters(
 
         A_gu_t = B_gu_t = A_d_t = B_d_t = None
         if r_gu > 0:
-            A_gu = torch.zeros(K_eff + 1, n_adapters, r_gu, H, dtype=torch.float32)
-            B_gu = torch.zeros(K_eff + 1, 2 * I, n_adapters, r_gu, dtype=torch.float32)
+            A_gu = torch.zeros(K_eff + 1, n_adapters, r_gu, H, dtype=dtype, device=device)
+            B_gu = torch.zeros(K_eff + 1, 2 * I, n_adapters, r_gu, dtype=dtype, device=device)
             for k_ad, gu_map in enumerate(per_ad_gu):
                 for slot, e in enumerate(sorted_e):
                     if e not in gu_map:
@@ -407,16 +482,16 @@ def _attach_expert_adapters(
                     r = a_e.shape[0]
                     assert a_e.shape == (r, H), (l, e, a_e.shape, H)
                     assert b_e.shape == (2 * I, r), (l, e, b_e.shape, 2 * I)
-                    adj = float(ref_ranks[k_ad]) / float(r)
-                    A_gu[slot, k_ad, :r] = a_e
-                    B_gu[slot, :, k_ad, :r] = b_e * adj
-            A_gu_t = A_gu.reshape(K_eff + 1, n_adapters * r_gu, H).to(device, dtype).contiguous()
-            B_gu_t = B_gu.reshape(K_eff + 1, 2 * I, n_adapters * r_gu).to(device, dtype).contiguous()
+                    A_gu[slot, k_ad, :r].copy_(a_e.to(device=device, dtype=dtype))
+                    B_gu[slot, :, k_ad, :r].copy_(b_e.to(device=device, dtype=dtype))
+            A_gu_t = A_gu.reshape(K_eff + 1, n_adapters * r_gu, H).contiguous()
+            B_gu_t = B_gu.reshape(K_eff + 1, 2 * I, n_adapters * r_gu).contiguous()
+            del A_gu, B_gu
             total_bytes += A_gu_t.nbytes + B_gu_t.nbytes
 
         if r_d > 0:
-            A_d = torch.zeros(K_eff + 1, n_adapters, r_d, I, dtype=torch.float32)
-            B_d = torch.zeros(K_eff + 1, H, n_adapters, r_d, dtype=torch.float32)
+            A_d = torch.zeros(K_eff + 1, n_adapters, r_d, I, dtype=dtype, device=device)
+            B_d = torch.zeros(K_eff + 1, H, n_adapters, r_d, dtype=dtype, device=device)
             for k_ad, d_map in enumerate(per_ad_d):
                 for slot, e in enumerate(sorted_e):
                     if e not in d_map:
@@ -425,12 +500,14 @@ def _attach_expert_adapters(
                     r = a_e.shape[0]
                     assert a_e.shape == (r, I), (l, e, a_e.shape, I)
                     assert b_e.shape == (H, r), (l, e, b_e.shape, H)
-                    adj = float(ref_ranks[k_ad]) / float(r)
-                    A_d[slot, k_ad, :r] = a_e
-                    B_d[slot, :, k_ad, :r] = b_e * adj
-            A_d_t = A_d.reshape(K_eff + 1, n_adapters * r_d, I).to(device, dtype).contiguous()
-            B_d_t = B_d.reshape(K_eff + 1, H, n_adapters * r_d).to(device, dtype).contiguous()
+                    A_d[slot, k_ad, :r].copy_(a_e.to(device=device, dtype=dtype))
+                    B_d[slot, :, k_ad, :r].copy_(b_e.to(device=device, dtype=dtype))
+            A_d_t = A_d.reshape(K_eff + 1, n_adapters * r_d, I).contiguous()
+            B_d_t = B_d.reshape(K_eff + 1, H, n_adapters * r_d).contiguous()
+            del A_d, B_d
             total_bytes += A_d_t.nbytes + B_d_t.nbytes
+
+        del per_ad_gu, per_ad_d
 
         moe._expert_lora = _ExpertLora(
             emap=emap.to(device),
@@ -478,28 +555,28 @@ def load_adapters(
     max_rows: int,
     dtype: torch.dtype = torch.bfloat16,
 ) -> LoraState:
-    """Read GGUF LoRA adapters, attach dense + routed-expert deltas to ``model``, and initialize ``STATE``."""
+    """Stream GGUF LoRA adapters one module/layer at a time directly into ``dtype`` on ``device``, and initialize ``STATE``."""
     global STATE
     from freetoken.layers.base import iter_ops
     from freetoken.layers.linear import _LinearTPImpl
     from freetoken.models.gguf.reader import gguf_tensor_index, load_gguf_metadata
-    from freetoken.models.gguf.tensors import float_tensor
 
     op_names = {op.prefix: op for op in iter_ops(model) if isinstance(op, _LinearTPImpl)}
     plan = _plan(model_config, op_names)
-    adapters_dense = []  # per adapter: ({base: {a, b}}, alpha)
-    adapters_exp: list[dict[tuple[int, str], dict[str, torch.Tensor]]] = []
+    adapters_dense_infos: list[tuple[dict[str, dict[str, object]], object]] = []
+    adapters_exp_infos: list[dict[tuple[int, str], dict[str, object]]] = []
     rank = 0
     exp_rank = 0
 
+    # Pass 1: metadata-only validation and shape discovery (zero tensor data read)
     for p in paths:
         meta = load_gguf_metadata(p)
         if meta.get("general.type") not in ("adapter", None) or meta.get("adapter.type", "lora") != "lora":
             raise ValueError(f"{p} is not a LoRA adapter GGUF")
         check_lora_map_version(p, meta)
         index = gguf_tensor_index(p)
-        pairs: dict[str, dict[str, torch.Tensor]] = {}
-        exp_pairs: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
+        pairs: dict[str, dict[str, object]] = {}
+        exp_pairs: dict[tuple[int, str], dict[str, object]] = {}
         for name, info in index.items():
             m = re.match(r"(.+)\.weight\.lora_(a|b|map)$", name)
             if m is None:
@@ -507,68 +584,81 @@ def load_adapters(
             base, kind = m.group(1), m.group(2)
             em = _EXP_RE.match(base)
             if em is not None:
-                exp_pairs.setdefault((int(em.group(1)), em.group(2)), {})[kind] = float_tensor(info).float()
+                exp_pairs.setdefault((int(em.group(1)), em.group(2)), {})[kind] = info
                 continue
             if kind == "map":
                 continue
             if base not in plan or plan[base][0] is None:
                 raise NotImplementedError(f"{p}: no module for adapter tensor {base}")
-            pairs.setdefault(base, {})[kind] = float_tensor(info).float()
+            pairs.setdefault(base, {})[kind] = info
         for base, d in pairs.items():
             if set(d) != {"a", "b"}:
                 raise ValueError(f"{p}: {base} has lora_{sorted(d)} only")
-            rank = max(rank, d["a"].shape[0])
+            rank = max(rank, tuple(reversed(d["a"].ne))[0])
         for key, d in exp_pairs.items():
             if not {"a", "b"} <= set(d):
                 raise ValueError(f"{p}: {key} has lora_{sorted(d)} only")
-            exp_rank = max(exp_rank, d["a"].shape[1])
+            exp_rank = max(exp_rank, tuple(reversed(d["a"].ne))[1])
         alpha = meta.get("adapter.lora.alpha")
-        adapters_dense.append((pairs, alpha))
-        adapters_exp.append(exp_pairs)
+        adapters_dense_infos.append((pairs, alpha))
+        adapters_exp_infos.append(exp_pairs)
 
-    n = len(adapters_dense)
+    n = len(adapters_dense_infos)
     base_scales = []
     ref_ranks = []
-    for (pairs, alpha), exp_pairs in zip(adapters_dense, adapters_exp):
+    for (pairs, alpha), exp_pairs in zip(adapters_dense_infos, adapters_exp_infos):
         if pairs:
-            r = next(iter(pairs.values()))["a"].shape[0]
+            r = tuple(reversed(next(iter(pairs.values()))["a"].ne))[0]
         elif exp_pairs:
-            r = next(iter(exp_pairs.values()))["a"].shape[1]
+            r = tuple(reversed(next(iter(exp_pairs.values()))["a"].ne))[1]
         else:
             r = max(1, rank, exp_rank)
         ref_ranks.append(r)
         base_scales.append(float(alpha) / r if alpha is not None else 1.0)
 
+    # Pass 2: stream dense adapter tensors one module at a time directly into target dtype on device
     by_op: dict[int, list] = {}
-    bases = sorted({b for pairs, _ in adapters_dense for b in pairs})
+    bases = sorted({b for pairs, _ in adapters_dense_infos for b in pairs})
     nbytes = 0
     for base in bases:
         op, lo, hi, tf = plan[base]
         in_f = op.in_features
-        A = torch.zeros(n, rank, in_f, dtype=torch.float32)
-        B = torch.zeros(hi - lo, n, rank, dtype=torch.float32)
-        for k, (pairs, _) in enumerate(adapters_dense):
+        A = torch.zeros(n, rank, in_f, dtype=dtype, device=device)
+        B = torch.zeros(hi - lo, n, rank, dtype=dtype, device=device)
+        for k, (pairs, _) in enumerate(adapters_dense_infos):
             if base not in pairs:
                 continue
-            a, b = pairs[base]["a"], pairs[base]["b"]
+            a = _view_float_tensor(pairs[base]["a"])
+            b = _view_float_tensor(pairs[base]["b"])
             r = a.shape[0]
             assert a.shape == (r, in_f), (base, a.shape, in_f)
             assert b.shape == (hi - lo, r), (base, b.shape, hi - lo)
             adj = float(ref_ranks[k]) / float(r)
-            A[k, :r] = a
-            B[:, k, :r] = (tf(b) if tf is not None else b) * adj
+            A[k, :r].copy_(a.to(device=device, dtype=dtype))
+            b_t = tf(b) if tf is not None else b
+            if adj != 1.0:
+                B[:, k, :r].copy_((b_t.float() * adj).to(device=device, dtype=dtype))
+            else:
+                B[:, k, :r].copy_(b_t.to(device=device, dtype=dtype))
+            del a, b, b_t
         seg = _Seg(
             lo, hi,
-            A.reshape(n * rank, in_f).to(device, dtype).contiguous(),
-            B.reshape(hi - lo, n * rank).to(device, dtype).contiguous(),
+            A.reshape(n * rank, in_f).contiguous(),
+            B.reshape(hi - lo, n * rank).contiguous(),
         )
+        del A, B
         nbytes += seg.A.nbytes + seg.B.nbytes
         by_op.setdefault(id(op), [op, []])[1].append(seg)
     for op, segs in by_op.values():
         op._lora = segs
 
-    exp_layers, exp_bytes = _attach_expert_adapters(model, adapters_exp, ref_ranks, device, dtype)
+    # Pass 3: stream routed-expert adapters one layer at a time directly into target dtype on device
+    exp_layers, exp_bytes = _attach_expert_adapters(model, adapters_exp_infos, ref_ranks, device, dtype)
     nbytes += exp_bytes
+
+    for p in paths:
+        _drop_gguf_mmap_cache(p)
+
     STATE = LoraState(n, max(rank, exp_rank), base_scales, max_rows, device, has_expert_lora=exp_layers > 0)
     logger.info_rank0(
         f"LoRA: {n} adapter(s), rank {rank or exp_rank}, scales {['%.3g' % s for s in base_scales]}, "

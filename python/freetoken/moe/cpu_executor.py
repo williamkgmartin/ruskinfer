@@ -234,6 +234,15 @@ class CpuMoeExecutor:
         # (C++ holds raw addresses into both).
         self._banks: list[torch.Tensor] = []
         by_role = {canonical_role(name): per_layer for name, per_layer in cache.bank_sources.items()}
+        split_gu = {
+            canonical_role(name): layers for name, layers in getattr(cache, "split_bank_sources", {}).items()
+        }.get("gate_up", {})
+        if split_gu and not getattr(_cpu_moe, "supports_split_gate_up", lambda: False)():
+            raise RuntimeError(
+                "the compiled _cpu_moe extension predates zero-copy split gate/up mapped banks; "
+                "rebuild it with `python setup.py build_ext --inplace` (or reinstall the wheel)"
+            )
+        self._split_gu = split_gu
         # every format's tables address every layer, but a format reads only its own layers' rows
         formats, shapes = [], set()
         for name, opts in specs:
@@ -474,22 +483,45 @@ class CpuMoeExecutor:
                     return "graph output differs from synchronous CPU reference"
         return ""
 
-    def _make_table(self, layers: list[torch.Tensor]) -> torch.Tensor:
+    def _make_table(self, layers: list[torch.Tensor | None]) -> torch.Tensor:
         """Build a CPU int64 tensor of per-layer base addresses for one bank.
 
         ``layers`` is one ``[num_experts, ...]`` tensor per layer (the per-layer host
-        bank contract). The C++ side stores this table's pointer and indexes
-        ``tbl[layer_id]`` at call time; both the table and the layer tensors are kept
+        bank contract), or ``None`` / a ``meta`` tensor for layers that use a split bank
+        instead (recorded as pointer 0). The C++ side stores this table's pointer and indexes
+        ``tbl[layer_id]`` at call time; both the table and the non-meta layer tensors are kept
         on ``self._banks`` (GC guard) so the raw pointers stay valid for the
         executor's lifetime.
         """
         assert len(layers) == self.num_layers, (len(layers), self.num_layers)
-        table = torch.tensor([t.data_ptr() for t in layers], dtype=torch.int64)
+        table = torch.tensor(
+            [0 if (t is None or t.is_meta) else t.data_ptr() for t in layers],
+            dtype=torch.int64,
+        )
         self._banks.append(table)
-        self._banks.extend(layers)
+        self._banks.extend(t for t in layers if t is not None and not t.is_meta)
         return table
 
-    def _tables(self, **roles: list[torch.Tensor]) -> dict[str, int]:
+    def _gate_up_tables(self, gate_up: list[torch.Tensor], rep: int) -> dict[str, int]:
+        """Build ``gate_up`` (and optional split ``gate``/``up``) pointer tables."""
+        split_gu = getattr(self, "_split_gu", {})
+        if not split_gu:
+            return self._tables(gate_up=gate_up)
+        ref = gate_up[rep]
+        for l_idx, (g, u) in split_gu.items():
+            if not (g.is_contiguous() and u.is_contiguous()):
+                raise ValueError(f"MoE layer {l_idx} split gate/up banks must be contiguous")
+            if l_idx == rep:
+                if g.dtype != ref.dtype or u.dtype != ref.dtype or g.shape[1] + u.shape[1] != ref.shape[1]:
+                    raise ValueError(
+                        f"MoE layer {l_idx} split gate/up {tuple(g.shape)}/{tuple(u.shape)} mismatch merged {tuple(ref.shape)}"
+                    )
+        merged_list: list[torch.Tensor | None] = [None if i in split_gu else gate_up[i] for i in range(self.num_layers)]
+        gate_list: list[torch.Tensor | None] = [split_gu[i][0] if i in split_gu else None for i in range(self.num_layers)]
+        up_list: list[torch.Tensor | None] = [split_gu[i][1] if i in split_gu else None for i in range(self.num_layers)]
+        return self._tables(gate_up=merged_list, gate=gate_list, up=up_list)
+
+    def _tables(self, **roles: list[torch.Tensor | None]) -> dict[str, int]:
         """Per-layer table addresses keyed by canonical bank role."""
         return {role: self._make_table(layers).data_ptr() for role, layers in roles.items()}
 
@@ -548,7 +580,7 @@ class CpuMoeExecutor:
             I = int(gate_up[rep].shape[1] // 2)
             assert gate_up[rep].shape[1] == 2 * I
             assert tuple(down[rep].shape[1:]) == (H, I), (down[rep].shape, H, I)
-            banks = self._tables(gate_up=gate_up, down=down)
+            banks = {**self._gate_up_tables(gate_up, rep), **self._tables(down=down)}
             return banks, {}, (H, I)
 
         if fmt == "mxfp4_triton":
@@ -594,11 +626,13 @@ class CpuMoeExecutor:
                 raise ValueError(f"MoE layer {rep} {role} bank {tuple(t.shape)} {t.dtype} is not {type_name(ggml_type)} rows of {k} values")
         types = {"gate_up_type": gate_up_type, "down_type": down_type}
         if not scaled:
-            return self._tables(gate_up=gate_up, down=down), types, (H, I)
+            banks_tbl = {**self._gate_up_tables(gate_up, rep), **self._tables(down=down)}
+            return banks_tbl, types, (H, I)
         scales = banks["global"]
         if scales[rep].dtype != torch.float32 or tuple(scales[rep].shape) != (gate_up[rep].shape[0], 4) or not scales[rep].is_contiguous():
             raise ValueError(f"MoE layer {rep} global bank {tuple(scales[rep].shape)} {scales[rep].dtype} is not contiguous [experts, 4] fp32")
-        return self._tables(gate_up=gate_up, down=down, **{"global": scales}), types, (H, I)
+        banks_tbl = {**self._gate_up_tables(gate_up, rep), **self._tables(down=down, **{"global": scales})}
+        return banks_tbl, types, (H, I)
 
     def _resolve_mxfp4_banks(self, banks: dict, rep: int = 0) -> tuple[dict, dict, tuple[int, int]]:
         """gpt-oss mxfp4 ``mxfp4_triton`` schema: transposed split-K blocks/scales

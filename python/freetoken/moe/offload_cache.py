@@ -274,6 +274,7 @@ class OffloadMoeCache:
         else:
             self.bank_schema = _BANK_SCHEMAS[self.quant_format]
         self.bank_sources: dict[str, list[torch.Tensor]] = {}
+        self.split_bank_sources: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
         self.bank_caches: dict[str, torch.Tensor] = {}
         # per-layer host residency: the GPU movement paths require "pinned"; LOCKED/PAGEABLE layers decode on the CPU executor (locked_hybrid ones also from their slots) and prefill via copy_missing's pageable branch
         # _unpinned_layers is the derived id set the hot paths test against
@@ -478,6 +479,7 @@ class OffloadMoeCache:
         layer_residency: list[str] | None = None,
         layer_tags: list | None = None,
         row_tail_bytes: dict[str, list[int]] | None = None,
+        split_sources: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor]]] | None = None,
     ) -> None:
         """Attach the host (CPU pinned) expert source banks and allocate a GPU slot
         cache per bank, following the format's bank schema.
@@ -543,6 +545,55 @@ class OffloadMoeCache:
                             f"wants {tuple(spec.shape)} {spec.dtype}; the banks were packed for another kernel"
                         )
             self.bank_sources[name] = list(per_layer)
+        self.split_bank_sources = {}
+        if split_sources:
+            by_split_role = {canonical_role(name): layers for name, layers in split_sources.items()}
+            for name in self.bank_schema:
+                role = canonical_role(name)
+                if role not in by_split_role:
+                    continue
+                layer_map = by_split_role[role]
+                validated: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                for layer_id, pair in layer_map.items():
+                    if layer_id not in self._unpinned_layers:
+                        raise ValueError(
+                            f"split source bank {name!r} layer {layer_id} must be unpinned (PAGEABLE/LOCKED)"
+                        )
+                    if not (isinstance(pair, tuple) and len(pair) == 2):
+                        raise ValueError(f"split source bank {name!r} layer {layer_id} must be a (gate, up) tuple")
+                    g, u = pair
+                    ref = sources[name][layer_id]
+                    if g.is_meta or u.is_meta:
+                        raise ValueError(f"split source bank {name!r} layer {layer_id} tensors cannot be meta")
+                    if not (g.is_contiguous() and u.is_contiguous()):
+                        raise ValueError(f"split source bank {name!r} layer {layer_id} tensors must be contiguous")
+                    if g.dtype != u.dtype or g.dtype != ref.dtype:
+                        raise ValueError(
+                            f"split source bank {name!r} layer {layer_id} dtype mismatch: {g.dtype}, {u.dtype} vs {ref.dtype}"
+                        )
+                    if g.shape[0] != self.num_experts or u.shape[0] != self.num_experts:
+                        raise ValueError(
+                            f"split source bank {name!r} layer {layer_id} expert count mismatch: {g.shape[0]}, {u.shape[0]}"
+                        )
+                    if g.shape[2:] != u.shape[2:] or g.shape[2:] != ref.shape[2:]:
+                        raise ValueError(
+                            f"split source bank {name!r} layer {layer_id} row shape mismatch: {g.shape}, {u.shape} vs {ref.shape}"
+                        )
+                    if g.shape[1] != u.shape[1] or g.shape[1] + u.shape[1] != ref.shape[1]:
+                        raise ValueError(
+                            f"split source bank {name!r} layer {layer_id} split dim mismatch: "
+                            f"{g.shape[1]} + {u.shape[1]} vs {ref.shape[1]}"
+                        )
+                    validated[layer_id] = (g, u)
+                if validated:
+                    self.split_bank_sources[name] = validated
+        for name in self.bank_schema:
+            sp = self.split_bank_sources.get(name, {})
+            for layer_id, source in enumerate(self.bank_sources[name]):
+                if source.is_meta and layer_id not in sp:
+                    raise ValueError(
+                        f"bank {name!r} layer {layer_id} is a meta descriptor without a corresponding split_sources entry"
+                    )
         keys = bank_layouts(sources, layer_tags)
         unique = list(dict.fromkeys(keys))
         self.layouts = [banks for _, banks in unique]
@@ -1121,6 +1172,16 @@ class OffloadMoeCache:
             self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
+        if layer_id in self.locked_hybrid:
+            need = min(self.num_experts, expert_ids.numel())
+            if need > self.locked_fetch.max_fetch:
+                raise ValueError(
+                    f"layer {layer_id} offload decode needs up to {need} fetched experts, "
+                    f"exceeding locked_fetch staging capacity {self.locked_fetch.max_fetch}"
+                )
+            self._pending_fetch_cap = self.locked_fetch.max_fetch
+        else:
+            self._pending_fetch_cap = None
         ensure_experts(self, layer_id, expert_ids)
 
     def ensure_experts_hybrid(
@@ -1317,9 +1378,11 @@ class OffloadMoeCache:
             # the only copy a non-pinned layer ever needs is the non-overlap prefill materialize, which schedules the whole layer into staging buffer 0 with position == expert id -- a plain synchronous pageable H2D copy
             # never CUDA-graph captured: prefill is not captured, and decode of an unpinned layer routes to the CPU executor or, locked_hybrid, to the staged fetch above
             rows, self._pending_prefill_rows = self._pending_prefill_rows, None
-            copy_unpinned_rows(
-                [(per_layer[layer_id], view) for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0))], rows
-            )
+            pairs = []
+            for name, ((per_layer, _), view) in zip(self.bank_schema, zip(self.banks, self.stage_views(layer_id, 0))):
+                sp = self.split_bank_sources.get(name, {}).get(layer_id)
+                pairs.append((sp if sp is not None else per_layer[layer_id], view))
+            copy_unpinned_rows(pairs, rows)
             if rows is not None and len(self.pool_sizes) == 1:
                 # one pool: materialize registered every staged row as a cached expert (slot == expert id); drop the rows not copied
                 skipped = torch.ones(self.num_experts, dtype=torch.bool)
@@ -1375,20 +1438,50 @@ def _runs(rows: list[int]) -> list[tuple[int, int]]:
     return out
 
 
-def copy_unpinned_rows(pairs: list[tuple[torch.Tensor, torch.Tensor]], rows: torch.Tensor | None) -> None:
+def copy_unpinned_rows(
+    pairs: list[tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor]],
+    rows: torch.Tensor | None,
+) -> None:
     """Synchronous pageable H2D of host rows into device rows of the same index, for (source, destination) bank pairs.
 
+    ``source`` may be a single ``[E, ...]`` tensor or a split ``(gate, up)`` tuple of ``[E, I, ...]`` tensors whose
+    concatenation along dim 1 matches ``destination``.
     ``rows`` (sorted unique expert ids) limits the copy to those rows; None copies every row. Every row's reads are
     queued first (willneed), so a mapped bank's page faults overlap rather than run one at a time inside the copy."""
     from freetoken.kernel import _cpu_moe
 
     for src, dst in pairs:
+        if isinstance(src, tuple):
+            g, u = src
+            if g.numel() == 0 and u.numel() == 0:
+                continue
+            ids = torch.arange(g.shape[0]) if rows is None else rows
+            _cpu_moe.mapped_touch_rows(g.data_ptr(), g[0].numel() * g.element_size(), ids)
+            _cpu_moe.mapped_touch_rows(u.data_ptr(), u[0].numel() * u.element_size(), ids)
+            continue
         if src.numel() == 0:
             continue
         # registered mapped banks: whole expert rows through the residency LRU (cpu_moe/mapped_lru.h); others are ignored there
         ids = torch.arange(src.shape[0]) if rows is None else rows
         _cpu_moe.mapped_touch_rows(src.data_ptr(), src[0].numel() * src.element_size(), ids)
     for src, dst in pairs:
+        if isinstance(src, tuple):
+            g, u = src
+            if g.numel() == 0 and u.numel() == 0:
+                continue
+            n_exp = g.shape[0]
+            i_rows = g.shape[1]
+            runs = [(0, n_exp)] if rows is None else _runs(rows.tolist())
+            prev = 0
+            for a, b in runs:
+                if a > prev:
+                    dst[prev:a].zero_()
+                dst[a:b, :i_rows].copy_(g[a:b])
+                dst[a:b, i_rows:].copy_(u[a:b])
+                prev = b
+            if prev < n_exp:
+                dst[prev:].zero_()
+            continue
         if src.numel() == 0:
             continue
         runs = [(0, src.shape[0])] if rows is None else _runs(rows.tolist())

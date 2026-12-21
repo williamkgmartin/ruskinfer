@@ -1,4 +1,5 @@
 #include "../format.h"
+#include "../mapped_lru.h"
 
 namespace freetoken::cpu_moe {
 namespace {
@@ -126,14 +127,50 @@ dot_fn select_dot() {
 class Bf16Format final : public MoeFormat {
  public:
   Bf16Format(const MoeParams& p, const FormatArgs& a)
-      : MoeFormat(p), dot_(select_dot()), gate_up_(a.bank("gate_up")), down_(a.bank("down")) {}
+      : MoeFormat(p),
+        dot_(select_dot()),
+        gate_up_(a.optional_bank("gate_up")),
+        gate_(a.optional_bank("gate")),
+        up_(a.optional_bank("up")),
+        down_(a.bank("down")) {
+    if ((gate_ == nullptr) != (up_ == nullptr))
+      throw std::invalid_argument("CPU MoE bf16 experts need both gate and up banks when split");
+    if (gate_up_ == nullptr && gate_ == nullptr)
+      throw std::invalid_argument("CPU MoE bf16 experts need either gate_up or split gate/up banks");
+  }
 
   std::string isa_name() const override { return tier_name(pick_isa()); }
 
   void gate_up(int layer, int e, int /*tok*/, int i0, int i1, const bf16_t* x, float w_in,
                bf16_t* g) const override {
-    const bf16_t* w = static_cast<const bf16_t*>(tbl_at(gate_up_, layer)) + (size_t)e * (2 * p.I) * p.H;
-    gated_rows(p, i0, i1, w_in, g, [&](int row) { return dot_(w + (size_t)row * p.H, x, p.H); });
+    const bf16_t* w_merged = gate_up_ != nullptr ? static_cast<const bf16_t*>(tbl_at(gate_up_, layer)) : nullptr;
+    if (w_merged != nullptr) {
+      const bf16_t* w = w_merged + (size_t)e * (2 * p.I) * p.H;
+      gated_rows(p, i0, i1, w_in, g, [&](int row) { return dot_(w + (size_t)row * p.H, x, p.H); });
+      return;
+    }
+    const bf16_t* wg = static_cast<const bf16_t*>(tbl_at(gate_, layer)) + (size_t)e * p.I * p.H;
+    const bf16_t* wu = static_cast<const bf16_t*>(tbl_at(up_, layer)) + (size_t)e * p.I * p.H;
+    gated_rows(p, i0, i1, w_in, g, [&](int row) {
+      const bf16_t* src = row < p.I ? (wg + (size_t)row * p.H) : (wu + (size_t)(row - p.I) * p.H);
+      return dot_(src, x, p.H);
+    });
+  }
+
+  void prefetch(int layer, int e) const override {
+    MappedLru& lru = MappedLru::get();
+    if (!lru.enabled()) return;
+    const size_t half = static_cast<size_t>(p.I) * p.H * sizeof(bf16_t);
+    const size_t dn = static_cast<size_t>(p.H) * p.I * sizeof(bf16_t);
+    const bf16_t* w_merged = gate_up_ != nullptr ? static_cast<const bf16_t*>(tbl_at(gate_up_, layer)) : nullptr;
+    if (w_merged != nullptr) {
+      const size_t gu = 2 * half;
+      lru.touch(reinterpret_cast<const uint8_t*>(w_merged) + static_cast<size_t>(e) * gu, gu);
+    } else {
+      lru.touch(reinterpret_cast<const uint8_t*>(tbl_at(gate_, layer)) + static_cast<size_t>(e) * half, half);
+      lru.touch(reinterpret_cast<const uint8_t*>(tbl_at(up_, layer)) + static_cast<size_t>(e) * half, half);
+    }
+    lru.touch(reinterpret_cast<const uint8_t*>(tbl_at(down_, layer)) + static_cast<size_t>(e) * dn, dn);
   }
 
   void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
@@ -145,8 +182,10 @@ class Bf16Format final : public MoeFormat {
 
  private:
   dot_fn dot_;
-  // bf16 rows: gate_up [E, 2I, H], down [E, H, I].
+  // bf16 rows: gate_up [E, 2I, H] (or split gate/up [E, I, H]), down [E, H, I].
   const uint64_t* gate_up_;
+  const uint64_t* gate_;
+  const uint64_t* up_;
   const uint64_t* down_;
 };
 

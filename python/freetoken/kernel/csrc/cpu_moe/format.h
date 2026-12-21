@@ -50,6 +50,11 @@ struct FormatArgs {
       throw std::invalid_argument("CPU MoE " + format + " experts need the " + role + " bank");
     return reinterpret_cast<const uint64_t*>(it->second);
   }
+  const uint64_t* optional_bank(const std::string& role) const {
+    const auto it = banks.find(role);
+    if (it == banks.end() || it->second == 0) return nullptr;
+    return reinterpret_cast<const uint64_t*>(it->second);
+  }
   int64_t option(const std::string& name) const {
     const auto it = options.find(name);
     if (it == options.end()) throw std::invalid_argument("CPU MoE " + format + " experts need the " + name + " option");

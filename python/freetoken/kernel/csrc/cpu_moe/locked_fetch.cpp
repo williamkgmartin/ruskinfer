@@ -43,10 +43,29 @@ struct CopyJob {
 class LockedFetch {
  public:
   // src[l][b] / row_bytes[l][b]: host base and row bytes of layer l's bank b (0 for banks or layers it never fetches).
+  // src2[l][b]: optional second half host base for split gate/up banks (each half has row_bytes[l][b] / 2 bytes per expert).
   // memops: wait on the doorbell with a stream memop, else the gather spins on done_word().
   LockedFetch(std::vector<std::vector<uintptr_t>> src, std::vector<std::vector<int64_t>> row_bytes, std::vector<uintptr_t> staging,
-              int max_rows, std::vector<int> cpus, bool memops)
-      : src_(std::move(src)), row_bytes_(std::move(row_bytes)), staging_(std::move(staging)), max_rows_(max_rows), memops_(memops) {
+              int max_rows, std::vector<int> cpus, bool memops, std::vector<std::vector<uintptr_t>> src2 = {})
+      : src_(std::move(src)),
+        src2_(std::move(src2)),
+        row_bytes_(std::move(row_bytes)),
+        staging_(std::move(staging)),
+        max_rows_(max_rows),
+        memops_(memops) {
+    if (!src2_.empty()) {
+      if (src2_.size() != src_.size())
+        throw std::invalid_argument("locked fetch: src2 layer count must match src");
+      for (size_t l = 0; l < src2_.size(); ++l) {
+        if (src2_[l].size() != src_[l].size())
+          throw std::invalid_argument("locked fetch: src2 bank count must match src");
+        for (size_t b = 0; b < src2_[l].size(); ++b) {
+          if (src2_[l][b] == 0) continue;
+          if (src_[l][b] == 0 || row_bytes_[l][b] <= 0 || (row_bytes_[l][b] % 2) != 0)
+            throw std::invalid_argument("locked fetch: split bank needs non-null src and positive even row_bytes");
+        }
+      }
+    }
 #if defined(FREETOKEN_DYN_CUDART)
     ensure_locked_fetch_kernels_loaded();
 #endif
@@ -130,12 +149,23 @@ class LockedFetch {
     jobs_.clear();
     const auto& src = src_[layer];
     const auto& row_bytes = row_bytes_[layer];
+    const bool has_split = !src2_.empty();
     if (MappedLru::get().enabled()) {
       // mapped banks: queue every listed row's reads (and refresh their residency) before the copies fault them in
-      for (int64_t i = 0; i < n; ++i)
-        for (size_t b = 0; b < staging_.size(); ++b)
-          if (row_bytes[b] != 0)
-            MappedLru::get().touch(reinterpret_cast<const char*>(src[b]) + rows_[i] * row_bytes[b], static_cast<size_t>(row_bytes[b]));
+      for (int64_t i = 0; i < n; ++i) {
+        for (size_t b = 0; b < staging_.size(); ++b) {
+          const int64_t rb = row_bytes[b];
+          if (rb == 0) continue;
+          const uintptr_t s2 = has_split ? src2_[layer][b] : 0;
+          if (s2 != 0) {
+            const int64_t half = rb / 2;
+            MappedLru::get().touch(reinterpret_cast<const char*>(src[b]) + rows_[i] * half, static_cast<size_t>(half));
+            MappedLru::get().touch(reinterpret_cast<const char*>(s2) + rows_[i] * half, static_cast<size_t>(half));
+          } else {
+            MappedLru::get().touch(reinterpret_cast<const char*>(src[b]) + rows_[i] * rb, static_cast<size_t>(rb));
+          }
+        }
+      }
     }
     for (int64_t i = 0; i < n; ++i) {
       const int64_t row = rows_[i];
@@ -143,8 +173,18 @@ class LockedFetch {
         const int64_t rb = row_bytes[b];
         if (rb == 0) continue;
         char* dst = reinterpret_cast<char*>(staging_[b]) + i * rb;
-        const char* s = reinterpret_cast<const char*>(src[b]) + row * rb;
-        for (int64_t off = 0; off < rb; off += kChunkBytes) jobs_.push_back({dst + off, s + off, std::min(kChunkBytes, rb - off)});
+        const uintptr_t s2 = has_split ? src2_[layer][b] : 0;
+        if (s2 != 0) {
+          const int64_t half = rb / 2;
+          const char* g = reinterpret_cast<const char*>(src[b]) + row * half;
+          const char* u = reinterpret_cast<const char*>(s2) + row * half;
+          for (int64_t off = 0; off < half; off += kChunkBytes) jobs_.push_back({dst + off, g + off, std::min(kChunkBytes, half - off)});
+          for (int64_t off = 0; off < half; off += kChunkBytes)
+            jobs_.push_back({dst + half + off, u + off, std::min(kChunkBytes, half - off)});
+        } else {
+          const char* s = reinterpret_cast<const char*>(src[b]) + row * rb;
+          for (int64_t off = 0; off < rb; off += kChunkBytes) jobs_.push_back({dst + off, s + off, std::min(kChunkBytes, rb - off)});
+        }
       }
     }
     if (jobs_.empty()) return;
@@ -182,6 +222,7 @@ class LockedFetch {
   }
 
   std::vector<std::vector<uintptr_t>> src_;
+  std::vector<std::vector<uintptr_t>> src2_;
   std::vector<std::vector<int64_t>> row_bytes_;
   std::vector<uintptr_t> staging_;
   int64_t max_rows_;
@@ -207,8 +248,9 @@ void bind_locked_fetch(pybind11::module_& m) {
   namespace py = pybind11;
   py::class_<LockedFetch>(m, "LockedFetch")
       .def(py::init<std::vector<std::vector<uintptr_t>>, std::vector<std::vector<int64_t>>, std::vector<uintptr_t>, int, std::vector<int>,
-                    bool>(),
-           py::arg("src"), py::arg("row_bytes"), py::arg("staging"), py::arg("max_rows"), py::arg("cpus"), py::arg("memops"))
+                    bool, std::vector<std::vector<uintptr_t>>>(),
+           py::arg("src"), py::arg("row_bytes"), py::arg("staging"), py::arg("max_rows"), py::arg("cpus"), py::arg("memops"),
+           py::arg("src2") = std::vector<std::vector<uintptr_t>>{})
       .def("publish", &LockedFetch::publish, py::arg("stream"), py::arg("layer"), py::arg("num_indices"), py::arg("src_indices"))
       .def("done_word", &LockedFetch::done_word);
 }
