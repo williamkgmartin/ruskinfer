@@ -16,7 +16,7 @@ import torch
 from freetoken.layers.quantization.ggml_types import is_quantized
 from freetoken.models.gguf.mmproj import find_mmproj, log_mmproj
 from freetoken.models.gguf.reader import GgufTensorInfo, gguf_tensor_index
-from freetoken.models.gguf.tensors import check_scales, float_tensor, fused, matrix
+from freetoken.models.gguf.tensors import check_scales, float_tensor, fused, matrix, matrix_columns
 from freetoken.models.qwen3_vl.gguf import gguf_mm_config, iter_mmproj_weights
 
 from .config import parse_config
@@ -32,7 +32,6 @@ _FAMILY_DEFAULTS = dict(
     hidden_act="silu",
     output_gate_type="sigmoid",
     indexer_kv_heads=1,
-    ngram_vocab_size_base=20000000,
     make_ngram_vocab_size_divisible_by=128,
     split_ngram_parts=128,
     norm_topk_prob=True,
@@ -184,6 +183,7 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         ple_conv_kernel_size=int(kv("ple.conv_kernel")),
         ngram_size=int(kv("ple.ngram_size")),
         heads_per_ngram=int(kv("ple.heads_per_ngram")),
+        ngram_vocab_size_base=int(md[f"{_ARCH}.ple.head_vocab_sizes"][0]) if f"{_ARCH}.ple.head_vocab_sizes" in md else 20000000,
         eos_token_id=int(kv("ple.eos_token_id")),
     )
     # with an mmproj, the id the image processor places; ple.image_token_id names the same token for text-only files
@@ -382,7 +382,8 @@ def nextn_block_index(model_path: str) -> int:
     nextn = int(md.get(f"{arch}.nextn_predict_layers", 0))
     if nextn == 0:
         raise ValueError(
-            f"{model_path}: no MTP (nextn) block to draft from: the trunk was converted without one (--no-mtp)"
+            f"{model_path}: no MTP (nextn) block to draft from: pass the model's mtp-*.gguf (or a Strata MTP pack) "
+            "with --speculative-draft-model-path"
         )
     if nextn > 1:
         raise ValueError(f"{model_path}: {nextn} nextn layers, but the MTP draft reads exactly one")
@@ -410,10 +411,8 @@ def iter_nextn_weights(model_path: str, config: ModelConfig) -> Iterator[tuple[s
 
     hidden, qa = config.hidden_size, config.qwen4_args
     eh = t(f"{blk}.nextn.eh_proj")
-    eh_m = matrix(eh)
-    half = eh_m.shape[1] // 2
-    yield from fused("fc_embedding", [eh], [eh_m[:, :half].contiguous()], hidden)
-    yield from fused("fc_hidden", [eh], [eh_m[:, half:].contiguous()], hidden)
+    for i, name in enumerate(("fc_embedding", "fc_hidden")):
+        yield from fused(name, [eh], [matrix_columns(eh, i * hidden, (i + 1) * hidden)], hidden)
     yield "pre_fc_norm_embedding.weight", norm(f"{blk}.nextn.enorm")
     yield "pre_fc_norm_hidden.weight", norm(f"{blk}.nextn.hnorm")
 

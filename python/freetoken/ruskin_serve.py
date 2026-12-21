@@ -121,16 +121,24 @@ def _cuda_available_quiet() -> tuple[bool, str]:
     return avail, " ".join(msgs)
 
 
-def _extract_gpu_arg(extra_args: list[str] | tuple[str, ...]) -> str | None:
-    """Return the value of ``--gpu`` from forwarded engine args without consuming it."""
+def _extract_flag_arg(extra_args: list[str] | tuple[str, ...], *flags: str) -> str | None:
+    """Return the last value passed for any of ``flags`` in forwarded engine args without consuming it."""
     val: str | None = None
+    flag_set = set(flags)
     it = iter(extra_args)
     for tok in it:
-        if tok == "--gpu":
+        if tok in flag_set:
             val = next(it, None)
-        elif tok.startswith("--gpu="):
-            val = tok.split("=", 1)[1]
+        elif tok.startswith("--") and "=" in tok:
+            name, rest = tok.split("=", 1)
+            if name in flag_set:
+                val = rest
     return val.strip() if val else None
+
+
+def _extract_gpu_arg(extra_args: list[str] | tuple[str, ...]) -> str | None:
+    """Return the value of ``--gpu`` from forwarded engine args without consuming it."""
+    return _extract_flag_arg(extra_args, "--gpu")
 
 
 def _resolve_cuda_device_index(gpu_arg: str | None) -> int:
@@ -200,6 +208,8 @@ class ModelSummary:
     has_expert_lora: bool
     # experts of layers not stored as merged ffn_gate_up_exps: --moe-mapped-experts must copy these into host RAM
     unfused_expert_gb: float = 0.0
+    # sibling mtp.safetensors sidecar discovered next to an inkling2_loop GGUF
+    dspark_draft_path: str | None = None
 
 
 def _split_lora_spec(spec: str) -> tuple[str | None, str]:
@@ -247,6 +257,11 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
     has_nextn = any(".nextn.eh_proj.weight" in name for name in idx)
     fused = {name.split(".")[1] for name in idx if name.endswith(".ffn_gate_up_exps.weight")}
     unfused_b = sum(info.nbytes for name, info in idx.items() if "_exps." in name and name.split(".")[1] not in fused)
+    dspark_draft_path: str | None = None
+    if arch == "inkling2_loop":
+        sibling = os.path.join(os.path.dirname(os.path.abspath(expanded_model)), "mtp.safetensors")
+        if os.path.isfile(sibling):
+            dspark_draft_path = sibling
     return ModelSummary(
         arch=arch,
         total_gb=total_b / GiB,
@@ -256,6 +271,7 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
         has_nextn_mtp=has_nextn,
         has_expert_lora=has_expert_lora,
         unfused_expert_gb=unfused_b / GiB,
+        dspark_draft_path=dspark_draft_path,
     )
 
 
@@ -293,6 +309,9 @@ _FLAG_OVERRIDES: dict[str, tuple[str, ...]] = {
     "--no-moe-prefill-hit-d2d": ("--moe-prefill-hit-d2d",),
     "--no-enable-timings-report": ("--enable-timings-report",),
     "--model": ("--model-path",),
+    "--spec-algo": ("--speculative-algorithm",),
+    "--spec-num-steps": ("--speculative-num-steps",),
+    "--spec-draft-model": ("--speculative-draft-model-path",),
 }
 
 
@@ -388,17 +407,32 @@ def plan_serve(
         else vram_avail * memory_ratio
     )
 
-    # 2. Speculative MTP (native blk.40 on Qwen4)
+    # 2. Speculative decoding (native blk.40 MTP on Qwen4, DSpark mtp.safetensors on Inkling 2 Mini)
+    explicit_spec_algo = _extract_flag_arg(extra_args or (), "--speculative-algorithm", "--spec-algo")
+    explicit_draft_path = _extract_flag_arg(extra_args or (), "--speculative-draft-model-path", "--spec-draft-model")
     use_mtp = False
-    mtp_steps = 1
-    if mtp is not False and ms.arch == "qwen4exp" and ms.has_nextn_mtp:
+    if explicit_spec_algo is not None and explicit_spec_algo != "mtp":
+        use_mtp = False
+    elif mtp is not False and ms.arch == "qwen4exp" and (ms.has_nextn_mtp or explicit_draft_path is not None):
         if (vram_avail - ms.dense_gb) >= 3.0:
             use_mtp = True
-            mtp_steps = 2 if preset == "turbo" else 1
 
     kv_floor_gb = 1.6 if ms.arch in ("qwen4exp", "qwen35moe") else 1.5
-    extra_gb = 1.5 + (0.6 if use_mtp else 0.0) + (0.3 * len(lora_paths))
+    use_dspark = False
+    if ms.arch == "inkling2_loop" and mtp is not False and explicit_spec_algo in (None, "dspark"):
+        explicit_dspark = explicit_draft_path is not None
+        auto_dspark_cand = explicit_draft_path is None and ms.dspark_draft_path is not None
+        fits_resident_with_dspark = (ms.expert_gb > 0) and (
+            (ms.dense_gb + ms.expert_gb + kv_floor_gb + 1.5 + 0.7 + 0.3 * len(lora_paths)) <= usable_vram
+        )
+        if explicit_dspark and (vram_avail - ms.dense_gb) >= 3.0:
+            use_dspark = True
+        elif auto_dspark_cand and (fits_resident_with_dspark or mtp is True):
+            use_dspark = True
+
+    extra_gb = 1.5 + (0.6 if use_mtp else 0.0) + (0.7 if use_dspark else 0.0) + (0.3 * len(lora_paths))
     fits_resident = (ms.expert_gb > 0) and ((ms.dense_gb + ms.expert_gb + kv_floor_gb + extra_gb) <= usable_vram)
+    mtp_steps = 2 if (preset == "turbo" or fits_resident) else 1
 
     # experts past host RAM: serve them from the file mmap (the page cache keeps the hot ones), every layer on the CPU executor
     # plus hybrid fetches into GPU slots (3 GiB of RAM stays for the dense load, the PLE cache and the OS, as the copied banks assume)
@@ -460,6 +494,10 @@ def plan_serve(
 
     if use_mtp:
         args += ["--speculative-algorithm", "mtp", "--speculative-num-steps", str(mtp_steps)]
+    elif use_dspark:
+        args += ["--speculative-algorithm", "dspark"]
+        if explicit_draft_path is None and ms.dspark_draft_path is not None:
+            args += ["--speculative-draft-model-path", ms.dspark_draft_path]
 
     for spec in lora_paths:
         name, lp = _split_lora_spec(spec)
@@ -506,13 +544,19 @@ def plan_serve(
             kind = "dense"
         lora_note = f" | lora={len(lora_paths)} ({kind})"
 
+    if use_dspark:
+        spec_label = "dspark=on (draft)" if explicit_draft_path is not None else "dspark=on"
+    elif use_mtp:
+        spec_label = f"mtp=K={mtp_steps} (draft)" if (not ms.has_nextn_mtp and explicit_draft_path) else f"mtp=K={mtp_steps}"
+    else:
+        spec_label = "mtp=off"
     summary = (
         f"Hardware : {hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, "
         f"{hw.ram_avail_gb:.1f}/{hw.ram_total_gb:.1f} GiB RAM)\n"
         f"Model    : arch={ms.arch} | total={ms.total_gb:.1f} GiB (experts={ms.expert_gb:.1f}, "
         f"dense={ms.dense_gb:.1f}" + (f", PLE={ms.ple_gb:.1f}" if ms.ple_gb else "") + ")\n"
         f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | ctx={resolved_max_seq_len} | kv={resolved_kv} | "
-        f"mtp={'K=' + str(mtp_steps) if use_mtp else 'off'}{lora_note}\n"
+        f"{spec_label}{lora_note}\n"
         f"Endpoint : http://{host}:{port}/v1"
     )
     if mapped:

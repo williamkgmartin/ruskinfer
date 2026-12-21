@@ -48,6 +48,7 @@ _QWEN_VL_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
 _DFLASH2 = ("dflash", "freetoken.models.dflash:DFlash2DraftModel")
 _QWEN3_5_DRAFTS = (("mtp", "freetoken.models.qwen3_5_moe.mtp:Qwen3_5MTPDraft"), _DFLASH2)
 _QWEN4_EXP_DRAFTS = (("mtp", "freetoken.models.qwen4_exp.mtp:Qwen4ExpMTPDraft"), _DFLASH2)
+_INKLING2_DRAFTS = (("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),)
 # Fused projections split back into their HF leaves so the quantization_config lookup sees the stored names.
 _DENSE_PACKED = (
     ("qkv_proj", ("q_proj", "k_proj", "v_proj")),
@@ -383,7 +384,10 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.qwen4_exp",
         "Qwen4ExpForConditionalGeneration",
         checkpoint_roots=_QWEN_VL_ROOTS,
+        mm_processor=_QWEN_VL_PROCESSOR,
+        encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
+        spec_drafts=_QWEN4_EXP_DRAFTS,
     ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
@@ -562,6 +566,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_roots=(("model", "model.llm"),),
         mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
+        spec_drafts=_INKLING2_DRAFTS,
     ),
     "Inkling2LoopGGUFForCausalLM": ModelSpec(
         "freetoken.models.inkling2",
@@ -575,6 +580,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
             ("v_side", ("v_proj", "v_conv_proj")),
         )
         + _EXPERTS_PACKED,
+        spec_drafts=_INKLING2_DRAFTS,
     ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower

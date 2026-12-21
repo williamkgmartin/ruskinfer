@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 def check_draft_path(path: str) -> None:
     """Fail at config time on a local ``--speculative-draft-model-path`` that does not exist; a HF repo id is "name" or "org/name"."""
-    local = os.path.isabs(path) or path.startswith(".") or path.count("/") > 1 or path.endswith(".gguf")
+    local = os.path.isabs(path) or path.startswith(".") or path.count("/") > 1 or path.endswith((".gguf", ".safetensors"))
     if local and not os.path.exists(path):
         raise ValueError(f"--speculative-draft-model-path {path} does not exist")
 

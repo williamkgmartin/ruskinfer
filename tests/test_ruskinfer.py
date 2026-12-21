@@ -757,3 +757,231 @@ def test_ruskinfer_ctl_accepts_server_alias():
     ns = _build_parser("ruskinfer ctl").parse_args(["--server", "http://127.0.0.1:9000", "health"])
     assert ns.base_url == "http://127.0.0.1:9000"
     assert ns.command == "health"
+
+
+def test_qwen4moe_spec_registers_mtp_and_dflash():
+    from freetoken.models.register import get_model_spec
+
+    moe_spec = get_model_spec("Qwen4MoeForConditionalGeneration")
+    exp_spec = get_model_spec("Qwen4ExpForConditionalGeneration")
+    assert dict(moe_spec.spec_drafts) == dict(exp_spec.spec_drafts)
+    assert "mtp" in dict(moe_spec.spec_drafts)
+    assert "dflash" in dict(moe_spec.spec_drafts)
+    assert moe_spec.mm_processor == exp_spec.mm_processor
+    assert moe_spec.encoders == exp_spec.encoders
+
+
+def test_gguf_matrix_columns_bf16_and_q8_0():
+    import numpy as np
+    from freetoken.models.gguf.tensors import matrix_columns
+
+    class _FakeInfo:
+        def __init__(self, arr: np.ndarray, ggml_type: int, ne: tuple[int, ...]):
+            self._arr = arr
+            self.ggml_type = ggml_type
+            self.ne = ne
+            self.nbytes = arr.nbytes
+
+        def data(self) -> np.ndarray:
+            return self._arr.view(np.uint8).reshape(-1)
+
+    # BF16 float tensor (ggml_type 30), shape [rows=4, cols=64] -> ne=(64, 4)
+    bf16 = torch.arange(4 * 64, dtype=torch.int16).view(4, 64)
+    bf16_info = _FakeInfo(bf16.numpy(), 30, (64, 4))
+    left = matrix_columns(bf16_info, 0, 32)
+    right = matrix_columns(bf16_info, 32, 64)
+    assert left.dtype == torch.bfloat16 and left.shape == (4, 32)
+    assert right.dtype == torch.bfloat16 and right.shape == (4, 32)
+    assert torch.equal(left.view(torch.int16), bf16[:, :32])
+    assert torch.equal(right.view(torch.int16), bf16[:, 32:])
+
+    # Q8_0 quantized tensor (ggml_type 8: 32 elems -> 34 bytes/block), rows=3, cols=64 (2 blocks/row)
+    raw = np.arange(3 * 2 * 34, dtype=np.uint8).reshape(3, 68)
+    q8_info = _FakeInfo(raw, 8, (64, 3))
+    q_left = matrix_columns(q8_info, 0, 32)
+    q_right = matrix_columns(q8_info, 32, 64)
+    assert q_left.dtype == torch.uint8 and q_left.shape == (3, 34)
+    assert q_right.dtype == torch.uint8 and q_right.shape == (3, 34)
+    assert np.array_equal(q_left.numpy(), raw[:, :34])
+    assert np.array_equal(q_right.numpy(), raw[:, 34:])
+
+    # Non-block-aligned column cut on Q8_0 must fail loudly
+    with pytest.raises(ValueError, match="multiple of 32"):
+        matrix_columns(q8_info, 0, 16)
+
+
+def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    hw24 = ServeHardware("RTX 4090", 24.0, 23.4, 64.0, 56.0)
+    q4_no_mtp = ModelSummary("qwen4exp", 29.0, 16.2, 2.0, 10.7, has_nextn_mtp=False, has_expert_lora=False)
+    q4_mtp = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+
+    # MTP-less trunk + explicit sidecar auto-enables MTP
+    p_side = plan_serve(
+        "/m/q4.gguf", hw8, q4_no_mtp, extra_args=["--speculative-draft-model-path", "/m/mtp-1207.gguf"]
+    )
+    assert p_side.args[p_side.args.index("--speculative-algorithm") + 1] == "mtp"
+    assert p_side.args[p_side.args.index("--speculative-num-steps") + 1] == "1"
+    assert "mtp=K=1 (draft)" in p_side.summary
+
+    p_side_eq = plan_serve("/m/q4.gguf", hw24, q4_no_mtp, extra_args=["--spec-draft-model=/m/mtp-1207.gguf"])
+    assert p_side_eq.args[p_side_eq.args.index("--speculative-algorithm") + 1] == "mtp"
+    assert p_side_eq.args[p_side_eq.args.index("--speculative-num-steps") + 1] == "2"
+    assert "mtp=K=2 (draft)" in p_side_eq.summary
+
+    # Explicit non-MTP algorithm suppresses planner's MTP flags and FREETOKEN_MTP_TOP_K, and deduplicates --spec-num-steps
+    p_dflash = plan_serve(
+        "/m/q4.gguf",
+        hw8,
+        q4_mtp,
+        preset="turbo",
+        extra_args=["--spec-algo", "dflash", "--spec-draft-model", "/m/dflash.gguf", "--spec-num-steps", "3"],
+    )
+    assert "--speculative-algorithm" not in p_dflash.args
+    assert "--speculative-num-steps" not in p_dflash.args
+    assert "FREETOKEN_MTP_TOP_K" not in p_dflash.env
+    assert p_dflash.args.count("--spec-algo") == 1
+    assert p_dflash.args.count("--spec-num-steps") == 1
+    assert "mtp=off" in p_dflash.summary
+
+    # K scaling: hybrid exact -> K=1, resident fused exact -> K=2, turbo -> K=2
+    p_hyb = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="exact")
+    assert p_hyb.args[p_hyb.args.index("--moe-strategy") + 1] == "hybrid"
+    assert p_hyb.args[p_hyb.args.index("--speculative-num-steps") + 1] == "1"
+
+    p_fused = plan_serve("/m/q4.gguf", hw24, q4_mtp, preset="exact")
+    assert p_fused.args[p_fused.args.index("--moe-strategy") + 1] == "fused"
+    assert p_fused.args[p_fused.args.index("--speculative-num-steps") + 1] == "2"
+
+    p_turbo = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="turbo")
+    assert p_turbo.args[p_turbo.args.index("--speculative-num-steps") + 1] == "2"
+
+
+def test_inkling2_dspark_registry_and_proposer():
+    from freetoken.models.register import _load_attr, get_model_spec
+    from freetoken.spec import PROPOSERS
+    from freetoken.spec.dspark.proposer import DSparkProposer
+
+    for arch in ("Inkling2LoopForConditionalGeneration", "Inkling2LoopGGUFForCausalLM"):
+        spec = get_model_spec(arch)
+        assert "dspark" in dict(spec.spec_drafts), arch
+    assert _load_attr(*PROPOSERS["dspark"].split(":")) is DSparkProposer
+
+
+def test_inkling2_dspark_config_and_mtp_file(tmp_path: Path):
+    import json
+    from types import SimpleNamespace
+    from freetoken.models.inkling2.dspark import INKLING2_MINI_MTP_CONFIG, mtp_file, parse_dspark_config
+
+    def _model_cfg(hidden_size=2304, num_visits=48, num_kv_heads=8, head_dim=128, sliding_window=1024):
+        ink_args = SimpleNamespace(
+            hidden_size=hidden_size,
+            num_visits=num_visits,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            sliding_window=sliding_window,
+            loop_start=6,
+            num_loop_layers=12,
+            num_passes=3,
+        )
+        return SimpleNamespace(inkling2_args=ink_args)
+
+    # mtp_file accepts a standalone .safetensors file as well as a dir containing mtp.safetensors
+    draft_file = tmp_path / "mtp.safetensors"
+    draft_file.write_bytes(b"")
+    assert mtp_file(str(draft_file)) == str(draft_file)
+    assert mtp_file(str(tmp_path)) == str(draft_file)
+
+    # GGUF shim (no mtp_config) + Inkling 2 Mini geometry falls back to built-in config
+    gguf_shim = SimpleNamespace()
+    cfg = parse_dspark_config(gguf_shim, _model_cfg(), draft_path=str(draft_file))
+    assert cfg.hidden_size == 2304
+    assert cfg.num_layers == 3
+    assert cfg.taps == (5, 23, 41, 48)
+    assert cfg.block_size == INKLING2_MINI_MTP_CONFIG["block_size"]
+
+    # Non-matching geometry without config.json must fail loudly
+    with pytest.raises(ValueError, match="no mtp_config"):
+        parse_dspark_config(gguf_shim, _model_cfg(hidden_size=1024), draft_path=str(draft_file))
+
+    # Sibling config.json next to mtp.safetensors overrides the built-in fallback
+    custom_mtp = dict(INKLING2_MINI_MTP_CONFIG, block_size=6)
+    (tmp_path / "config.json").write_text(json.dumps({"mtp_config": custom_mtp}), encoding="utf-8")
+    cfg_sib = parse_dspark_config(gguf_shim, _model_cfg(), draft_path=str(draft_file))
+    assert cfg_sib.block_size == 6
+
+
+def test_inkling2_dspark_markov_build_tables_bf16_and_quant_head():
+    from types import SimpleNamespace
+    from freetoken.models.inkling2.dspark import Inkling2DSparkConfig, Inkling2DSparkMarkovHead
+
+    torch.manual_seed(0)
+    H, R, V = 32, 8, 64
+    c = Inkling2DSparkConfig(
+        hidden_size=H, num_layers=1, num_heads=2, num_kv_heads=1, head_dim=16, intermediate_size=64,
+        rms_norm_eps=1e-6, rope_theta=1e6, local_layers=(0,), window=16, block_size=4, markov_rank=R,
+        taps=(1, 2), num_visits=2, pass_starts=(), loop_start=0,
+    )
+    w_bf16 = torch.randn(V, H, dtype=torch.bfloat16)
+    rnn_w = torch.randn(3 * R, 2 * R + 2 * H, dtype=torch.bfloat16)
+    rnn_b = torch.randn(3 * R, dtype=torch.bfloat16)
+    out_w = torch.randn(H, R, dtype=torch.bfloat16)
+    out_b = torch.randn(H, dtype=torch.bfloat16)
+
+    def _make_head():
+        h = Inkling2DSparkMarkovHead(c, V)
+        h.rnn_proj_weight = rnn_w.clone()
+        h.rnn_proj_bias = rnn_b.clone()
+        h.hidden_out_weight = out_w.clone()
+        h.hidden_out_bias = out_b.clone()
+        return h
+
+    h_bf16 = _make_head()
+    h_bf16.build_tables(w_bf16)
+
+    # Mock quantized GGUF lm_head exposing .logits(x) with uint8 packed weight
+    q_head = SimpleNamespace(
+        weight=torch.zeros(V, H, dtype=torch.uint8),
+        logits=lambda x: x.float() @ w_bf16.float().T,
+    )
+    h_quant = _make_head()
+    h_quant.build_tables(q_head)
+
+    torch.testing.assert_close(h_quant._fold_weight.float(), h_bf16._fold_weight.float(), atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(h_quant._fold_bias.float(), h_bf16._fold_bias.float(), atol=5e-2, rtol=2e-2)
+
+
+def test_ruskin_serve_inkling2_dspark_planning(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    hw24 = ServeHardware("RTX 4090", 24.0, 23.4, 64.0, 56.0)
+    ink = ModelSummary("inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=False)
+    ink_sib = ModelSummary(
+        "inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=False,
+        dspark_draft_path="/m/mtp.safetensors",
+    )
+
+    # No sibling and no explicit draft -> DSpark stays off
+    p_off = plan_serve("/m/ink.gguf", hw24, ink)
+    assert "--speculative-algorithm" not in p_off.args
+    assert "mtp=off" in p_off.summary
+
+    # Sibling on 24 GiB (fused) -> auto-enabled
+    p_auto = plan_serve("/m/ink.gguf", hw24, ink_sib)
+    assert p_auto.args[p_auto.args.index("--speculative-algorithm") + 1] == "dspark"
+    assert p_auto.args[p_auto.args.index("--speculative-draft-model-path") + 1] == "/m/mtp.safetensors"
+    assert p_auto.args[p_auto.args.index("--moe-strategy") + 1] == "fused"
+    assert "dspark=on" in p_auto.summary
+
+    # Sibling on 8 GiB (hybrid) -> stays off by default, opt-in via mtp=True
+    p_hyb_off = plan_serve("/m/ink.gguf", hw8, ink_sib)
+    assert "--speculative-algorithm" not in p_hyb_off.args
+    p_hyb_on = plan_serve("/m/ink.gguf", hw8, ink_sib, mtp=True)
+    assert p_hyb_on.args[p_hyb_on.args.index("--speculative-algorithm") + 1] == "dspark"
+    assert p_hyb_on.args[p_hyb_on.args.index("--speculative-draft-model-path") + 1] == "/m/mtp.safetensors"
+
+    # Explicit --spec-draft-model auto-enables --speculative-algorithm dspark
+    p_exp = plan_serve("/m/ink.gguf", hw8, ink, extra_args=["--spec-draft-model", "/m/mtp.safetensors"])
+    assert p_exp.args[p_exp.args.index("--speculative-algorithm") + 1] == "dspark"
+    assert "dspark=on (draft)" in p_exp.summary

@@ -136,8 +136,6 @@ class Qwen4ExpMTPDraft(BaseOP):
         if is_gguf_path(path):
             index = gguf_tensor_index(path)
             if any(name.startswith("mtp.") for name in index):
-                if not is_gguf_path(target_path):
-                    raise ValueError(f"Strata MTP pack {path} requires a GGUF target")
                 return
             if not is_gguf_path(target_path):
                 raise ValueError(f"the Qwen4 MTP draft loads from safetensors mtp.* tensors, not GGUF {path}")
