@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import socket
 import time
 from datetime import timedelta
@@ -53,8 +52,6 @@ def _worker(rank: int, size: int, port: int) -> None:
         first = _want(size, step, 4)
         want = sum((first * (r + 1)).float() for r in range(size)).to(torch.bfloat16)
         assert torch.equal(out.cpu(), want), step
-    if rank == 0:
-        assert not [f for f in os.listdir("/dev/shm") if f.startswith("ruskinfer-")]
     peer.close()
     torch.distributed.destroy_process_group()
 

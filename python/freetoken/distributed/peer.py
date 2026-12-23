@@ -10,7 +10,6 @@ from __future__ import annotations
 import ctypes
 import mmap
 import os
-import uuid
 
 import torch
 
@@ -80,25 +79,19 @@ class PeerSum:
         box = -(-max_rows * width * dtype.itemsize // mmap.PAGESIZE) * mmap.PAGESIZE
         head = -(-flags // mmap.PAGESIZE) * mmap.PAGESIZE
         total = head + size * box
-        # rank 0 names the file; it is unlinked once everyone has mapped it, so a crash leaves nothing in /dev/shm
-        token = torch.frombuffer(bytearray(uuid.uuid4().bytes), dtype=torch.uint8)
-        group.broadcast(token, root=0).wait()
-        path = f"/dev/shm/ruskinfer-{bytes(token.tolist()).hex()}"
+        # rank 0 makes the memory and the others open it through /proc: unlike /dev/shm it has no size limit of its own
+        # (Docker gives /dev/shm 64 MB), and it goes away with the last process that maps it
+        where = torch.zeros(2, dtype=torch.int64)
         if rank == 0:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            try:
-                os.posix_fallocate(fd, 0, total)  # a full /dev/shm fails here, not as a bus error later
-            except OSError:
-                os.unlink(path)
-                raise
-        group.barrier().wait()
+            fd = os.memfd_create("ruskinfer-peer-sum")
+            os.posix_fallocate(fd, 0, total)
+            where = torch.tensor([os.getpid(), fd], dtype=torch.int64)
+        group.broadcast(where, root=0).wait()
         if rank != 0:
-            fd = os.open(path, os.O_RDWR)
+            fd = os.open("/proc/{}/fd/{}".format(*where.tolist()), os.O_RDWR)
         self._map = mmap.mmap(fd, total)
+        group.barrier().wait()  # rank 0's descriptor stays open until everyone has mapped it
         os.close(fd)
-        group.barrier().wait()
-        if rank == 0:
-            os.unlink(path)
 
         mem = torch.frombuffer(self._map, dtype=torch.uint8)
         self._base = mem.data_ptr()
