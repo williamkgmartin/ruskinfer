@@ -2,7 +2,7 @@
 
 Inspects the model GGUF and local GPU/RAM (respecting cgroup limits) to choose optimal VRAM residency vs
 hybrid/offload caching, PLE RAM cache size, native MTP speculative decoding, and unified presets
-(``exact``, ``fast``, ``turbo``) matching ``ruskin`` across 8 GB -> 80+ GB GPUs.
+(``standard``, ``fast``, ``turbo``) matching ``ruskin`` across 8 GB -> 80+ GB GPUs.
 """
 
 from __future__ import annotations
@@ -20,11 +20,12 @@ from pathlib import Path
 
 GiB = 1 << 30
 
-# Map legacy --quality names to the unified ruskin preset vocabulary
+# Legacy names: --quality values, and `exact`, the name of `standard` up to 0.1.1
 _PRESET_ALIASES = {
-    "lossless": "exact",
+    "lossless": "standard",
     "tight": "fast",
-    "exact": "exact",
+    "exact": "standard",
+    "standard": "standard",
     "fast": "fast",
     "turbo": "turbo",
 }
@@ -385,7 +386,7 @@ def plan_serve(
     *,
     lora_paths: list[str] | None = None,
     lora_init_without_apply: bool = False,
-    preset: str = "exact",
+    preset: str = "standard",
     quality: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
@@ -395,10 +396,10 @@ def plan_serve(
     extra_args: list[str] | None = None,
 ) -> ServePlan:
     if quality is not None:
-        # Backward-compat mapping: lossless -> exact, tight -> fast, fast -> turbo
-        preset = {"lossless": "exact", "tight": "fast", "fast": "turbo"}.get(quality, quality)
+        # Backward-compat mapping: lossless -> standard, tight -> fast, fast -> turbo
+        preset = {"lossless": "standard", "tight": "fast", "fast": "turbo"}.get(quality, quality)
     preset = _PRESET_ALIASES.get(preset, preset)
-    assert preset in ("exact", "fast", "turbo"), f"unknown preset {preset!r}"
+    assert preset in ("standard", "fast", "turbo"), f"unknown preset {preset!r}"
     lora_paths = list(lora_paths or ())
 
     # 1. Decide MoE strategy & memory budget across 8 GB -> 80+ GB GPUs
@@ -510,7 +511,7 @@ def plan_serve(
     resolved_kv = kv_dtype
     if kv_dtype and kv_dtype != "auto":
         args += ["--kv-cache-dtype", kv_dtype]
-    elif ms.arch == "inkling2_loop" and vram_avail <= 12.0 and preset != "exact":
+    elif ms.arch == "inkling2_loop" and vram_avail <= 12.0 and preset != "standard":
         # Inkling 2 Mini has 48 KV visits; int8 KV keeps long context spacious in fast/turbo on 8-12 GB GPUs
         resolved_kv = "int8_per_token_head"
         args += ["--kv-cache-dtype", resolved_kv]
@@ -654,8 +655,9 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
     ap.add_argument("--model", "--model-path", dest="model_flag", default="", help=argparse.SUPPRESS)
     ap.add_argument("--lora", action="append", default=[], help="GGUF LoRA adapter path or 'name=path' (repeatable)")
     ap.add_argument("--lora-init-without-apply", action="store_true", help="Serve base model by default; activate adapters via OpenAI model name or 'lora' field")
-    ap.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
-                    help="exact (lossless), fast (near-lossless exact verify), turbo (max decode tok/s)")
+    ap.add_argument("--preset", default="standard", type=lambda p: "standard" if p in ("exact", "lossless") else p,
+                    choices=["standard", "fast", "turbo"],
+                    help="standard (every routed expert, verified speculation), fast (prefers experts already on the GPU), turbo (max decode tok/s)")
     ap.add_argument("--quality", default=None, choices=["lossless", "tight", "fast"],
                     help=argparse.SUPPRESS)  # legacy alias for --preset
     ap.add_argument("--host", default="127.0.0.1")

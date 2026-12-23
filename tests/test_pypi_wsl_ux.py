@@ -126,6 +126,7 @@ def test_ruskin_serve_wsl_auto_moe_cpu_layers(monkeypatch):
     assert "--moe-cpu-layers" not in plan_disabled.args
 
     # Routed-expert LoRA on WSL2 uses zero-copy mapped offload when split-mapped is supported.
+    monkeypatch.setattr("freetoken.ruskin_serve._has_mapped_split", lambda: True)  # CI has no compiled extension
     q4_elora = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=True)
     plan_el = plan_serve("/m/q4.gguf", hw_wsl, q4_elora, lora_paths=["/m/ad.gguf"])
     assert "--moe-strategy" in plan_el.args and plan_el.args[plan_el.args.index("--moe-strategy") + 1] == "offload"
