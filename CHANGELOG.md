@@ -17,6 +17,9 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 - GGUF expert banks fill with chunked O_DIRECT reads (pread + `POSIX_FADV_DONTNEED` fallback) instead of the reader's mmap, so experts no longer sit in the page cache and in the banks at once. Loading Inkling 2 Mini (11.4 GiB of experts) in a 26 GB unit: peak memory 25.9 → 20.2 GB, no swap, bank fill ~4x faster.
 - LoRA adapters stream one module/layer at a time straight into the serving dtype on the device (no bulk fp32 host staging), and the adapter files' page cache is dropped after loading.
 
+### Fixed
+- `ruskin-serve` in a virtual environment that holds CUDA 13 runtime wheels but no `nvcc` no longer hides the system's CUDA toolkit from FlashInfer, which failed at start-up with `nvcc: not found`.
+
 ## [0.1.1] - 2026-12-20
 
 ### Fixed
