@@ -142,6 +142,24 @@ def _extract_gpu_arg(extra_args: list[str] | tuple[str, ...]) -> str | None:
     return _extract_flag_arg(extra_args, "--gpu")
 
 
+def _parallel_sizes(extra_args: list[str] | tuple[str, ...]) -> tuple[int, int]:
+    """(pipeline, expert) parallel sizes from forwarded engine args, 1 when absent (the engine's parser rejects bad values)."""
+    def size(*flags: str) -> int:
+        val = _extract_flag_arg(extra_args, *flags)
+        return int(val) if val is not None and val.isdigit() and int(val) > 0 else 1
+
+    return size("--pipeline-parallel-size", "--pp-size"), size("--expert-parallel-size", "--ep-size")
+
+
+def _parallel_devices(gpu_arg: str | None, size: int) -> list[int]:
+    """The torch CUDA index of each GPU process: the ``--gpu`` entries, else the first ``size`` GPUs."""
+    if gpu_arg:
+        return [_resolve_cuda_device_index(entry.strip()) for entry in gpu_arg.split(",")]
+    import torch
+
+    return list(range(min(size, max(1, torch.cuda.device_count()))))
+
+
 def _resolve_cuda_device_index(gpu_arg: str | None) -> int:
     """Best-effort map of a ``--gpu`` index or UUID prefix to a torch CUDA device index."""
     if not gpu_arg:
@@ -395,6 +413,16 @@ def plan_serve(
     kv_dtype: str = "auto",
     extra_args: list[str] | None = None,
 ) -> ServePlan:
+    """``hw`` describes one GPU; with several (``--pipeline-parallel-size`` / ``--expert-parallel-size`` in ``extra_args``), the smallest."""
+    stages, sharers = _parallel_sizes(extra_args or ())
+    if max(stages, sharers) > 1 and lora_paths:
+        raise SystemExit("ruskin-serve: --lora does not support several GPUs yet")
+    if sharers > 1 and _PRESET_ALIASES.get(preset, preset) != "standard":
+        raise SystemExit("ruskin-serve: --expert-parallel-size needs --preset standard (the others route by one GPU's cache)")
+    if stages > 1:
+        if mtp or _extract_flag_arg(extra_args or (), "--speculative-algorithm", "--spec-algo"):
+            raise SystemExit("ruskin-serve: speculative decoding does not support --pipeline-parallel-size yet")
+        mtp = False
     if quality is not None:
         # Backward-compat mapping: lossless -> standard, tight -> fast, fast -> turbo
         preset = {"lossless": "standard", "tight": "fast", "fast": "turbo"}.get(quality, quality)
@@ -450,7 +478,12 @@ def plan_serve(
             use_dspark = True
 
     extra_gb = 1.5 + (0.6 if use_mtp else 0.0) + (0.7 if use_dspark else 0.0) + (0.3 * len(lora_paths))
-    fits_resident = (ms.expert_gb > 0) and ((ms.dense_gb + ms.expert_gb + kv_floor_gb + extra_gb) <= usable_vram)
+    # a pipeline splits the layers and their KV over the GPUs; the runtime overhead repeats on each
+    fits_resident = (ms.expert_gb > 0) and (
+        ((ms.dense_gb + ms.expert_gb + kv_floor_gb) / stages + extra_gb) <= usable_vram
+    ) and sharers == 1  # expert parallelism serves its experts from the slot caches, however many fit
+    # the share of all experts that the GPUs' caches hold together, each next to its own copy of the dense weights
+    cached_share = sharers * max(0.0, usable_vram - ms.dense_gb - kv_floor_gb - extra_gb) / ms.expert_gb if ms.expert_gb > 0 else 0.0
     mtp_steps = 2 if (preset == "turbo" or fits_resident) else 1
 
     # Native-Linux pin ceiling (matches engine._pin_budget_bytes / host_banks.host_pin_ceiling_bytes): total RAM (cgroup-
@@ -492,6 +525,8 @@ def plan_serve(
         moe_strategy = "hybrid"
     else:
         moe_strategy = "hybrid" if _has_ggml_cpu() else "offload"
+        if sharers > 1 and cached_share >= 0.5:
+            moe_strategy = "offload"  # few misses: hybrid's CPU round trip per layer costs more than fetching them
 
     # 3. Build server CLI args
     args = [
@@ -603,7 +638,7 @@ def plan_serve(
     else:
         spec_label = "mtp=off"
     summary = (
-        f"Hardware : {hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, "
+        f"Hardware : {f'{max(stages, sharers)} x ' if max(stages, sharers) > 1 else ''}{hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, "
         f"{hw.ram_avail_gb:.1f}/{hw.ram_total_gb:.1f} GiB RAM)\n"
         f"Model    : arch={ms.arch} | total={ms.total_gb:.1f} GiB (experts={ms.expert_gb:.1f}, "
         f"dense={ms.dense_gb:.1f}" + (f", PLE={ms.ple_gb:.1f}" if ms.ple_gb else "") + ")\n"
@@ -678,8 +713,12 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
         raise SystemExit(2)
 
     cuda_ok, cuda_warn = _cuda_available_quiet()
-    gpu_idx = _resolve_cuda_device_index(_extract_gpu_arg(extra)) if cuda_ok else 0
-    hw = detect_serve_hardware(device=gpu_idx)
+    gpus = max(_parallel_sizes(extra))
+    if cuda_ok and gpus > 1:
+        # plan for the GPU with the least free memory: an even share has to fit there
+        hw = min((detect_serve_hardware(device=i) for i in _parallel_devices(_extract_gpu_arg(extra), gpus)), key=lambda h: h.vram_free_gb)
+    else:
+        hw = detect_serve_hardware(device=_resolve_cuda_device_index(_extract_gpu_arg(extra)) if cuda_ok else 0)
     ms = inspect_model_for_serve(model_path, ns.lora)
     plan = plan_serve(
         model_path,

@@ -344,6 +344,33 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--pipeline-parallel-size",
+        "--pp-size",
+        type=int,
+        dest="pipeline_size",
+        default=ServerArgs.pipeline_size,
+        help="Split the model's layers over this many GPUs (Qwen3.5 / Qwen4 GGUF). Pools the cards' VRAM; "
+        "the GPUs take turns within a request.",
+    )
+
+    parser.add_argument(
+        "--expert-parallel-size",
+        "--ep-size",
+        type=int,
+        default=ServerArgs.expert_parallel_size,
+        help="Split every layer's experts over this many GPUs, which compute their shares at the same time (Qwen3.5 / Qwen4 "
+        "GGUF). Each GPU also holds the model's dense weights.",
+    )
+
+    parser.add_argument(
+        "--pipeline-split",
+        type=lambda s: tuple(int(n) for n in s.split(",")),
+        default=ServerArgs.pipeline_split,
+        metavar="N,N,...",
+        help="Layers per GPU for --pipeline-parallel-size, first GPU first (default: an even split).",
+    )
+
+    parser.add_argument(
         "--gpu",
         type=_lazy_gpu_arg,
         default=ServerArgs.gpu,
@@ -1103,10 +1130,24 @@ def parse_args(
     # Parse arguments
     kwargs = parser.parse_args(args).__dict__.copy()
 
+    if kwargs["pipeline_size"] < 1 or kwargs["expert_parallel_size"] < 1:
+        parser.error("--pipeline-parallel-size and --expert-parallel-size must be at least 1")
+    parallel = {f: kwargs[k] for f, k in (
+        ("--pipeline-parallel-size", "pipeline_size"), ("--expert-parallel-size", "expert_parallel_size"),
+        ("--tensor-parallel-size", "tensor_parallel_size"),
+    ) if kwargs[k] > 1}
+    if len(parallel) > 1:
+        parser.error(f"{' and '.join(parallel)} cannot be combined")
+    if kwargs["pipeline_split"] and len(kwargs["pipeline_split"]) != kwargs["pipeline_size"]:
+        parser.error("--pipeline-split needs one layer count per --pipeline-parallel-size GPU")
+    if parallel and kwargs["tensor_parallel_size"] == 1:
+        flag, size = next(iter(parallel.items()))
+        if len(kwargs["gpu"]) not in (0, size):
+            parser.error(f"--gpu has {len(kwargs['gpu'])} entries but {flag} is {size}")
     # reject a too-long list here with a clear reason, not as a dead rank later
-    if len(kwargs["gpu"]) not in (0, kwargs["tensor_parallel_size"]):
+    elif len(kwargs["gpu"]) not in (0, kwargs["tensor_parallel_size"]):
         if kwargs["tensor_parallel_size"] == 1 and len(kwargs["gpu"]) > 1:
-            parser.error("tensor parallelism is not supported yet: --gpu takes one entry")
+            parser.error("--gpu takes one entry; pass --expert-parallel-size or --pipeline-parallel-size to use several GPUs")
         parser.error(
             f"--gpu has {len(kwargs['gpu'])} entries but --tensor-parallel-size is "
             f"{kwargs['tensor_parallel_size']}; give one entry per TP rank"
@@ -1218,7 +1259,7 @@ def parse_args(
         "float32": torch.float32,
     }
     kwargs["dtype"] = DTYPE_MAP[dtype_str] if isinstance(dtype_str, str) else dtype_str
-    kwargs["tp_info"] = DistributedInfo(0, kwargs["tensor_parallel_size"])
+    kwargs["tp_info"] = DistributedInfo(0, max(kwargs["tensor_parallel_size"], *parallel.values(), 1))
     del kwargs["tensor_parallel_size"]
 
     disabled = set(ENCODER_KINDS) if kwargs.pop("text_model_only") else set()

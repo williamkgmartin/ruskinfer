@@ -53,7 +53,7 @@ class Proposer:
     @classmethod
     def adjust_config(cls, config, override) -> None:
         """Raise if this proposer cannot serve the config; the base rejects TP > 1."""
-        if config.tp_info.size > 1:
+        if config.tp_info.size > 1 and config.expert_parallel_size == 1:  # expert parallelism shares rank 0's drafts
             raise ValueError(
                 "speculative decoding needs --tp 1 for now: without a cross-rank agreement on the drafts, "
                 "near-tied draft argmaxes can differ between ranks and the ranks diverge"

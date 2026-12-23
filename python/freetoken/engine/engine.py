@@ -15,6 +15,8 @@ from freetoken.attention import AttnType, attention_backend_info, create_attenti
 from freetoken.attention.linear import LinearAttnBackend, gdn_slot
 from freetoken.core import Batch, Context, Req, set_global_ctx
 from freetoken.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from freetoken.distributed.peer import PeerSum, PhaseTimer, expert_range
+from freetoken.distributed.pipeline import StageLink, agree_min
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
 from freetoken.layers import OffloadMoELayer, ParallelLMHead, VocabParallelEmbedding, iter_moe_layers, iter_ops, set_rope_device
@@ -23,6 +25,7 @@ from freetoken.layers.quantization.names import name_set
 from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
 from freetoken.models import create_model, load_weight
+from freetoken.models.stage import is_first_stage, is_last_stage, stage_weights
 from freetoken.models.weight import ftw_lacks_vision
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.expert_banks import attach_resident_banks, load_expert_banks, pin_probe_enabled
@@ -31,6 +34,7 @@ from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_c
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
 from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
+from freetoken.utils.torch_utils import is_cuda_oom
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
@@ -251,7 +255,7 @@ def _validate_kv_format(config, model_config) -> None:
         raise ValueError(f"--kv-cache-dtype {kv_format.name}: {pool_cls.__name__} only stores {sorted(pool_cls.kv_formats)}")
     if config.dtype != torch.bfloat16:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
-    if config.tp_info.size != 1:
+    if config.shard_size != 1:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
 
 
@@ -362,8 +366,8 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
 
 def _host_embedding_keys(model, config: EngineConfig) -> frozenset[str]:
     """State-dict keys of the tables --embed-weights host keeps in pinned host RAM."""
-    if config.embed_weights != "host":
-        return frozenset()
+    if config.embed_weights != "host" or not is_first_stage(config.model_config):
+        return frozenset()  # only the first pipeline stage has the table
     # a tied LM head reads its whole table every step, so that table stays on the GPU
     tied = {id(op.tied_embedding) for op in iter_ops(model) if isinstance(op, ParallelLMHead) and op.tied_embedding is not None}
     tables = {
@@ -514,7 +518,11 @@ class ForwardOutput(NamedTuple):
 class Engine:
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
-        set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
+        # pipeline and expert parallelism shard no tensor: to the layers this is an unsharded rank
+        if config.lockstep:
+            set_tp_info(rank=0, size=1)
+        else:
+            set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
         _ensure_expandable_segments()  # before the first CUDA allocation below
 
@@ -535,6 +543,19 @@ class Engine:
         set_global_ctx(self.ctx)
 
         self.tp_cpu_group = self._init_communication(config)
+        self.stage_link: StageLink | None = None
+        if config.pipeline_size > 1:
+            stage = config.model_config.stage
+            self.stage_link = StageLink(stage.rank, stage.size, stage.width, self.dtype, self.device, self.tp_cpu_group)
+            _set_host_share(config)
+            logger.info(
+                f"Pipeline stage {stage.rank + 1}/{stage.size}: layers {stage.first_layer}-{stage.end_layer - 1} "
+                f"of {stage.total_layers} on {self.device}"
+            )
+        self._token_sum: PeerSum | None = None
+        self.peer_sum: PeerSum | None = None
+        if config.expert_parallel_size > 1:
+            self._init_expert_parallel(config)
         free_min, free_max = self._sync_get_memory()
         init_free_memory = free_max  # startup KV sizing keeps cross-rank MAX (unchanged)
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
@@ -588,6 +609,12 @@ class Engine:
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
+        if config.lockstep:
+            # each rank may have lowered its batch limit for its own slot pools; the schedulers must admit the same batches
+            limit = agree_min(self.tp_cpu_group, config.max_running_req)[0]
+            object.__setattr__(config, "max_running_req", limit)
+            graph_bs = config.cuda_graph_max_bs
+            object.__setattr__(config, "cuda_graph_max_bs", limit if graph_bs is None else min(graph_bs, limit))
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
         self.encoder_cache = None
@@ -633,6 +660,9 @@ class Engine:
             page_bytes, fixed_bytes = self._pool_cls.kv_cost(config)[:2]
             available_memory = fixed_bytes + (available_memory - spec_fixed - fixed_bytes) * page_bytes // (page_bytes + draft_page)
         self.num_pages = self._pool_cls.solve_num_pages(config, available_memory)
+        if config.lockstep:
+            # every rank's scheduler hands out the same page ids
+            self.num_pages = agree_min(self.tp_cpu_group, self.num_pages)[0]
         num_tokens = self.num_pages * config.page_size
         self.ctx.kv_cache = self.kv_cache = create_kv_pool(
             config, self.num_pages, device=self.device, dtype=self.dtype
@@ -648,7 +678,7 @@ class Engine:
                 num_slots=_linear_pool_num_slots(config),
                 dtype=self.dtype,
                 device=self.device,
-                tp_size=config.tp_info.size,
+                tp_size=config.shard_size,
                 slot_states=config.slot_states,
             )
             self.ctx.linear_state_pool = self.linear_state_pool
@@ -708,13 +738,37 @@ class Engine:
             # Prefill runs on the first comma part; warm its Triton/JIT kernels before /health reports ok.
             self._warmup_prefill()
 
+    def _init_expert_parallel(self, config: EngineConfig) -> None:
+        """Checks and per-process shares; the layers get their expert range with the slot cache."""
+        from freetoken.layers import moe as moe_layers
+        from freetoken.models.gguf.reader import is_gguf_path
+        from freetoken.moe.cpu_executor import set_core_share
+
+        if not is_offload_moe_strategy(config.moe_strategy) or not (config.model_path and is_gguf_path(config.model_path)):
+            raise ValueError("--expert-parallel-size needs a GGUF MoE model with --moe-strategy offload, hybrid or cpu")
+        if moe_layers._MOE_CACHE_BIAS > 0 or moe_layers._MOE_MISS_PRUNE_W > 0:
+            # both route by what one GPU has cached, so the GPUs would pick different experts
+            raise ValueError("--expert-parallel-size needs the standard preset (no FREETOKEN_MOE_CACHE_BIAS / MISS_PRUNE_W)")
+        rank, size = config.tp_info.rank, config.tp_info.size
+        set_core_share(rank, size)
+        _set_host_share(config)
+        # one sampled token per request; under speculative decoding a request's k + 1 verified tokens and their count
+        per_req = 1 if config.speculative_algorithm is None else config.speculative_num_steps + 2
+        self._token_sum = PeerSum(rank, size, max(config.max_running_req, 1) * per_req, 1, torch.int32, self.device, self.tp_cpu_group)
+        lo, hi = expert_range(rank, size, config.model_config.num_experts)
+        logger.info(f"Expert-parallel GPU {rank + 1}/{size}: experts {lo}-{hi - 1} of every MoE layer on {self.device}")
+
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
-        if config.tp_info.size == 1 or config.use_pynccl:
+        if config.lockstep:
+            # one machine: keep the control traffic off the network interfaces
+            os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        if config.tp_info.size == 1 or config.use_pynccl or config.lockstep:
             torch.distributed.init_process_group(
                 backend="gloo",
                 rank=config.tp_info.rank,
                 world_size=config.tp_info.size,
-                timeout=timedelta(seconds=config.distributed_timeout),
+                # a stage waits here while another loads its experts or prefills a long chunk
+                timeout=timedelta(seconds=max(config.distributed_timeout, 1800.0) if config.lockstep else config.distributed_timeout),
                 init_method=config.distributed_addr,
             )
             tp_cpu_group = torch.distributed.group.WORLD
@@ -722,7 +776,8 @@ class Engine:
             max_bytes = (
                 config.max_forward_len * config.model_config.hidden_size * self.dtype.itemsize
             )
-            enable_pynccl_distributed(config.tp_info, tp_cpu_group, max_bytes)
+            if not config.lockstep:
+                enable_pynccl_distributed(config.tp_info, tp_cpu_group, max_bytes)
         else:
             torch.distributed.init_process_group(
                 backend="nccl",
@@ -768,11 +823,14 @@ class Engine:
         # MoE models exclude routed experts (they load as expert banks, not dense weights).
         return _materialize_loaded_weight_state_dict(
             model_state,
-            load_weight(
-                config.model_path,
-                self.device,
-                include_moe_experts=not getattr(config.model_config, "is_moe", False),
-                include_vision=bool(config.active_encoders),
+            stage_weights(
+                load_weight(
+                    config.model_path,
+                    self.device,
+                    include_moe_experts=not getattr(config.model_config, "is_moe", False),
+                    include_vision=bool(config.active_encoders),
+                ),
+                config.model_config.stage,
             ),
             device=self.device,
             host_keys=host_keys,
@@ -950,6 +1008,9 @@ class Engine:
                     else HostResidency.PINNED.value
                     for i in range(config.model_config.num_moe_layers)
                 ]
+        owned = None
+        if config.expert_parallel_size > 1:
+            owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts)
         # read before the expert load, so a bad profile fails in seconds
         expert_counts = resolve_profile(
             config.moe_cache_split, config.model_path,
@@ -969,6 +1030,7 @@ class Engine:
                     mapped=mapped,
                     pin_limit_bytes=pin_limit_bytes,
                     allow_degrade=can_degrade,
+                    expert_range=owned,
                 )
         except PinFailed as exc:
             raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
@@ -1020,6 +1082,10 @@ class Engine:
         # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
+        if owned is not None:
+            # past its own experts plus the prefill staging a cache never fills
+            num_experts = config.model_config.num_experts
+            size_cap = min(size_cap, (owned[1] - owned[0]) * num_moe_layers + 2 * num_experts)
         if config.moe_cache_auto:
             # experts of several formats: the cache must still stage one whole layer of each through the shared bank bytes
             floor = stage_floor(layer_bank_bytes(banks.sources), pools, config.model_config.num_experts, self._moe_expert_counts)
@@ -1105,6 +1171,7 @@ class Engine:
             pool_sizes=pool_sizes,
             layer_order=config.model_config.moe_layer_order or None,
         )
+        cache.expert_range = owned
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
         cache.cpu_layer_ids = cpu_layer_ids
         if locked_fetch:
@@ -1121,6 +1188,17 @@ class Engine:
         # captured and re-run on every decode replay.
         cache.collect_stats = config.moe_collect_stats
         layers = attach_offload_moe_cache(self.model, cache)
+        if cache.expert_range is not None:
+            peer_sum = PeerSum(
+                config.tp_info.rank, config.tp_info.size, config.max_forward_len, config.model_config.hidden_size,
+                torch.float32, self.device, self.tp_cpu_group,
+            )
+            if os.getenv("FREETOKEN_PEER_TIMING") == "1":
+                peer_sum.timer = PhaseTimer()
+                logger.info_rank0("FREETOKEN_PEER_TIMING: timing the sums between GPUs; only steps outside CUDA graphs count (--cuda-graph-max-bs 0 for all)")
+            self.peer_sum = peer_sum
+            for layer in layers:
+                layer.expert_range, layer.peer_sum, layer.out_dtype = cache.expert_range, peer_sum, self.dtype
         assert len(layers) == config.model_config.num_moe_layers
         if cache.decode_target in ("cpu", "hybrid"):
             self._init_cpu_moe_executor(config, cache, layers)
@@ -1229,7 +1307,7 @@ class Engine:
 
     def _profile_layer_rows(self):
         """(row key, label) of each MoE layer's kind in the `ft bench bw` profile, and the profile's rows; None without expert methods."""
-        from freetoken.moe.bench_profile import layer_kind_key, load_layer_kinds
+        from freetoken.moe.bench_profile import layer_kind_key, load_layer_kinds, shared_cpu_row
         from freetoken.moe.cpu_executor import _format_label
 
         methods = offload_layer_methods(self.model)
@@ -1243,6 +1321,9 @@ class Engine:
             c = m.cfg
             keys.append(layer_kind_key(fmt, opts, c.hidden, c.local_intermediate, c.top_k, self.cpu_moe_executor.num_threads))
             labels.append(f"{_format_label(fmt, tuple(sorted(opts.items())))} {c.hidden}x{c.local_intermediate}")
+        sharers = self.config.expert_parallel_size
+        if sharers > 1:
+            rows = {key: row for key in set(keys) if (row := shared_cpu_row(rows, key, sharers)) is not None}
         return keys, labels, rows
 
     def _init_cpu_moe_executor(self, config: EngineConfig, cache, layers) -> None:
@@ -1297,6 +1378,8 @@ class Engine:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
         free_memory = get_free_memory(self.device)
+        if self.config.lockstep:
+            return free_memory, free_memory  # ranks hold different experts and size their own pools
         free_mem_tensor = torch.tensor([free_memory, -free_memory], device="cpu", dtype=torch.int64)
         torch.distributed.all_reduce(
             free_mem_tensor, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
@@ -1525,8 +1608,9 @@ class Engine:
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
             mrope=config.model_config.model_is_mrope,
-            out_dtype=torch.float32,
+            out_dtype=torch.float32 if is_last_stage(config.model_config) else None,
             linear_backend=self.linear_backend,
+            stage_input=None if is_first_stage(config.model_config) else (config.model_config.stage.width, self.dtype),
             **verify,
         )
         if self.spec is not None:
@@ -1569,6 +1653,14 @@ class Engine:
         spec_prefill = self.spec is not None and batch.is_prefill
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
+        if self.stage_link is not None:
+            next_tokens_cpu = self._forward_stage(batch, args)
+            next_tokens_gpu = next_tokens_cpu.to(self.device)
+            for req in batch.reqs:
+                req.complete_one()
+            copy_done_event = torch.cuda.Event()
+            copy_done_event.record(self.stream)
+            return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
         logits = self.forward_logits(batch)
 
         for req in batch.reqs:
@@ -1576,6 +1668,7 @@ class Engine:
 
         batch_logits = logits[: batch.size]
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        next_tokens_gpu = self.agree_tokens(next_tokens_gpu)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
@@ -1583,6 +1676,38 @@ class Engine:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+
+    def agree_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Rank 0's token ids (or counts) on every expert-parallel rank: one differing token would part the schedules for good."""
+        if self._token_sum is None:
+            return tokens
+        mine = tokens.to(torch.int32) if self.config.tp_info.is_primary() else torch.zeros_like(tokens, dtype=torch.int32)
+        return self._token_sum.sum(mine.reshape(-1, 1)).view(tokens.shape).to(tokens.dtype)
+
+    def _forward_stage(self, batch: Batch, args: BatchSamplingArgs) -> torch.Tensor:
+        """This stage's part of one step; returns the sampled ids, which every stage's scheduler needs."""
+        link = self.stage_link
+        # decode batches are padded to each stage's own graph sizes, so only the real rows cross
+        rows = batch.input_ids.shape[0] if batch.is_prefill else batch.size
+        try:
+            if not link.is_first:
+                hidden = link.recv_hidden(rows)
+                padded = batch.input_ids.shape[0]
+                if padded > rows:
+                    hidden = torch.cat([hidden, hidden.new_zeros(padded - rows, link.width)])
+                batch.stage_input = hidden
+            out = self.forward_logits(batch)
+            if link.is_last:
+                return link.share_tokens(self.sampler.sample(out[: batch.size], args), batch.size)
+            link.send_hidden(out[:rows])
+        except Exception as exc:
+            if is_cuda_oom(exc):
+                # recovering here would leave the other stages waiting for this step; exit so the server restarts whole
+                raise RuntimeError(
+                    f"pipeline stage {link.rank} exhausted its VRAM; lower --max-prefill-length or --memory-ratio"
+                ) from None
+            raise
+        return link.share_tokens(None, batch.size)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:
@@ -1639,6 +1764,8 @@ class Engine:
                         batch.positions.unsqueeze(0).expand(3, -1).contiguous()
                     )
                 batch.out_loc = dummy_row[:length]
+                if not is_first_stage(self.config.model_config):
+                    batch.stage_input = torch.zeros(length, self.config.model_config.stage.width, dtype=self.dtype, device=self.device)
                 if self.linear_backend is not None:
                     self.linear_backend.prepare_metadata(batch)
                 self.attn_backend.prepare_metadata(batch)
@@ -1889,7 +2016,7 @@ def _mapped_budget_bytes(reserve: int = 3 * 2**30) -> int:
             room = min(room, int(raw) - current)
     except (OSError, IndexError, ValueError):
         pass
-    return max(2**30, room - reserve)
+    return max(2**30, int((room - reserve) * _HOST_SHARE))
 
 
 def _set_mapped_budget(model_path: str) -> None:
@@ -1971,6 +2098,36 @@ def _cpu_moe_executor_viable(model_config) -> bool:
     return fmt == "mxfp4" or fmt in _cpu_moe.weight_formats()
 
 
+# This process's share of the host RAM the expert banks may take: pipeline stages each hold their own layers' banks.
+_HOST_SHARE = 1.0
+
+
+def _set_host_share(config: EngineConfig) -> None:
+    global _HOST_SHARE
+    from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
+
+    stage = config.model_config.stage
+    if stage is None:
+        _HOST_SHARE = 1.0 / config.expert_parallel_size
+        return
+    _HOST_SHARE = (stage.end_layer - stage.first_layer) / stage.total_layers
+    if config.model_path and is_gguf_path(config.model_path):
+        sizes = _gguf_expert_bytes(gguf_tensor_index(config.model_path))
+        total = sum(n for layer, n in sizes.items() if layer < stage.total_layers)
+        if total > 0:
+            _HOST_SHARE = sum(n for layer, n in sizes.items() if stage.first_layer <= layer < stage.end_layer) / total
+
+
+def _gguf_expert_bytes(index) -> dict[int, int]:
+    """Routed-expert bytes per GGUF block."""
+    sizes: dict[int, int] = {}
+    for name, info in index.items():
+        if "_exps." in name:
+            layer = int(name.split(".")[1])
+            sizes[layer] = sizes.get(layer, 0) + info.nbytes
+    return sizes
+
+
 def _pin_budget_bytes(reserved: int = 0) -> int | None:
     """Bytes this process can still safely cudaHostRegister, or None when explicitly unlimited.
 
@@ -1983,11 +2140,12 @@ def _pin_budget_bytes(reserved: int = 0) -> int | None:
 
     is_set, cap = pin_budget_override()
     if is_set:
-        return None if cap is None else max(0, cap - reserved)
+        return None if cap is None else max(0, int(cap * _HOST_SHARE) - reserved)
     if hasattr(os, "uname") and "microsoft" in os.uname().release.lower():  # WSL kernel tag
         cap = int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * 0.4)
-        return max(0, cap - reserved)
-    return host_pin_ceiling_bytes(reserved_bytes=reserved)
+        return max(0, int(cap * _HOST_SHARE) - reserved)
+    cap = host_pin_ceiling_bytes()
+    return None if cap is None else max(0, int(cap * _HOST_SHARE) - reserved)
 
 
 def _bank_bytes(config: EngineConfig, method=None, layer_methods=None) -> int | None:
@@ -1997,9 +2155,13 @@ def _bank_bytes(config: EngineConfig, method=None, layer_methods=None) -> int | 
     if config.model_path and is_gguf_path(config.model_path):
         try:
             idx = gguf_tensor_index(config.model_path)
-            total = sum(info.nbytes for name, info in idx.items() if "_exps." in name)
+            stage = getattr(config.model_config, "stage", None)
+            total = sum(
+                n for layer, n in _gguf_expert_bytes(idx).items()
+                if stage is None or stage.first_layer <= layer < stage.end_layer
+            )
             if total > 0:
-                return total
+                return total // getattr(config, "expert_parallel_size", 1)  # each process loads its own experts
         except Exception:
             pass
     return ftw_bank_bytes(config.model_path) or bank_bytes_estimate(config.model_config, method, layer_methods)

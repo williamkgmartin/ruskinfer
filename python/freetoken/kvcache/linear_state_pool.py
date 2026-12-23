@@ -341,7 +341,7 @@ def state_pool_bytes(config, num_slots: int | None = None) -> int:
         return 0
     slots = num_slots if num_slots is not None else _linear_pool_num_slots(config)
     per_req = linear_state_bytes_per_req(
-        linear_group, config.tp_info.size, config.dtype, slot_states
+        linear_group, config.shard_size, config.dtype, slot_states
     )
     return per_req * slots + verify_scratch_bytes(config, getattr(config, "decode_rows_per_req", 1))
 
@@ -351,7 +351,7 @@ def verify_scratch_bytes(config, rows_per_req: int) -> int:
     group = config.model_config.linear_attention_group()
     if group is None or rows_per_req <= 1:
         return 0
-    n_layers, conv_dim, hv, hk = _linear_local_dims(group, config.tp_info.size)
+    n_layers, conv_dim, hv, hk = _linear_local_dims(group, config.shard_size)
     rows = n_layers * config.max_running_req * rows_per_req
     stash = rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
     window = rows * conv_dim * (group.conv_kernel_dim - 1) * config.dtype.itemsize

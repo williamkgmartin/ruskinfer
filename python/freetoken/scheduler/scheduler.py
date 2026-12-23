@@ -169,6 +169,7 @@ class Scheduler(SchedulerIOMixin):
             log=logger.info_rank0,
             decode_log_interval=config.decode_log_interval,
             moe_stats=self._moe_stats_line if config.moe_collect_stats and moe_cache is not None else None,
+            peer_stats=timer.report if (timer := getattr(getattr(self.engine, "peer_sum", None), "timer", None)) is not None else None,
         )
 
         # Initialize the I/O mixin

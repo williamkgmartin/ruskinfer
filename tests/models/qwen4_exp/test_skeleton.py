@@ -507,3 +507,92 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
         decode_logits = model.forward()
     assert decode_logits.shape == (len(prompts), config.vocab_size)
     assert torch.isfinite(decode_logits.float()).all()
+
+
+@requires_cuda
+@pytest.mark.parametrize("split", [(), (3, 5)])
+def test_pipeline_stages_match_the_whole_model(monkeypatch, split):
+    """Two stages holding slices of one model's weights give its logits bit for bit, prefill and decode."""
+    from freetoken.kvcache.linear_state_pool import LinearStatePool
+    from freetoken.models.qwen4_exp import model as model_module
+    from freetoken.models.qwen4_exp.attention import TorchDenseQSAReference
+    from freetoken.models.qwen4_exp.ple import GpuResidentTable
+    from freetoken.models.stage import slice_model_config, stage_weights
+    from freetoken.utils.torch_utils import torch_dtype
+
+    if split:
+        layer_types = ["linear_attention", "linear_attention", "full_attention", "linear_attention"] * 2
+    else:
+        layer_types = (["linear_attention"] * 3 + ["full_attention"]) * 2
+    config = parse_config(toy_hf_config(8, layer_types=layer_types))
+    args = config.qwen4_args
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    monkeypatch.setattr(model_module, "build_linear_mixer", _StubLinearMixer)
+
+    def build(cfg):
+        with torch.device(device), torch_dtype(dtype):
+            return model_module.Qwen4ExpForCausalLM(cfg)
+
+    whole = build(config)
+    gen = torch.Generator(device=device).manual_seed(9)
+    _fill(whole, gen)
+    ple = whole.model.ple_layers[0].ple_embedding
+    for buf, value in zip((ple.layer_multipliers, ple.ngram_heads_vocab_sizes, ple.ngram_heads_offsets), hash_constants(args)):
+        buf.copy_(value)
+    table = torch.randn(4096, args.ngram_head_dim, generator=gen, device=device, dtype=dtype) * 0.05
+
+    configs = [slice_model_config(config, rank, 2, split) for rank in range(2)]
+    stages = [build(cfg) for cfg in configs]
+    weights, banks = whole.state_dict(), [layer._expert_banks for layer in iter_moe_layers(whole)]
+    for cfg, stage in zip(configs, stages):
+        stage.load_state_dict(dict(stage_weights(weights.items(), cfg.stage)))
+        for i, layer in enumerate(iter_moe_layers(stage)):
+            layer._expert_banks = banks[cfg.stage.first_layer + i]
+    for model in (whole, stages[0]):
+        model.model.ple_layers[0].ple_embedding.attach_table(GpuResidentTable(table, dtype=dtype))
+    assert not stages[1].model.ple_layers
+
+    prompts = [[3, 4, EOS, 5, 6, 8], [2, EOS, 11, 12], [9, 10, 11, 12, 13]]
+
+    def batches():
+        reqs = [
+            SimpleNamespace(extend_len=len(p), cached_len=0, table_idx=i + 1, linear_slot_idx=None, input_ids=torch.tensor(p))
+            for i, p in enumerate(prompts)
+        ]
+        ends = torch.tensor([len(p) for p in prompts], device=device).cumsum(0) - 1
+        pos = torch.cat([torch.arange(len(p)) for p in prompts]).to(device)
+        common = dict(padded_reqs=reqs, reqs=reqs, size=len(reqs), mm_embeds=None, features=None, stage_input=None)
+        yield SimpleNamespace(
+            **common, is_prefill=True, is_decode=False, input_ids=torch.tensor(sum(prompts, []), device=device),
+            positions=pos, get_attn_positions=lambda: pos, attn_metadata=SimpleNamespace(get_last_indices=lambda bs: ends[:bs]),
+        )
+        for step in range(3):
+            for r, p in zip(reqs, prompts):
+                r.cached_len, r.extend_len = len(p) + step, 1
+                r.input_ids = torch.cat([r.input_ids, torch.tensor([14 + step])])
+            dpos = torch.tensor([len(p) + step for p in prompts], device=device)
+            yield SimpleNamespace(
+                **common, is_prefill=False, is_decode=True, input_ids=torch.full((len(reqs),), 14 + step, device=device),
+                positions=dpos, get_attn_positions=lambda dpos=dpos: dpos, attn_metadata=None,
+            )
+
+    def run(cfg, model, inputs):
+        """One process's worth of state: its own pools, over every step."""
+        ctx = _fresh_ctx(
+            attn_backend=TorchDenseQSAReference(cfg, 4, 64, device, dtype),
+            linear_state_pool=LinearStatePool(cfg.linear_attention_group(), 4, dtype, device, slot_states=cfg.slot_states),
+        )
+        out = []
+        for i, batch in enumerate(batches()):
+            batch.stage_input = None if inputs is None else inputs[i].clone()
+            with ctx.forward_batch(batch):
+                out.append(model.forward().clone())
+        return out
+
+    want = run(config, whole, None)
+    hidden = run(configs[0], stages[0], None)
+    assert hidden[0].shape == (sum(map(len, prompts)), configs[0].stage.width)
+    got = run(configs[1], stages[1], hidden)
+    for w, g in zip(want, got, strict=True):
+        assert torch.isfinite(w.float()).all() and w.float().std() > 0
+        assert torch.equal(w, g)

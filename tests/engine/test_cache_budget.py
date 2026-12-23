@@ -276,6 +276,8 @@ def test_mha_kv_cost_simple_full_attention():
         swa_num_pages_override = None
         model_config = StubModelConfig()
 
+        shard_size = 1
+
         class tp_info:
             size = 1
 
@@ -315,6 +317,8 @@ def test_engine_resolve_auto_moe_cache_size_maps_kwargs():
         swa_full_tokens_ratio = 0.2
         swa_num_pages_override = None
         model_config = StubModelConfig()
+
+        shard_size = 1
 
         class tp_info:
             size = 1

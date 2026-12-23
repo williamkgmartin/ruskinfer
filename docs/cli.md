@@ -48,6 +48,9 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--port` | 8000 (`ruskin-serve` / `ruskinfer serve`), 1919 (`freetoken.server.launch`) | Bind port (client subcommands below default to `:1919`; pass `--server` / `--base-url http://127.0.0.1:8000` or start the server with `--port 1919`) |
 | `--api-key` | `$FREETOKEN_API_KEY`, else off | Require the key on every route except `/health`, as `Authorization: Bearer <key>` or `x-api-key: <key>`; other requests get a 401 |
 | `--gpu` | GPU 0 | GPU to run on: a UUID from `nvidia-smi -L` or an `nvidia-smi` index; see [below](#choosing-a-gpu) |
+| `--expert-parallel-size`, `--ep-size` | 1 | Split every layer's experts over this many GPUs; see [below](#several-gpus) |
+| `--pipeline-parallel-size`, `--pp-size` | 1 | Split the model's layers over this many GPUs; see [below](#several-gpus) |
+| `--pipeline-split` | even | Layers per GPU as `N,N,...`, first GPU first |
 | `--max-running-requests` | 4 | Max concurrently running requests |
 | `--max-output-tokens` | 32768 | Default output budget for requests that omit one |
 | `--max-seq-len-override` | from checkpoint | Max sequence length |
@@ -69,6 +72,36 @@ GPU 1: NVIDIA GeForce RTX 5090 (UUID: GPU-9e8d7c6b-5a49-4f13-8207-c1b0a4e6d3f5)
 ruskin-serve <model> --gpu 1             # by nvidia-smi index -- the 5090
 ruskin-serve <model> --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefix is enough)
 ```
+
+### Several GPUs
+
+Experimental: tested with several processes sharing one GPU, not yet on several cards. Both modes serve Qwen3.5 and Qwen4 GGUFs, text only, without `--lora`, and cannot be combined.
+
+**Split experts.** `--expert-parallel-size N` gives each of N GPUs an equal share of every layer's experts:
+
+```bash
+ruskin-serve <model.gguf> --expert-parallel-size 2              # the first two GPUs
+ruskin-serve <model.gguf> --expert-parallel-size 2 --gpu 0,2    # pick the GPUs
+```
+
+- The GPUs compute their shares at the same time and add the results once per MoE layer, through host RAM. No NVLink, NCCL or peer-to-peer support is needed.
+- Each GPU also holds its own copy of the dense weights and the KV cache, so the VRAM left for experts is what gets pooled.
+- Each process loads only its own experts into RAM, and the CPU cores are divided between them.
+- Works with speculative decoding. Needs `--preset standard`: the other presets route by one GPU's cache.
+- To see where the exchange spends its time, set `FREETOKEN_PEER_TIMING=1` and pass `--cuda-graph-max-bs 0`: the decode log then shows the mean time per sum spent sending, waiting for the other GPU and receiving. Decoding is slower without CUDA graphs, so do not read throughput from such a run.
+
+**Split layers.** `--pipeline-parallel-size N` gives each of N GPUs a contiguous block of the model's layers, with that block's experts, expert cache and KV:
+
+```bash
+ruskin-serve <model.gguf> --pipeline-parallel-size 2                           # the first two GPUs, half the layers each
+ruskin-serve <model.gguf> --pipeline-parallel-size 2 --gpu 1,0                 # which GPU takes the first block
+ruskin-serve <model.gguf> --pipeline-parallel-size 2 --pipeline-split 24,16    # more layers on the first GPU
+```
+
+- It pools VRAM, not compute: the GPUs take turns on each step. It helps when experts do not fit on one card, because fewer of them are fetched over PCIe or computed on the CPU. A model that already fits on one GPU does not get faster.
+- Activations cross between GPUs through host RAM, so no NVLink, NCCL or peer-to-peer support is needed.
+- Speculative decoding is not supported yet; `ruskin-serve` turns it off.
+- KV capacity and the request limit are the smallest any stage can hold. With unequal cards, give the smaller one fewer layers with `--pipeline-split`.
 
 ### KV cache & memory
 

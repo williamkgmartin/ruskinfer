@@ -1,0 +1,123 @@
+"""Pipeline stages: the layer split, the weight routing and the host-staged transfer between processes."""
+
+from __future__ import annotations
+
+import socket
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.multiprocessing as mp
+
+from freetoken.models.qwen4_exp.config import parse_config
+from freetoken.models.stage import slice_model_config, stage_bounds, stage_weights
+
+from models.qwen4_exp.common import toy_hf_config
+
+
+@pytest.mark.parametrize("layers,size,split,want", [
+    (40, 2, (), [(0, 20), (20, 40)]),
+    (41, 2, (), [(0, 20), (20, 41)]),
+    (10, 3, (5, 3, 2), [(0, 5), (5, 8), (8, 10)]),
+])
+def test_stage_bounds(layers, size, split, want):
+    assert stage_bounds(layers, size, split) == want
+
+
+@pytest.mark.parametrize("size,split", [(2, (3,)), (2, (4, 5)), (2, (0, 8)), (9, ())])
+def test_stage_bounds_rejects_bad_splits(size, split):
+    with pytest.raises(ValueError):
+        stage_bounds(8, size, split)
+
+
+def test_stages_cover_every_layer_once():
+    config = parse_config(toy_hf_config(8))
+    stages = [slice_model_config(config, rank, 2) for rank in range(2)]
+    for group in config.attention_groups:
+        seen = []
+        for s in stages:
+            local = next(g for g in s.attention_groups if g.name == group.name)
+            assert all(0 <= i < s.num_layers for i in local.layer_ids)
+            assert not local.__dict__.get("num_index_layers") or local.num_index_layers == len(local.layer_ids)
+            seen += [i + s.stage.first_layer for i in local.layer_ids]
+        assert tuple(seen) == tuple(group.layer_ids)
+    assert stages[0].slot_states and not stages[1].slot_states
+    assert stages[0].qwen4_args.ple_layer_ids == (1,) and stages[1].qwen4_args.ple_layer_ids == ()
+
+
+def test_ple_layer_must_be_on_the_first_stage():
+    with pytest.raises(ValueError):
+        slice_model_config(parse_config(toy_hf_config(8)), 0, 2, (1, 7))
+
+
+def test_stage_weights_routes_each_tensor_once():
+    config = parse_config(toy_hf_config(8))
+    names = ["model.embed_tokens.weight", "lm_head.weight", "model.hyper_connection_mixer.hc_norm.weight"]
+    names += [f"model.layers.{i}.mlp.gate.weight" for i in range(8)]
+    got = [[n for n, _ in stage_weights(((n, None) for n in names), slice_model_config(config, r, 2).stage)] for r in range(2)]
+    local = [f"model.layers.{i}.mlp.gate.weight" for i in range(4)]
+    assert got[0] == ["model.embed_tokens.weight", *local]
+    assert got[1] == ["lm_head.weight", "model.hyper_connection_mixer.hc_norm.weight", *local]
+
+
+def _link_worker(rank: int, size: int, port: int, device: str) -> None:
+    from freetoken.distributed.pipeline import StageLink
+
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=size, timeout=timedelta(seconds=60)
+    )
+    link = StageLink(rank, size, 16, torch.bfloat16, torch.device(device), torch.distributed.group.WORLD)
+    assert link.agree_min(10 + rank, 20 - rank) == [10, 20 - (size - 1)]
+    for rows in (3, 300, 1):  # the staging buffer grows, then is reused
+        want = (torch.arange(rows * 16) % 100).view(rows, 16).to(torch.bfloat16)  # small enough to stay exact
+        x = want.to(device) if link.is_first else link.recv_hidden(rows)
+        assert torch.equal(x.cpu(), want + rank)
+        if not link.is_last:
+            link.send_hidden(x + 1)
+        tokens = link.share_tokens(torch.arange(rows, device=device) if link.is_last else None, rows)
+        assert tokens.tolist() == list(range(rows))
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("size", [2, 3])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"))])
+def test_link_between_processes(size, device):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    mp.spawn(_link_worker, args=(size, port, device), nprocs=size)
+
+
+def _plan(extra, **kwargs):
+    from freetoken.ruskin_serve import ModelSummary, ServeHardware, plan_serve
+
+    hw = ServeHardware("RTX 2070 SUPER", 8.0, 7.8, 64.0, 60.0)
+    ms = ModelSummary("qwen4exp", 12.0, 7.0, 2.0, 3.0, has_nextn_mtp=True, has_expert_lora=False)
+    return plan_serve("m.gguf", hw, ms, extra_args=extra, **kwargs)
+
+
+def test_serve_plan_pools_vram_over_the_stages():
+    one, two = _plan([]), _plan(["--pipeline-parallel-size", "2"])
+    strategy = lambda plan: plan.args[plan.args.index("--moe-strategy") + 1]  # noqa: E731
+    assert strategy(one) != "fused" and strategy(two) == "fused"
+    assert "--speculative-algorithm" not in two.args
+    assert two.args[two.args.index("--pipeline-parallel-size") + 1] == "2"
+    assert "2 x RTX 2070 SUPER" in two.summary
+
+
+def test_serve_plan_for_expert_parallelism():
+    # once the caches together hold most of the experts, misses are fetched instead of computed on the CPU
+    for size, want in ((2, "hybrid"), (3, "offload")):
+        plan = _plan(["--expert-parallel-size", str(size)])
+        assert plan.args[plan.args.index("--moe-strategy") + 1] == want
+    plan = _plan(["--expert-parallel-size", "2"])
+    assert "--speculative-algorithm" in plan.args and "2 x RTX 2070 SUPER" in plan.summary
+    for bad in ({"preset": "fast"}, {"lora_paths": ["a.gguf"]}):
+        with pytest.raises(SystemExit):
+            _plan(["--ep-size=2"], **bad)
+
+
+@pytest.mark.parametrize("kwargs", [{"mtp": True}, {"lora_paths": ["a.gguf"]}])
+def test_serve_plan_rejects_unsupported_pipeline_features(kwargs):
+    with pytest.raises(SystemExit):
+        _plan(["--pp-size=2"], **kwargs)

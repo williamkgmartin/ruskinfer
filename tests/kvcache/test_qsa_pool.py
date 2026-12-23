@@ -77,7 +77,7 @@ def _config(spec, *, page_size=64, max_running_req=3):
         model_config=mc,
         page_size=page_size,
         dtype=torch.bfloat16,
-        tp_info=SimpleNamespace(size=1),
+        tp_info=SimpleNamespace(size=1), shard_size=1,
         max_running_req=max_running_req,
     )
 

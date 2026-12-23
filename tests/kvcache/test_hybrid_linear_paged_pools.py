@@ -101,7 +101,7 @@ def test_cost_model_kpool_shadow_slab_quarter_cost():
     from freetoken.kvcache.base import spec_kv_bytes_per_token
 
     tp = SimpleNamespace(size=1)
-    econf = SimpleNamespace(tp_info=tp, dtype=torch.bfloat16)
+    econf = SimpleNamespace(tp_info=tp, shard_size=1, dtype=torch.bfloat16)
     (spec,) = [
         s for s in _glm5_like_config().kv_cache_group_specs() if s.num_layers > 0
     ]

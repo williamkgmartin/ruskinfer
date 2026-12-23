@@ -30,6 +30,7 @@ from .hc import GatedResidual
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
+from freetoken.models.stage import is_first_stage, is_last_stage, layer_offset
 from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMixin
 
 if TYPE_CHECKING:
@@ -92,19 +93,22 @@ class Qwen4ExpDecoderLayer(BaseOP):
 class Qwen4ExpModel(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model") -> None:
         self.hc_count = config.qwen4_args.hc_count
-        self.embed_tokens = VocabParallelEmbedding(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            quant_config=config.quant,
-            prefix=f"{prefix}.embed_tokens",
-        )
+        self._first, self._last = is_first_stage(config), is_last_stage(config)
+        if self._first:
+            self.embed_tokens = VocabParallelEmbedding(
+                num_embeddings=config.vocab_size,
+                embedding_dim=config.hidden_size,
+                quant_config=config.quant,
+                prefix=f"{prefix}.embed_tokens",
+            )
         self.layers = OPList(
             [
-                Qwen4ExpDecoderLayer(config, layer_id, prefix=f"{prefix}.layers.{layer_id}")
+                Qwen4ExpDecoderLayer(config, layer_id, prefix=f"{prefix}.layers.{layer_id + layer_offset(config)}")
                 for layer_id in range(config.num_layers)
             ]
         )
-        self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
+        if self._last:
+            self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
         # plain tuple (not an OP child), so it never shows up in the state dict
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
 
@@ -114,8 +118,10 @@ class Qwen4ExpModel(BaseOP):
         return list(self._ple)
 
     def forward(self, input_ids: torch.Tensor, batch: Batch) -> torch.Tensor:
-        hidden = embed_input_ids(self.embed_tokens, input_ids, batch)
-        hidden = hidden.repeat(1, self.hc_count)
+        if self._first:
+            hidden = embed_input_ids(self.embed_tokens, input_ids, batch).repeat(1, self.hc_count)
+        else:
+            hidden = batch.stage_input
         meta = None
         if self._ple:
             from .ple import build_ple_metadata, commit_ngram_context
@@ -139,21 +145,22 @@ class Qwen4ExpModel(BaseOP):
         if features is not None:
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden)[0]
+        return self.hyper_connection_mixer.mix(hidden)[0] if self._last else hidden
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig) -> None:
         self._config = config
         self.model = Qwen4ExpModel(config)
-        self.lm_head = ParallelLMHead(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            tie_word_embeddings=config.tie_word_embeddings,
-            tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
-            quant_config=config.quant,
-            prefix="lm_head",
-        )
+        if is_last_stage(config):
+            self.lm_head = ParallelLMHead(
+                num_embeddings=config.vocab_size,
+                embedding_dim=config.hidden_size,
+                tie_word_embeddings=config.tie_word_embeddings,
+                tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
+                quant_config=config.quant,
+                prefix="lm_head",
+            )
         super().__init__()
 
     def load_host_tables(self, engine_config) -> int:
@@ -227,7 +234,8 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
     def forward(self) -> torch.Tensor:
         batch = get_global_ctx().batch
         # the model hands its pre-mix streams to batch.features itself
-        return self.lm_head.forward(self.model.forward(batch.input_ids, batch), export_hidden=False)
+        hidden = self.model.forward(batch.input_ids, batch)
+        return self.lm_head.forward(hidden, export_hidden=False) if self.model._last else hidden
 
 
 class Qwen4ExpForConditionalGeneration(QwenVLVisionMixin, Qwen4ExpForCausalLM):

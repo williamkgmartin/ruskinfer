@@ -14,6 +14,7 @@ from .base import BaseOP
 from .quantization import ExpertView, LayerKind, QuantConfig, quant_method_for
 
 if TYPE_CHECKING:
+    from freetoken.distributed.peer import PeerSum
     from freetoken.models.config import ModelConfig
 
 # Router decision (topk_weights[float32], topk_ids[int32]) for models whose router
@@ -208,6 +209,23 @@ class OffloadMoELayer(MoELayer):
             prefix=prefix,
         )
         self.offload_cache: OffloadMoeCache | None = None
+        # --expert-parallel-size: the ids this GPU computes, and the sum over the GPUs' partial outputs
+        self.expert_range: tuple[int, int] | None = None
+        self.peer_sum: PeerSum | None = None
+        self.out_dtype: torch.dtype | None = None
+
+    def _own_routes(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The routing with every expert another GPU owns made inactive: id -1, weight 0."""
+        if self.expert_range is None:
+            return topk_weights, topk_ids
+        lo, hi = self.expert_range
+        own = (topk_ids >= lo) & (topk_ids < hi)
+        return torch.where(own, topk_weights, 0), torch.where(own, topk_ids, -1)
+
+    def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.peer_sum is not None:
+            return self.peer_sum.sum(hidden_states.float()).to(self.out_dtype)
+        return super()._maybe_all_reduce(hidden_states)
 
     @property
     def skips_inactive_slots(self) -> bool:
@@ -328,6 +346,7 @@ class OffloadMoELayer(MoELayer):
         ids), so no ``ensure_experts``/``copy_missing`` here."""
         cache = self.offload_cache
         assert cache is not None
+        topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         if cache.is_cpu_layer(self.layer_id):
             if has_el:
@@ -345,7 +364,7 @@ class OffloadMoELayer(MoELayer):
             # onto an already-active route from the same row so no extra misses/copies are triggered.
             fallback = topk_ids[:, :1].clamp_min(0)
             topk_ids.copy_(torch.where(topk_ids >= 0, topk_ids, fallback))
-        cache.ensure_experts(self.layer_id, topk_ids)
+        self._ensure_routed(cache, topk_weights, topk_ids)
         cache.copy_missing()
         if has_el:
             self._cur_expert_ids = orig_ids
@@ -363,6 +382,13 @@ class OffloadMoELayer(MoELayer):
         finally:
             if has_el:
                 self._cur_expert_ids = None
+
+    def _ensure_routed(self, cache: OffloadMoeCache, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> None:
+        """Every active route's expert into the slot cache, its id rewritten to the slot."""
+        if self.expert_range is None:
+            cache.ensure_experts(self.layer_id, topk_ids)
+        else:
+            cache.ensure_active_experts(self.layer_id, topk_ids, topk_weights)
 
     def _decode_hybrid(
         self,
@@ -424,6 +450,7 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         if (
             _SPARSE_PREFILL_MAX_TOKENS > 0
@@ -436,7 +463,7 @@ class OffloadMoELayer(MoELayer):
             and topk_ids.numel() <= cache.evict_slots.numel()
         ):
             orig_ids = topk_ids.clone() if has_el else None
-            cache.ensure_experts(self.layer_id, topk_ids)
+            self._ensure_routed(cache, topk_weights, topk_ids)
             cache.copy_missing()
             if has_el:
                 self._cur_expert_ids = orig_ids

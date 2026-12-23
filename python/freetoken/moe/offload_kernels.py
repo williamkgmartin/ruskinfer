@@ -141,6 +141,17 @@ def prefill_hit_compact(cache, layer_id: int) -> None:
 
 
 def materialize_layer(cache, layer_id: int) -> None:
+    if cache.expert_range is not None and layer_id not in cache._unpinned_layers:
+        # only this GPU's experts are loaded: stage them, register nothing, and zero the row the matrix kernels' tiles run into
+        lo, hi = cache.expert_range
+        cache._invalidate_prefill_buffer(0, layer_id)
+        rows = torch.arange(lo, hi, dtype=torch.int32, device=cache.device)
+        cache.evict_slots[: hi - lo].copy_(rows)
+        cache.src_indices[: hi - lo].copy_(rows)
+        cache.num_indices.fill_(hi - lo)
+        for view in cache.stage_views(layer_id, 0):
+            view[hi : hi + 1].zero_()
+        return
     if len(cache.pool_sizes) == 1:
         _materialize_layer_gpu(cache, layer_id)
         return

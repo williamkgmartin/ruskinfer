@@ -342,6 +342,7 @@ def load_expert_banks(
     layer_methods: list | None = None,
     pin_limit_bytes: int | None = None,
     allow_degrade: bool = True,
+    expert_range: tuple[int, int] | None = None,
 ) -> ExpertBanks:
     """Load (or fabricate, with ``dummy=True``) the expert banks. Two paths, both returning
     the same normalized ``ExpertBanks`` and both pinning after fill:
@@ -374,6 +375,9 @@ def load_expert_banks(
     """
     from freetoken.checkpoint.ftw import is_ftw_checkpoint, load_ftw_banks, load_ftw_banks_to_device
 
+    stage = getattr(model_config, "stage", None)
+    if stage is not None and not dummy and (is_ftw_checkpoint(model_path) or method is None or method.kind is not QuantKind.GGUF):
+        raise ValueError("--pipeline-parallel-size serves MoE models from GGUF files only")
     mixed = is_mixed(layer_methods)
     if mixed and layer_residency is not None:
         raise ValueError("experts of several formats do not support --moe-cpu-layers")
@@ -429,8 +433,8 @@ def load_expert_banks(
 
             # each layer keeps its own ggml types, so the banks come from the file, not from one method's layout
             return load_gguf_expert_banks(
-                model_path, model_config.num_moe_layers, first_layer=model_config.first_k_dense_replace, dummy=dummy,
-                device=device if resident else None, mapped=mapped,
+                model_path, model_config.num_moe_layers, first_layer=model_config.first_k_dense_replace + (0 if stage is None else stage.first_layer), dummy=dummy,
+                device=device if resident else None, mapped=mapped, expert_range=expert_range,
             )
         if method is None:
             raise ValueError("the experts of a raw checkpoint are packed by the offload layers' MoE quant method; pass method=")

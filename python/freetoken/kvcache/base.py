@@ -30,7 +30,7 @@ def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
     per_token = (
         (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
         * fmt.row_bytes(spec.head_dim, config.dtype, segments=2 if spec.mla else 1)
-        * div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
+        * div_even(spec.num_kv_heads, config.shard_size, allow_replicate=True)
         * spec.num_layers
     )
     return per_token + spec.index_head_dim * spec.num_index_layers * 2 // spec.index_ratio

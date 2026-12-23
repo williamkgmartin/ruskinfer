@@ -116,7 +116,8 @@ class GgmlMoEKernel(MoEKernel):
             return self._apply_float(layer, x, topk_weights, topk_ids, view, gate_up_type, is_prefill=is_prefill)
         assert not layer.apply_router_weight_on_input, "GGUF experts apply the router weights on the output"
         ids = topk_ids.to(torch.int32)
-        inactive = not is_prefill and cfg.decode_target == "hybrid"  # only hybrid decode hands over -1 routes
+        # hybrid decode's CPU routes and, under expert parallelism, the other GPUs' routes are -1
+        inactive = (not is_prefill and cfg.decode_target == "hybrid") or getattr(layer, "expert_range", None) is not None
         gate_up = view.tensors["gate_up"]
         # a float half runs on the fused MoE's grouped GEMM, with its config for this layer's shape
         config = None
@@ -185,6 +186,8 @@ class GgmlMoEKernel(MoEKernel):
             from freetoken.lora import apply_expert_down
 
             apply_expert_down(el, inter, y, orig_ids, is_prefill=is_prefill)
+        if getattr(layer, "expert_range", None) is not None:
+            y = y.float()  # a partial output: it rounds to x's dtype once, after the GPUs' sum
         return ggml.moe_weighted_sum(y, topk_weights)
 
     @staticmethod

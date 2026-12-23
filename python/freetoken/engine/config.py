@@ -117,6 +117,14 @@ class EngineConfig:
     # regardless of the full anchor; the ratio is the startup default and the fallback.
     swa_num_pages_override: int | None = None
     distributed_timeout: float = 60.0
+    # --pipeline-parallel-size: split the decoder layers over this many GPUs, one process each. tp_info then numbers the
+    # stages, and no layer is tensor-parallel sharded.
+    pipeline_size: int = 1
+    # --pipeline-split: layers per stage; () splits evenly
+    pipeline_split: tuple[int, ...] = ()
+    # --expert-parallel-size: every GPU runs the whole model but owns only a share of each MoE layer's experts, whose
+    # outputs are summed per layer. tp_info numbers the ranks; nothing else is sharded.
+    expert_parallel_size: int = 1
     use_dummy_weight: bool = False
     use_pynccl: bool = True
     # speculative decoding
@@ -142,7 +150,30 @@ class EngineConfig:
     def kv_format(self) -> KVFormat:
         return resolve_kv_format(self.kv_cache_dtype)
 
+    @property
+    def shard_size(self) -> int:
+        """Ranks each layer's tensors are sharded over: 1 under pipeline and expert parallelism, which shard no tensor."""
+        return 1 if self.lockstep else self.tp_info.size
+
+    @property
+    def lockstep(self) -> bool:
+        """Several processes run one schedule without tensor parallelism (pipeline or expert parallelism)."""
+        return self.pipeline_size > 1 or self.expert_parallel_size > 1
+
     def __post_init__(self):
+        if self.lockstep:
+            if self.pipeline_size > 1 and self.expert_parallel_size > 1:
+                raise ValueError("--pipeline-parallel-size and --expert-parallel-size cannot be combined yet")
+            flag, size = (
+                ("--pipeline-parallel-size", self.pipeline_size) if self.pipeline_size > 1
+                else ("--expert-parallel-size", self.expert_parallel_size)
+            )
+            if self.tp_info.size != size:
+                raise ValueError(f"{flag} {size} needs {size} ranks, got {self.tp_info.size}")
+            if self.speculative_algorithm is not None and self.pipeline_size > 1:
+                raise ValueError(f"speculative decoding does not support {flag} yet")
+            if self.lora_paths:
+                raise ValueError(f"--lora does not support {flag} yet")
         if not (self.moe_locked_fetch == -1 or 0.0 <= self.moe_locked_fetch <= 1.0):
             raise ValueError(f"moe_locked_fetch must be -1 (auto) or in [0, 1], got {self.moe_locked_fetch}")
         if self.moe_locked_fetch > 0 and round(self.moe_locked_fetch * (1 << 16)) == 0:
@@ -175,6 +206,8 @@ class EngineConfig:
     @cached_property
     def active_encoders(self) -> tuple[EncoderSpec, ...]:
         """The encoder towers this process builds: the family registers them, the checkpoint config carries their section, --mm-disable did not name them."""
+        if self.lockstep:
+            return ()  # text only: the towers' soft tokens are not wired through the ranks
         active = []
         for e in self.model_spec.encoders:
             section = getattr(self.hf_config, e.config_key, None)
@@ -206,7 +239,12 @@ class EngineConfig:
         )
         set_quant_config(quant)
         model_config = _load_attr(spec.module, spec.parse_config)(hf_config)
-        return replace(model_config, quant=quant)
+        model_config = replace(model_config, quant=quant)
+        if self.pipeline_size > 1:
+            from freetoken.models.stage import slice_model_config
+
+            model_config = slice_model_config(model_config, self.tp_info.rank, self.pipeline_size, self.pipeline_split)
+        return model_config
 
     @property
     def max_seq_len(self) -> int:
