@@ -18,12 +18,12 @@ ruskinfer <command> [args]
 `+g<sha>` build stamp, tagged releases a bare version). Every command supports
 `--help`.
 
-> **Note**: `ruskin-serve` / `ruskinfer serve` takes a positional `<model>` path plus `--preset {exact,fast,turbo}` and `--lora`, auto-tuning VRAM/MoE/context flags and forwarding any extra engine flags below to the underlying server (`python -m freetoken.server.launch`).
+> **Note**: `ruskin-serve` / `ruskinfer serve` takes a positional `<model>` path plus `--preset {standard,fast,turbo}` and `--lora`, auto-tuning VRAM/MoE/context flags and forwarding any extra engine flags below to the underlying server (`python -m freetoken.server.launch`).
 
 ## ruskinfer serve / ruskin-serve
 
 ```bash
-ruskin-serve <path-or-hf-id> [--lora name=adapter.gguf] [--preset exact|fast|turbo] [engine options]
+ruskin-serve <path-or-hf-id> [--lora name=adapter.gguf] [--preset standard|fast|turbo] [engine options]
 # or invoke the low-level engine server directly without auto-tuning:
 python -m freetoken.server.launch --model <path-or-hf-id> [options]
 ```

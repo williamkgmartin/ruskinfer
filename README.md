@@ -91,7 +91,7 @@ ruskin-serve /path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf --lora inkling-sft=runs/ink
 ### 3. Serve with OpenAI & Anthropic APIs
 
 ```bash
-# Qwen4-35B-A3B (exact preset + native Multi-Token Prediction + named LoRA adapter)
+# Qwen4-35B-A3B (standard preset + native Multi-Token Prediction + named LoRA adapter)
 ruskin-serve /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --lora qwen4-sft=/path/to/runs/qwen4_sft/adapter.gguf \
   --lora-init-without-apply \
@@ -134,8 +134,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   - Radix prefix caching stays active with `--lora` and isolates cached prefixes per adapter signature so multi-turn agent sessions retain sub-second follow-up Time-To-First-Token (TTFT).
   - Per-request mixing via `"lora": [{"id": 0, "scale": 1.0}]` (or `"lora": []`) stays CUDA-graph capturable.
 - **Three serving presets**:
-  - `--preset exact` (default) — lossless decode and verify (BF16 KV, native MTP `K=1` on hybrid/offload or `K=2` on resident `fused` GPUs, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
-  - `--preset fast` — enables mild GPU-cache routing bias (`FREETOKEN_MOE_CACHE_BIAS=0.30`) on hybrid/offload setups with exact greedy verify (and INT8 KV on Inkling ≤ 12 GiB VRAM).
+  - `--preset standard` (default) — every routed expert, full-precision KV cache, and speculative tokens verified against the model's own output (BF16 KV, native MTP `K=1` on hybrid/offload or `K=2` on resident `fused` GPUs, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
+  - `--preset fast` — enables mild GPU-cache routing bias (`FREETOKEN_MOE_CACHE_BIAS=0.30`) on hybrid/offload setups with the same verification (and INT8 KV on Inkling ≤ 12 GiB VRAM).
   - `--preset turbo` — maximum decode throughput (`MTP K=2`, stronger cache bias `0.50`, and low-weight expert miss pruning).
 
 > **Routed-expert LoRA trade-off**: Adapters trained with `ruskin train --expert-lora-k` (dense or `--sparse-experts` `.lora_map`) run on the GPU `offload` strategy (or `fused` when experts fit in VRAM) so every routed expert receives its exact LoRA delta, trading some decode throughput on hybrid setups for higher task capacity.
@@ -151,8 +151,8 @@ Base-model serving measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 29.8 G
 | Engine / Mode | Short TTFT | Short Decode | `ctx_4096` PP / Dec | `ctx_16384` PP / Dec |
 |---|---:|---:|---:|---:|
 | Tuned `llama.cpp` (`-cmoe 4200M`, lossless)¹ | 0.50–0.55 s | 50.9 tok/s | 1,123 / 46.2 tok/s | 1,228 / 44.5 tok/s |
-| **`ruskin-serve --preset exact`** (native MTP `K=1`) | **0.49–0.53 s** | **72.8 tok/s** | **1,696 / 68.7 tok/s** | **1,680 / 65.4 tok/s** |
-| **`ruskin-serve --preset fast`** (cache bias `0.30`, exact verify) | 0.50 s | **79–80 tok/s** | **1,674 / 74.6 tok/s** | **1,657 / 77.3 tok/s** |
+| **`ruskin-serve --preset standard`** (native MTP `K=1`) | **0.49–0.53 s** | **72.8 tok/s** | **1,696 / 68.7 tok/s** | **1,680 / 65.4 tok/s** |
+| **`ruskin-serve --preset fast`** (cache bias `0.30`) | 0.50 s | **79–80 tok/s** | **1,674 / 74.6 tok/s** | **1,657 / 77.3 tok/s** |
 | **`ruskin-serve --preset turbo`** (`MTP K=2`, miss pruning) | 0.50 s | **80–91 tok/s** *(113 peak)* | **1,717 / 93.3 tok/s** | **1,707 / 82–84 tok/s** |
 
 ¹ *Measured on the same machine with `llama.cpp` PR #33626 (`-ngl 99 -fa on -cmoe 4200M -c 16640`, BF16 KV, standard decode without MTP).*
@@ -190,7 +190,7 @@ End-to-end LoRA serving with Ruskin-trained GGUF adapters (`128` output tokens, 
 - **Platforms.** Linux or WSL2 with an NVIDIA GPU (Turing `sm_75` through Blackwell `sm_120`). Prebuilt wheels cover x86_64 with Python 3.11–3.13; other platforms must build from source. Windows native, macOS and AMD ROCm are unsupported. PyTorch is pinned to `2.14.x`.
 - **Supported models only.** Only the architectures listed under *Supported models* above are tested. The other architectures inherited from FreeToken may load, but they are untested here.
 - **Models larger than RAM are slow.** When experts stream from NVMe, decode drops to single-digit tok/s (6.28 tok/s for Qwen3.8-Flash-Next on 32 GB RAM). Qwen3.5-397B cannot be served at interactive speed on an 8 GB VRAM / 32 GB RAM machine, even though Ruskin can train it there.
-- **Only `--preset exact` is lossless.** `fast` biases routing toward experts already on the GPU, and `turbo` also prunes low-weight expert misses, so their outputs can differ from the base model's.
+- **`--preset standard` matches the GGUF as closely as llama.cpp does, not bit for bit.** The quantized kernels are ggml's, so activations are rounded to int8 inside each matrix product, on both CPU and GPU. `fast` also biases routing toward experts already on the GPU, and `turbo` also prunes low-weight expert misses, so their outputs can differ further from the base model's.
 - **Routed-expert LoRA costs decode speed on hybrid setups.** Adapters with routed-expert LoRA run on the `offload` or `fused` strategy so every expert gets its exact delta.
 - **First launch is slow.** The first run downloads prebuilt kernel bundles and JIT-compiles some kernels, which can take several minutes (about 6.5 minutes on a Colab L4). Later launches reuse the cache.
 

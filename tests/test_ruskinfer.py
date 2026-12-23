@@ -124,9 +124,9 @@ def test_ruskin_serve_planner_scaling(monkeypatch):
     assert "--embed-weights" not in p24.args
 
     ink = ModelSummary("inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=False)
-    pi8 = plan_serve("/m/ink.gguf", hw8, ink, preset="exact")
+    pi8 = plan_serve("/m/ink.gguf", hw8, ink, preset="standard")
     assert pi8.args[pi8.args.index("--moe-strategy") + 1] == "hybrid"
-    assert "--kv-cache-dtype" not in pi8.args  # exact preset stays genuinely lossless (bf16 KV)
+    assert "--kv-cache-dtype" not in pi8.args  # the standard preset keeps a bf16 KV cache
     pi8_fast = plan_serve("/m/ink.gguf", hw8, ink, preset="fast")
     assert "--kv-cache-dtype" in pi8_fast.args
     pi24 = plan_serve("/m/ink.gguf", hw24, ink)
@@ -845,12 +845,12 @@ def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
     assert p_dflash.args.count("--spec-num-steps") == 1
     assert "mtp=off" in p_dflash.summary
 
-    # K scaling: hybrid exact -> K=1, resident fused exact -> K=2, turbo -> K=2
-    p_hyb = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="exact")
+    # K scaling: hybrid standard -> K=1, resident fused standard -> K=2, turbo -> K=2
+    p_hyb = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard")
     assert p_hyb.args[p_hyb.args.index("--moe-strategy") + 1] == "hybrid"
     assert p_hyb.args[p_hyb.args.index("--speculative-num-steps") + 1] == "1"
 
-    p_fused = plan_serve("/m/q4.gguf", hw24, q4_mtp, preset="exact")
+    p_fused = plan_serve("/m/q4.gguf", hw24, q4_mtp, preset="standard")
     assert p_fused.args[p_fused.args.index("--moe-strategy") + 1] == "fused"
     assert p_fused.args[p_fused.args.index("--speculative-num-steps") + 1] == "2"
 
@@ -985,3 +985,10 @@ def test_ruskin_serve_inkling2_dspark_planning(monkeypatch):
     p_exp = plan_serve("/m/ink.gguf", hw8, ink, extra_args=["--spec-draft-model", "/m/mtp.safetensors"])
     assert p_exp.args[p_exp.args.index("--speculative-algorithm") + 1] == "dspark"
     assert "dspark=on (draft)" in p_exp.summary
+
+
+def test_exact_is_still_accepted_as_the_old_name_of_standard():
+    hw = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+    old, new = (plan_serve("/m/q4.gguf", hw, q4, preset=p) for p in ("exact", "standard"))
+    assert (old.args, old.env, old.summary) == (new.args, new.env, new.summary) and "preset=standard" in new.summary
