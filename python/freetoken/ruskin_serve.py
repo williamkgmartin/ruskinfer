@@ -729,7 +729,7 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
     torch_major = torch_cuda.split(".")[0] if torch_cuda else "13"
     if torch_major == "13":
         cu_dir = sp_nvidia / "cu13"
-        if cu_dir.is_dir() and "CUDA_HOME" not in os.environ:
+        if (cu_dir / "bin" / "nvcc").is_file() and "CUDA_HOME" not in os.environ:  # runtime wheels alone leave cu13/ without nvcc
             os.environ["CUDA_HOME"] = str(cu_dir)
             os.environ["PATH"] = f"{cu_dir / 'bin'}:{os.environ.get('PATH', '')}"
     elif torch_major == "12":

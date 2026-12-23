@@ -18,7 +18,7 @@ _vbin = Path(sys.prefix) / "bin"
 if _vbin.is_dir():
     os.environ["PATH"] = f"{_vbin}:{os.environ.get('PATH', '')}"
 _cu13 = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages" / "nvidia" / "cu13"
-if _cu13.is_dir() and "CUDA_HOME" not in os.environ:
+if (_cu13 / "bin" / "nvcc").is_file() and "CUDA_HOME" not in os.environ:
     os.environ["CUDA_HOME"] = str(_cu13)
     os.environ["PATH"] = f"{_cu13 / 'bin'}:{os.environ.get('PATH', '')}"
 

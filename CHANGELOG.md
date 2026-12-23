@@ -4,6 +4,8 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - DSpark speculative decoding for Inkling 2 Mini from the `mtp.safetensors` sidecar: found next to the GGUF and on by default when the model fits in VRAM, opt-in with `--mtp` or `--spec-draft-model` otherwise.
 - Zero-copy `--moe-mapped-experts` for GGUFs that store `ffn_gate_exps` / `ffn_up_exps` separately: the bf16 and gguf CPU kernels, locked fetch and mapped LRU read both halves in place (`_cpu_moe.supports_split_gate_up()`; a stale build fails with a rebuild hint). Mapped experts also serve `--moe-strategy offload` with routed-expert LoRA, fetching rows through pinned staging.
@@ -14,6 +16,9 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 - **`--preset exact` is now `--preset standard`** in `ruskin-serve`. The quantized kernels are ggml's: they round activations to int8 inside each matrix product, as llama.cpp does, so "exact" and "lossless" promised too much. Nothing changes in the computation, and `exact` still works as an alias.
 - GGUF expert banks fill with chunked O_DIRECT reads (pread + `POSIX_FADV_DONTNEED` fallback) instead of the reader's mmap, so experts no longer sit in the page cache and in the banks at once. Loading Inkling 2 Mini (11.4 GiB of experts) in a 26 GB unit: peak memory 25.9 → 20.2 GB, no swap, bank fill ~4x faster.
 - LoRA adapters stream one module/layer at a time straight into the serving dtype on the device (no bulk fp32 host staging), and the adapter files' page cache is dropped after loading.
+
+### Fixed
+- `ruskin-serve` in a virtual environment that holds CUDA 13 runtime wheels but no `nvcc` no longer hides the system's CUDA toolkit from FlashInfer, which failed at start-up with `nvcc: not found`.
 
 ## [0.1.1] - 2026-12-20
 
