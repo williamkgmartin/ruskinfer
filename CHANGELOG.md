@@ -4,6 +4,8 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - DSpark speculative decoding for Inkling 2 Mini from the `mtp.safetensors` sidecar: found next to the GGUF and on by default when the model fits in VRAM, opt-in with `--mtp` or `--spec-draft-model` otherwise.
 - Zero-copy `--moe-mapped-experts` for GGUFs that store `ffn_gate_exps` / `ffn_up_exps` separately: the bf16 and gguf CPU kernels, locked fetch and mapped LRU read both halves in place (`_cpu_moe.supports_split_gate_up()`; a stale build fails with a rebuild hint). Mapped experts also serve `--moe-strategy offload` with routed-expert LoRA, fetching rows through pinned staging.
