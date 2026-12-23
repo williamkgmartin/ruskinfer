@@ -112,12 +112,17 @@ def test_serve_plan_for_expert_parallelism():
         assert plan.args[plan.args.index("--moe-strategy") + 1] == want
     plan = _plan(["--expert-parallel-size", "2"])
     assert "--speculative-algorithm" in plan.args and "2 x RTX 2070 SUPER" in plan.summary
-    for bad in ({"preset": "fast"}, {"lora_paths": ["a.gguf"]}):
-        with pytest.raises(SystemExit):
-            _plan(["--ep-size=2"], **bad)
+    with pytest.raises(SystemExit):
+        _plan(["--ep-size=2"], preset="fast")
 
 
-@pytest.mark.parametrize("kwargs", [{"mtp": True}, {"lora_paths": ["a.gguf"]}])
+@pytest.mark.parametrize("flag", ["--expert-parallel-size", "--pipeline-parallel-size"])
+def test_serve_plan_passes_adapters_on(flag):
+    plan = _plan([flag, "2"], lora_paths=["a.gguf"])
+    assert "--lora" in plan.args and plan.args[plan.args.index(flag) + 1] == "2"
+
+
+@pytest.mark.parametrize("kwargs", [{"mtp": True}])
 def test_serve_plan_rejects_unsupported_pipeline_features(kwargs):
     with pytest.raises(SystemExit):
         _plan(["--pp-size=2"], **kwargs)

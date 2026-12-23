@@ -15,6 +15,8 @@ from freetoken.moe.cpu_executor import CpuMoeExecutor
 from freetoken.moe.host_banks import HostResidency
 from freetoken.moe.offload_cache import OffloadMoeCache
 
+from test_lora_format import ADAPTER_KV, F32, _write
+
 from .test_unfused_mapped_experts import Q8_0, _ensure_tp1, _load_banks, _make_gguf
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -42,7 +44,42 @@ def _layer(layer_id: int, target: str):
     return OffloadMoELayer(layer_id, E, TOPK, H, I, decode_target=target, quant_config=quant, prefix=f"model.layers.{layer_id}.mlp.experts")
 
 
-def _run(path, banks, owned, xs, weights, ids, monkeypatch):
+def _write_expert_adapters(tmp_path) -> list[str]:
+    """Two adapters: every expert of every layer, and a sparse one with experts of the first rank only."""
+    rng = np.random.default_rng(7)
+
+    def write(name, rank, experts):
+        tensors = {}
+        for layer in range(L):
+            for part, n_in, n_out in (("gate", H, I), ("up", H, I), ("down", I, H)):
+                a, b = np.zeros((E, rank, n_in), np.float32), np.zeros((E, n_out, rank), np.float32)
+                a[experts] = rng.normal(0, 0.1, (len(experts), rank, n_in))
+                b[experts] = rng.normal(0, 0.1, (len(experts), n_out, rank))
+                for kind, arr in (("a", a), ("b", b)):
+                    tensors[f"blk.{layer}.ffn_{part}_exps.weight.lora_{kind}"] = (F32, arr, arr.tobytes())
+        return str(_write(tmp_path / name, dict(ADAPTER_KV), tensors))
+
+    return [write("dense.gguf", 4, list(range(E))), write("sparse.gguf", 2, [0, 3])]
+
+
+def _attach_adapters(layers, paths, owned, rows):
+    """The production loader on bare MoE layers; every row runs both adapters at its own strength."""
+    from freetoken import lora
+    from freetoken.layers.base import BaseOP, OPList
+
+    class Model(BaseOP):
+        def __init__(self):
+            self.layers = OPList(layers)
+
+    state = lora.load_adapters(
+        Model(), SimpleNamespace(num_layers=0), paths, torch.device("cuda"), max_rows=rows, expert_range=owned,
+    )
+    state.scales[:, 0] = torch.linspace(0.5, 2.0, rows)
+    state.scales[:, 1] = torch.linspace(3.0, 0.0, rows)
+    return state
+
+
+def _run(path, banks, owned, xs, weights, ids, monkeypatch, adapters=None):
     """Every layer's output for each input, on the given compute path with the given experts."""
     from freetoken.core import Context, set_global_ctx  # noqa: F401
     from freetoken.layers import moe
@@ -75,6 +112,12 @@ def _run(path, banks, owned, xs, weights, ids, monkeypatch):
     layers = [_layer(i, target) for i in range(L)]
     for layer in layers:
         layer.offload_cache, layer.expert_range = cache, owned
+    if adapters:
+        state = _attach_adapters(layers, adapters, owned, xs[0].shape[0])
+        assert state.has_expert_lora
+        for layer in layers:
+            held = int(layer._expert_lora.zero_slot)
+            assert held == (E if owned is None else owned[1] - owned[0]), "a GPU loads the adapters of its own experts only"
     if path == "prefill_hit_d2d":
         # layer 1's experts are cached above the staging buffers: the owned ones become hits
         lo, hi = owned or (0, E)
@@ -104,9 +147,22 @@ def test_shared_cpu_row_scales_the_full_machine_row():
     assert rows["g:8x4:top2:t12"]["cpu_moe_gbs"] == 40.0
 
 
+@pytest.mark.parametrize("path", [p for p in PATHS if p != "cpu"])
+@pytest.mark.parametrize("size", [2, 3])
+def test_partial_outputs_add_up_with_expert_adapters(tmp_path, monkeypatch, path, size):
+    from freetoken import lora
+
+    monkeypatch.setattr(lora, "STATE", None)
+    _check_partial_outputs(tmp_path, monkeypatch, path, size, _write_expert_adapters(tmp_path))
+
+
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("size", [2, 3])
 def test_partial_outputs_add_up(tmp_path, monkeypatch, path, size):
+    _check_partial_outputs(tmp_path, monkeypatch, path, size)
+
+
+def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None):
     _ensure_tp1()
     _make_gguf(tmp_path / "m.gguf", num_layers=L, H=H, I=I, E=E, seed=3)
     banks = _load_banks(tmp_path / "m.gguf", L, mapped=path == "prefill_mapped")
@@ -119,7 +175,10 @@ def test_partial_outputs_add_up(tmp_path, monkeypatch, path, size):
         ids.append(torch.rand(rows, E, device="cuda", generator=gen).topk(TOPK, dim=-1).indices.to(torch.int32))
     ids[1][0] = torch.arange(TOPK, dtype=torch.int32)  # a token whose experts all belong to the first rank
 
-    whole = _run(path, banks, None, xs, weights, ids, monkeypatch)
+    whole = _run(path, banks, None, xs, weights, ids, monkeypatch, adapters)
+    if adapters:
+        base = _run(path, banks, None, xs, weights, ids, monkeypatch)
+        assert all((a - b).abs().max() > 0.05 * b.abs().max() for a, b in zip(whole, base)), "the adapters change nothing"
     parts = []
     for r in range(size):
         owned = expert_range(r, size, E)
@@ -127,12 +186,12 @@ def test_partial_outputs_add_up(tmp_path, monkeypatch, path, size):
             banks = load_gguf_expert_banks(str(tmp_path / "m.gguf"), L, expert_range=owned)
             others = [e for e in range(E) if not owned[0] <= e < owned[1]]
             assert all(not b[others].any() for role in ("gate_up", "down") for b in banks.sources[role])
-        parts.append(_run(path, banks, owned, xs, weights, ids, monkeypatch))
+        parts.append(_run(path, banks, owned, xs, weights, ids, monkeypatch, adapters))
     for i, want in enumerate(whole):
         got = sum(p[i] for p in parts)
         assert want.abs().max() > 0
         assert all(p[i].abs().max() > 0 for p in parts), "a rank computed nothing"
-        if path in ("hybrid", "cpu"):  # the CPU returns its part in bf16, and may take other experts than in the unsplit run
+        if path in ("hybrid", "cpu") and not adapters:  # the CPU returns its part in bf16, and may take other experts than in the unsplit run
             np.testing.assert_allclose(got.numpy(), want.numpy(), atol=0.012 * float(want.abs().max()))
         else:  # the parts are fp32: only the order of an fp32 sum differs, which moves a rounded value by one bf16 step at most
             step = (got.to(torch.bfloat16).view(torch.int16).int() - want.to(torch.bfloat16).view(torch.int16).int()).abs()

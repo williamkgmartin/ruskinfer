@@ -415,8 +415,6 @@ def plan_serve(
 ) -> ServePlan:
     """``hw`` describes one GPU; with several (``--pipeline-parallel-size`` / ``--expert-parallel-size`` in ``extra_args``), the smallest."""
     stages, sharers = _parallel_sizes(extra_args or ())
-    if max(stages, sharers) > 1 and lora_paths:
-        raise SystemExit("ruskin-serve: --lora does not support several GPUs yet")
     if sharers > 1 and _PRESET_ALIASES.get(preset, preset) != "standard":
         raise SystemExit("ruskin-serve: --expert-parallel-size needs --preset standard (the others route by one GPU's cache)")
     if stages > 1:

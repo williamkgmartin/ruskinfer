@@ -5,7 +5,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Experimental multi-GPU serving for Qwen3.5 and Qwen4 GGUFs, text only and without LoRA. So far tested only with several processes sharing one GPU, not on several cards.
+- Experimental multi-GPU serving for Qwen3.5 and Qwen4 GGUFs, text only, with LoRA adapters. So far tested only with several processes sharing one GPU, not on several cards.
   - `--expert-parallel-size N` splits every layer's experts over N GPUs, which compute their shares at the same time. Works with speculative decoding.
   - `--pipeline-parallel-size N` splits the layers over N GPUs, and `--pipeline-split` sets the layers per GPU. The GPUs take turns within a step. No speculative decoding yet.
 

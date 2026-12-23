@@ -571,7 +571,10 @@ class Engine:
 
             max_verify = config.max_running_req * (max(1, config.speculative_num_steps) + 1)
             rows = max(config.max_extend_tokens, max_verify, 4096)
-            load_adapters(self.model, config.model_config, list(config.lora_paths), self.device, rows, config.dtype)
+            owned = None
+            if config.expert_parallel_size > 1:
+                owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts)
+            load_adapters(self.model, config.model_config, list(config.lora_paths), self.device, rows, config.dtype, expert_range=owned)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 

@@ -75,7 +75,7 @@ ruskin-serve <model> --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 
 ### Several GPUs
 
-Experimental: tested with several processes sharing one GPU, not yet on several cards. Both modes serve Qwen3.5 and Qwen4 GGUFs, text only, without `--lora`, and cannot be combined.
+Experimental: tested with several processes sharing one GPU, not yet on several cards. Both modes serve Qwen3.5 and Qwen4 GGUFs, text only, with `--lora` adapters of any kind, and cannot be combined.
 
 **Split experts.** `--expert-parallel-size N` gives each of N GPUs an equal share of every layer's experts:
 
@@ -87,7 +87,7 @@ ruskin-serve <model.gguf> --expert-parallel-size 2 --gpu 0,2    # pick the GPUs
 - The GPUs compute their shares at the same time and add the results once per MoE layer, through host RAM. No NVLink, NCCL or peer-to-peer support is needed.
 - Each GPU also holds its own copy of the dense weights and the KV cache, so the VRAM left for experts is what gets pooled.
 - Each process loads only its own experts into RAM, and the CPU cores are divided between them.
-- Works with speculative decoding. Needs `--preset standard`: the other presets route by one GPU's cache.
+- Works with speculative decoding. A routed-expert adapter is loaded only on the GPU that owns the expert; other adapters are copied to every GPU. Needs `--preset standard`: the other presets route by one GPU's cache.
 - To see where the exchange spends its time, set `FREETOKEN_PEER_TIMING=1` and pass `--cuda-graph-max-bs 0`: the decode log then shows the mean time per sum spent sending, waiting for the other GPU and receiving. Decoding is slower without CUDA graphs, so do not read throughput from such a run.
 
 **Split layers.** `--pipeline-parallel-size N` gives each of N GPUs a contiguous block of the model's layers, with that block's experts, expert cache and KV:

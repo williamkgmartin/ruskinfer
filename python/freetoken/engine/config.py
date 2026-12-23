@@ -172,8 +172,6 @@ class EngineConfig:
                 raise ValueError(f"{flag} {size} needs {size} ranks, got {self.tp_info.size}")
             if self.speculative_algorithm is not None and self.pipeline_size > 1:
                 raise ValueError(f"speculative decoding does not support {flag} yet")
-            if self.lora_paths:
-                raise ValueError(f"--lora does not support {flag} yet")
         if not (self.moe_locked_fetch == -1 or 0.0 <= self.moe_locked_fetch <= 1.0):
             raise ValueError(f"moe_locked_fetch must be -1 (auto) or in [0, 1], got {self.moe_locked_fetch}")
         if self.moe_locked_fetch > 0 and round(self.moe_locked_fetch * (1 << 16)) == 0:

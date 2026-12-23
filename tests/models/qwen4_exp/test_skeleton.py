@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -510,9 +511,10 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
 
 
 @requires_cuda
+@pytest.mark.parametrize("adapter", [False, True])
 @pytest.mark.parametrize("split", [(), (3, 5)])
-def test_pipeline_stages_match_the_whole_model(monkeypatch, split):
-    """Two stages holding slices of one model's weights give its logits bit for bit, prefill and decode."""
+def test_pipeline_stages_match_the_whole_model(monkeypatch, tmp_path, split, adapter):
+    """Two stages holding slices of one model's weights, and of a LoRA adapter, give its logits bit for bit, prefill and decode."""
     from freetoken.kvcache.linear_state_pool import LinearStatePool
     from freetoken.models.qwen4_exp import model as model_module
     from freetoken.models.qwen4_exp.attention import TorchDenseQSAReference
@@ -589,7 +591,33 @@ def test_pipeline_stages_match_the_whole_model(monkeypatch, split):
                 out.append(model.forward().clone())
         return out
 
+    if adapter:
+        from freetoken import lora
+        from freetoken.layers.base import iter_ops
+        from freetoken.layers.linear import _LinearTPImpl
+        from test_lora_format import ADAPTER_KV, F32, _write
+
+        monkeypatch.setattr(lora, "STATE", None)
+        base = run(config, whole, None)
+        rng, tensors = np.random.default_rng(5), {}
+        targets = lora._plan(config, {op.prefix: op for op in iter_ops(whole) if isinstance(op, _LinearTPImpl)})
+        targets = {name: t for name, t in targets.items() if t[0] is not None}
+        assert {int(name.split(".")[1]) for name in targets} == set(range(8))
+        for name, (op, lo, hi, _) in targets.items():
+            for kind, shape in (("a", (4, op.in_features)), ("b", (hi - lo, 4))):
+                arr = rng.normal(0, 0.05, shape).astype(np.float32)
+                tensors[f"{name}.weight.lora_{kind}"] = (F32, arr, arr.tobytes())
+        path = str(_write(tmp_path / "a.gguf", dict(ADAPTER_KV), tensors))
+        held = []
+        for cfg, model in ((config, whole), (configs[0], stages[0]), (configs[1], stages[1])):
+            # one process per stage has its own state; here every row of each runs the adapter at full strength
+            lora.load_adapters(model, cfg, [path], device, max_rows=64).scales.fill_(2.0)
+            held.append(sum(len(getattr(op, "_lora", None) or ()) for op in iter_ops(model)))
+        assert held[0] == len(targets) == held[1] + held[2] and min(held) > 0
+
     want = run(config, whole, None)
+    if adapter:
+        assert all((w.float() - b.float()).abs().max() > 0.01 for w, b in zip(want, base)), "the adapter changes nothing"
     hidden = run(configs[0], stages[0], None)
     assert hidden[0].shape == (sum(map(len, prompts)), configs[0].stage.width)
     got = run(configs[1], stages[1], hidden)
