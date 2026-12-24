@@ -457,9 +457,19 @@ def _wait_sync_large_graph(tmp_path, kernels, rows_per_req=1):
         runner.destroy_cuda_graphs()
 
 
+def _wait_sync_blocked_launch(tmp_path, kernels, rows_per_req):
+    """Turing on any GPU: a graph that was not uploaded blocks its launch on the WAIT, as an uploaded one does there."""
+    from freetoken.engine import graph
+
+    graph._upload_graph = lambda *args: None
+    torch.cuda.get_device_capability = lambda device=None: (7, 5)
+    _wait_sync_large_graph(tmp_path, kernels, rows_per_req)
+
+
 @requires_cuda
+@pytest.mark.parametrize("helper", ["_wait_sync_large_graph", "_wait_sync_blocked_launch"], ids=["uploaded", "blocked"])
 @pytest.mark.parametrize("rows_per_req", [1, 4], ids=["decode", "verify"])
-def test_wait_sync_large_graph(tmp_path, rows_per_req):
+def test_wait_sync_large_graph(tmp_path, rows_per_req, helper):
     from freetoken.kernel.row_store import probe_wait_sync
 
     if not probe_wait_sync("auto", torch.device("cuda")):
@@ -469,8 +479,8 @@ def test_wait_sync_large_graph(tmp_path, rows_per_req):
     env["PYTHONPATH"] = os.pathsep.join((str(root / "python"), str(root), env.get("PYTHONPATH", "")))
     script = (
         "from pathlib import Path; "
-        "from tests.models.qwen4_exp.test_ple_disk import _wait_sync_large_graph; "
-        f"_wait_sync_large_graph(Path({str(tmp_path)!r}), 16384, {rows_per_req})"
+        f"from tests.models.qwen4_exp.test_ple_disk import {helper}; "
+        f"{helper}(Path({str(tmp_path)!r}), 16384, {rows_per_req})"
     )
     result = subprocess.run(
         [sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=45,
