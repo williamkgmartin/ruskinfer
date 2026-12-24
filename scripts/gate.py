@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""The test gate: one command that decides whether a commit is good enough.
+
+    python scripts/gate.py quick      while working: lint, CPU tests, short fuzz
+    python scripts/gate.py merge      before merging: everything on the GPU, default fuzz, a real model
+    python scripts/gate.py release    before tagging: merge + install the built wheel in a clean environment
+    python scripts/gate.py nightly    long fuzz with fresh random cases
+
+This file is identical in the ruskin and ruskinfer repos; per-repo steps are in STEPS below.
+Hosted CI has no GPU, so this runs on a developer's machine. --post records the result on the commit in GitHub.
+
+The gate never hides a problem: a failed step fails the gate, and a step that could not run makes the result
+INCOMPLETE, which is not a pass. Do not add retries, allow-lists or looser tolerances to get a pass.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / ".gate"
+NAME = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["name"]
+INFER = NAME == "ruskinfer"
+PACKAGE = "freetoken" if INFER else "ruskin"
+SRC = ROOT / "python" if INFER else ROOT
+KERNEL_DIR = "python/freetoken/kernel/" if INFER else "ruskin/kernels/"
+HARNESS = "tests/harness/test_kernel_harness.py"
+PASS, FAIL, SKIP = "pass", "FAIL", "NOT RUN"
+
+# The subset hosted CI runs for ruskinfer (keep in step with .github/workflows/ci.yml).
+INFER_CPU_TESTS = ["tests/test_ruskinfer.py", "tests/test_pypi_wsl_ux.py", "tests/kernels/test_kernel_cache_version.py",
+                   "tests/daemon", "tests/server", "tests/scheduler", "tests/kvcache/radix", "tests/tokenizer",
+                   "tests/utils"]
+
+STEPS = {
+    "quick": ["imports", "lint", "fuzz-coverage", "cpu-tests", "fuzz-quick"],
+    "merge": ["imports", "lint", "fuzz-coverage", "all-tests", "fuzz", "real-model"],
+    "release": ["imports", "lint", "fuzz-coverage", "all-tests", "fuzz", "real-model", "clean-install"],
+    "nightly": ["imports", "fuzz-nightly"],
+}
+
+
+def git(*args: str) -> str:
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def child_env(**extra: str) -> dict:
+    env = dict(os.environ)
+    # The tree under test must win over any editable install of another checkout, also in subprocesses.
+    env["PYTHONPATH"] = str(SRC)
+    env.setdefault("PYTHONFAULTHANDLER", "1")
+    bin_dir = Path(sys.executable).parent
+    path = [str(bin_dir)]
+    if INFER:
+        env.setdefault("FREETOKEN_OFFLINE", "1")
+        for cu in sorted(Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cu*")):  # as scripts/env.sh does
+            if (cu / "bin" / "nvcc").exists():
+                env["CUDA_HOME"] = str(cu)
+                env["CPATH"] = f"{cu / 'include'}:{env['CPATH']}" if env.get("CPATH") else str(cu / "include")
+                path.append(str(cu / "bin"))
+                break
+    env["PATH"] = ":".join(path + [env.get("PATH", "")])
+    env.update(extra)
+    return env
+
+
+class Gate:
+    def __init__(self, args):
+        self.args = args
+        self.results: list[dict] = []
+        self.logs = OUT / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+
+    # ---------------------------------------------------------------------------------------------- running things
+
+    def run(self, step: str, cmd: list, timeout_min: float, env: dict | None = None, cwd: Path = ROOT):
+        """Run ``cmd`` with its output in the step's log. Returns (exit code, log text)."""
+        log = self.logs / f"{step}.log"
+        with open(log, "w") as f:
+            proc = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env or child_env(), stdout=f,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code = proc.wait(timeout=timeout_min * 60)
+            except BaseException as e:
+                stop(proc)
+                if not isinstance(e, subprocess.TimeoutExpired):
+                    raise
+                code = 124
+                f.write(f"\ngate: stopped after {timeout_min:g} minutes\n")
+        return code, log.read_text(errors="replace")
+
+    def pytest(self, step: str, args: list, timeout_min: float, **env: str):
+        code, text = self.run(step, [sys.executable, "-m", "pytest", "-q", "-rfEs", *args], timeout_min,
+                              child_env(**env))
+        tail = [ln for ln in text.splitlines() if re.search(r"\b\d+ (passed|failed|skipped|error)", ln)]
+        detail = re.sub(r"^=+ | =+$", "", tail[-1]) if tail else f"exit code {code}"
+        failed = sorted({ln.split(" - ")[0].split(" ", 1)[1] for ln in text.splitlines()
+                         if ln.startswith(("FAILED ", "ERROR "))})
+        if code == 0 and not re.search(r"\b\d+ passed", detail):
+            return FAIL, f"no test passed ({detail})", failed
+        return (PASS if code == 0 else FAIL), detail, failed
+
+    # ---------------------------------------------------------------------------------------------- steps
+
+    def imports(self):
+        """Several checkouts share one venv whose editable install points at only one of them."""
+        code, text = self.run("imports", [sys.executable, "-c",
+                                          f"import {PACKAGE} as p; print('IMPORTED', p.__file__)"], 2, cwd=OUT)
+        m = re.search(r"IMPORTED (.+)", text)
+        if code or not m:
+            return FAIL, f"cannot import {PACKAGE}", []
+        where = Path(m[1]).resolve()
+        if not where.is_relative_to(SRC):
+            return FAIL, f"tests would run {where}, not this checkout", []
+        return PASS, str(where.parent), []
+
+    def lint(self):
+        if INFER:
+            code, text = self.run("lint", [sys.executable, "-m", "compileall", "-q", "python/freetoken"], 5)
+            return (PASS if code == 0 else FAIL), "compileall", []
+        code, text = self.run("lint", [sys.executable, "-m", "ruff", "check", "ruskin", "tests"], 5)
+        return (PASS if code == 0 else FAIL), (text.strip().splitlines() or ["ruff"])[-1], []
+
+    def fuzz_coverage(self):
+        """A kernel file added on this branch needs a fuzzer entry; an edited one without an entry is reported."""
+        try:
+            base = git("merge-base", "HEAD", self.args.base)
+        except subprocess.CalledProcessError:
+            return SKIP, f"no common commit with {self.args.base}", []
+        rows = [ln.split("\t") for ln in git("diff", "--name-status", "--no-renames", base).splitlines()]
+        rows += [["A", f] for f in git("ls-files", "--others", "--exclude-standard").splitlines()]
+        harness = (ROOT / HARNESS).read_text()
+        added, edited = [], []
+        for status, path in rows:
+            stem = Path(path).stem
+            if not path.startswith(KERNEL_DIR) or not path.endswith(".py") or status == "D" or stem == "__init__":
+                continue
+            src = (ROOT / path).read_text(errors="replace")
+            if not re.search(r"@triton\.jit|\btl\.|@gluon\.jit", src):
+                continue  # a helper, not a GPU kernel
+            if not re.search(rf"(import|\.)\s*{re.escape(stem)}\b", harness):
+                (added if status == "A" else edited).append(path)
+        if added:
+            return FAIL, "new kernels without a fuzzer entry", added + edited
+        if edited:
+            return PASS, f"WARNING: {len(edited)} edited kernel file(s) have no fuzzer entry", edited
+        return PASS, "every changed kernel is fuzzed" if rows else "no changes", []
+
+    def cpu_tests(self):
+        if INFER:
+            return self.pytest("cpu-tests", ["-m", "not slow and not needs_weights", *INFER_CPU_TESTS], 20)
+        return self.pytest("cpu-tests", ["-m", "not gpu", "--ignore=tests/harness", "tests"], 20)
+
+    def all_tests(self):
+        return self.pytest("all-tests", ["--ignore=tests/harness", "tests"], 90)
+
+    # Fixed seed for quick and merge, so that the same commit gives the same answer; nightly explores.
+    def fuzz_quick(self):
+        return self.pytest("fuzz-quick", ["--hypothesis-seed=0", "tests/harness"], 20, HARNESS_PROFILE="quick")
+
+    def fuzz(self):
+        return self.pytest("fuzz", ["--hypothesis-seed=0", "tests/harness"], 60, HARNESS_PROFILE="default")
+
+    def fuzz_nightly(self):
+        seed = int(time.time())
+        status, detail, failed = self.pytest("fuzz-nightly", [f"--hypothesis-seed={seed}", "tests/harness"], 420,
+                                             HARNESS_PROFILE="thorough")
+        return status, f"{detail}; seed {seed}", failed
+
+    def real_model(self):
+        model = self.args.model
+        if not model:
+            return SKIP, "set GATE_MODEL (or --model) to a local GGUF", []
+        if not Path(model).is_file():
+            return SKIP, f"{model} does not exist", []
+        return self.real_serve(model) if INFER else self.real_train(model)
+
+    def real_train(self, model: str):
+        """Fine-tune the real model for a few steps: the loss must fall and an adapter must come out."""
+        steps = 6
+        with tempfile.TemporaryDirectory(prefix="gate-", dir=OUT) as tmp:
+            data, run = Path(tmp) / "data.jsonl", Path(tmp) / "run"
+            with open(data, "w") as f:
+                for i in range(96):  # an invented fact: the base model cannot know it, so the loss starts high
+                    q = f"What is the gate code for door {i % 8}?"
+                    f.write(json.dumps({"prompt": q, "completion": f"The gate code is heron-{(i % 8) * 37 + 11}."}) + "\n")
+            code, _ = self.run("real-model", [
+                sys.executable, "-m", "ruskin", "train", "--model", model, "--data", data, "--out", run,
+                "--preset", "standard", "--steps", steps, "--examples", 16, "--warmup", 1, "--lr", "1e-3"], 60)
+            if code:
+                return FAIL, f"ruskin train exited with {code}", []
+            losses = [r["loss"] for r in map(json.loads, (run / "log.jsonl").read_text().splitlines()) if "loss" in r]
+            curve = " ".join(f"{x:.3f}" for x in losses)
+            if len(losses) != steps or not all(x == x and abs(x) < 1e6 for x in losses):
+                return FAIL, f"expected {steps} finite losses, got: {curve}", []
+            if losses[-1] > 0.8 * losses[0]:
+                return FAIL, f"loss did not fall by 20%: {curve}", []
+            for name in ("adapter.safetensors", "adapter.gguf"):
+                if not (run / name).is_file() or (run / name).stat().st_size < 1024:
+                    return FAIL, f"{name} was not written", []
+            return PASS, f"loss {curve}; adapter exported", []
+
+    def real_serve(self, model: str):
+        """Serve the real model and ask questions whose answers do not depend on rounding."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        log = self.logs / "real-model.log"
+        with open(log, "w") as f:
+            proc = subprocess.Popen([sys.executable, "-m", "freetoken.ruskin_serve", model, "--host", "127.0.0.1",
+                                     "--port", str(port)], cwd=ROOT, env=child_env(), stdout=f,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                base, deadline = f"http://127.0.0.1:{port}/v1", time.time() + 30 * 60
+                while True:
+                    if proc.poll() is not None:
+                        return FAIL, f"server exited with {proc.returncode} before it was ready", []
+                    if time.time() > deadline:
+                        return FAIL, "server was not ready after 30 minutes", []
+                    try:
+                        name = fetch(f"{base}/models", timeout=5)["data"][0]["id"]
+                        break
+                    except OSError:
+                        time.sleep(3)
+                wrong = []
+                for question, answer in (("What is the capital of France? Answer with one word.", "paris"),
+                                         ("What is 17 + 25? Answer with the number only.", "42"),
+                                         ("Which planet is known as the Red Planet? Answer with one word.", "mars")):
+                    msg = fetch(f"{base}/chat/completions", {
+                        "model": name, "temperature": 0, "max_tokens": 1024,
+                        "messages": [{"role": "user", "content": question}]}, timeout=600)["choices"][0]["message"]
+                    if answer not in (msg.get("content") or "").lower():
+                        wrong.append(f"{question} -> {(msg.get('content') or '')[:120]!r}")
+                return (FAIL, "wrong answers", wrong) if wrong else (PASS, "3 of 3 answers correct", [])
+            except (OSError, KeyError, ValueError) as e:
+                return FAIL, f"request failed: {e!r}", []
+            finally:
+                stop(proc)
+
+    def clean_install(self):
+        """Build the wheel and use it like a customer: a new environment, away from the source tree."""
+        uv = shutil.which("uv")
+        if not uv:
+            return SKIP, "uv is not installed", []
+        with tempfile.TemporaryDirectory(prefix="ruskin-clean-") as tmp:
+            tmp = Path(tmp)
+            env = child_env()
+            env.pop("PYTHONPATH")
+            build = [uv, "build", "--wheel", "--out-dir", tmp / "dist"]
+            if INFER:  # setup.py needs the environment's torch
+                build += ["--no-build-isolation", "--python", sys.executable]
+            code, _ = self.run("clean-install-build", build, 60, env)
+            wheels = list((tmp / "dist").glob("*.whl"))
+            if code or len(wheels) != 1:
+                return FAIL, "the wheel did not build", []
+            py = tmp / "venv" / "bin" / "python"
+            code, _ = self.run("clean-install-venv", [uv, "venv", "--python", "3.12", tmp / "venv"], 5, env, tmp)
+            if code == 0:
+                code, _ = self.run("clean-install", [uv, "pip", "install", "--python", py, wheels[0]], 60, env, tmp)
+            if code:
+                return FAIL, "the wheel did not install", []
+            cli = tmp / "venv" / "bin"
+            checks = [[cli / "ruskin-serve", "--version"], [cli / "ruskin-serve", "--help"]] if INFER else \
+                     [[cli / "ruskin", "--version"], [cli / "ruskin", "doctor"]]
+            for i, cmd in enumerate(checks):
+                code, _ = self.run(f"clean-install-check{i}", cmd, 10, env, tmp)
+                if code:
+                    return FAIL, f"{Path(cmd[0]).name} {cmd[1]} exited with {code}", []
+            return PASS, f"{wheels[0].name} installs and runs", []
+
+    # ---------------------------------------------------------------------------------------------- report
+
+    def main(self) -> int:
+        level = self.args.level
+        start = time.time()
+        # Another commit's tests must not be credited to this one: note what the tree is now and check at the end.
+        state = tree_state()
+        for step in STEPS[level]:
+            print(f"  {step:<15}", end="", flush=True)
+            t = time.time()
+            try:
+                status, detail, items = getattr(self, step.replace("-", "_"))()
+            except Exception as e:  # noqa: BLE001 - a crash in the gate is a failed gate
+                status, detail, items = FAIL, f"gate error: {e!r}", []
+            self.results.append(dict(step=step, status=status, detail=detail, items=items,
+                                     seconds=round(time.time() - t, 1)))
+            print(f"{status:<8} {(time.time() - t) / 60:5.1f} min  {detail}")
+            for item in items:
+                print(f"{'':17}- {item}")
+            if step == "imports" and status == FAIL:
+                break
+        moved = tree_state() != state
+        statuses = {r["status"] for r in self.results}
+        verdict = "FAIL" if FAIL in statuses else "INCOMPLETE" if SKIP in statuses or moved else "PASS"
+        if moved:
+            print("\n  The files changed while the gate was running, so this result belongs to no commit.")
+        sha, dirty = state[0], bool(state[1])
+        report = dict(repo=NAME, level=level, verdict=verdict, commit=sha, dirty=dirty, tree_moved=moved,
+                      gpu=gpu_name(), minutes=round((time.time() - start) / 60, 1),
+                      finished=time.strftime("%Y-%m-%dT%H:%M:%S%z"), steps=self.results)
+        path = OUT / f"{sha[:10]}{'-dirty' if dirty else ''}-{level}.json"
+        path.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"\n{verdict}  {NAME} {level} gate on {sha[:10]}{' + uncommitted changes' if dirty else ''} "
+              f"in {report['minutes']} min\n  report {path}\n  logs   {self.logs}")
+        if self.args.post:
+            if dirty or moved:
+                print("  Not posted: commit your changes and run the gate on the commit.")
+                return 1
+            post(report)
+        return 0 if verdict == "PASS" else 1
+
+
+def stop(proc: subprocess.Popen) -> None:
+    """Stop a process group that this script started."""
+    for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def fetch(url: str, body: dict | None = None, timeout: float = 60) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode() if body else None, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def tree_state() -> tuple[str, str, str]:
+    return git("rev-parse", "HEAD"), git("status", "--porcelain"), git("diff", "HEAD")
+
+
+def gpu_name() -> str:
+    try:
+        return subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                              text=True, check=True).stdout.strip().replace("\n", ", ")
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def post(report: dict) -> None:
+    slug = re.search(r"github\.com[:/](.+?)(?:\.git)?$", git("remote", "get-url", "origin"))[1]
+    bad = [r["step"] for r in report["steps"] if r["status"] != PASS]
+    text = f"{report['verdict']} on {report['gpu']}" + (f": {', '.join(bad)}" if bad else "")
+    subprocess.run(["gh", "api", f"repos/{slug}/statuses/{report['commit']}", "-f",
+                    f"state={'success' if report['verdict'] == 'PASS' else 'failure'}", "-f",
+                    f"context=gate/{report['level']}", "-f", f"description={text[:140]}", "--silent"], check=True)
+    print(f"  posted gate/{report['level']} to {slug}@{report['commit'][:10]}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("level", choices=list(STEPS))
+    ap.add_argument("--model", default=os.environ.get("GATE_MODEL", ""), help="local GGUF (shard 1) for the real-model step")
+    ap.add_argument("--base", default="origin/main", help="branch that fuzz-coverage compares with")
+    ap.add_argument("--max-ram-gb", type=int, default=int(os.environ.get("GATE_MAX_RAM_GB", "14")),
+                    help="memory cap for the whole gate (systemd-run); 0 = none")
+    ap.add_argument("--post", action="store_true", help="record the result on the commit in GitHub (needs gh)")
+    args = ap.parse_args()
+
+    if not gpu_name():
+        sys.exit("gate: no NVIDIA GPU here. Without one, run the CPU tests listed in CONTRIBUTING.md.")
+    if args.max_ram_gb and shutil.which("systemd-run") and "RUSKIN_GATE_CAPPED" not in os.environ:
+        # A runaway test must not take the desktop down with it.
+        os.environ["RUSKIN_GATE_CAPPED"] = "1"
+        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={args.max_ram_gb}G",
+                                  sys.executable, *sys.argv])
+    OUT.mkdir(exist_ok=True)
+    (OUT / ".gitignore").write_text("*\n")
+    lock = open(Path(tempfile.gettempdir()) / f"ruskin-gate-{os.getuid()}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another gate is using the GPU; waiting for it.", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    print(f"{NAME} {args.level} gate", flush=True)
+    return Gate(args).main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
