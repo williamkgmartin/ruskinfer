@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import functools
@@ -130,6 +131,11 @@ def _rocm_lds_bytes(device_index: int) -> int:
 
 
 @functools.lru_cache(maxsize=None)
+def _is_pre_ampere(device_index: int) -> bool:
+    return not is_rocm() and torch.cuda.get_device_capability(device_index)[0] < 8
+
+
+@functools.lru_cache(maxsize=None)
 def _num_sms(device_index: int) -> int:
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
@@ -166,6 +172,18 @@ def _select_extend_tile(head_dim: int, block_d: int, smem_optin: int) -> tuple[i
     if head_dim <= 384:
         return (32, 64) if fits(32, 64) else (32, 32)
     return (32, 64) if fits(32, 64) else (16, 16)
+
+
+def _pre_ampere_split_extend_tile(block_d: int) -> tuple[int, int]:
+    """``(BLOCK_M, BLOCK_N)`` of the split kernel on Turing for every K/V format: the fastest on a T4 of the tiles that fit its 64 KB.
+
+    The kernel holds two K and two V tiles there, and tl.dot is scalar code whose wider tiles spill registers.
+    """
+    if block_d <= 64:
+        return 64, 64
+    if block_d <= 128:
+        return 64, 32
+    return (32, 16) if block_d <= 256 else (16, 16)
 
 
 def _quantized_extend_tile(head_dim: int, block_d: int, has_blocks: bool) -> tuple[int, int]:
@@ -674,8 +692,10 @@ def decode_paged_attention(
     if rows > 1:
         # NOTE: torch reads 0 opt-in shared memory on ROCm, which the launch rule takes as no limit
         smem_budget = _rocm_lds_bytes(q.device.index) if is_rocm() else smem
+        # Turing's scalar tl.dot reads quantized K and V tiles from shared memory in the compute dtype
+        kv_bytes = elem if _is_pre_ampere(q.device.index) else k_cache.element_size()
         block_n, num_stages, num_warps = _multi_row_decode_launch(
-            rows * block_h, block_d, kv_format.quantized, elem, k_cache.element_size(), smem_budget
+            rows * block_h, block_d, kv_format.quantized, elem, kv_bytes, smem_budget
         )
 
     kv_pack = 1
@@ -1164,7 +1184,9 @@ def extend_paged_attention(
     # Tile size is shared-memory bound: keep the fast (large) tiles on GPUs whose opt-in
     # shared memory fits them, shrink on consumer GPUs (sm_89 ~99KB) where the default
     # 128x64 overflows once head_dim >= 256 (e.g. gemma4: SWA 256, full-attention 512).
-    if kv_format.quantized:
+    if k_extend is not None and _is_pre_ampere(q.device.index):
+        block_m, block_n = _pre_ampere_split_extend_tile(block_d)
+    elif kv_format.quantized:
         block_m, block_n = _quantized_extend_tile(head_dim, block_d, block_ends is not None)
     else:
         block_m, block_n = _select_extend_tile(

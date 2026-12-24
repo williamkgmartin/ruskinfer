@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1088,6 +1092,62 @@ def test_select_extend_tile_is_shared_memory_aware(head_dim, smem_optin, expecte
 
     block_d = triton.next_power_of_2(head_dim)
     assert _select_extend_tile(head_dim, block_d, smem_optin) == expected
+
+
+def _check_turing_launches_fit():
+    """Compile the launches for sm_75 without running them, and read the shared memory Triton allotted to each."""
+    from triton.backends.compiler import GPUTarget
+    from triton.runtime import driver
+    from triton.runtime.jit import JITFunction
+
+    import freetoken.kernel.triton.attention as attention
+
+    limit = 65536
+    torch.cuda.get_device_capability = lambda device=None: (7, 5)
+    type(driver.active).get_current_target = lambda self: GPUTarget("cuda", 75, 32)
+    attention._optin_smem_bytes = lambda device_index: limit
+    run, over, seen = JITFunction.run, [], []
+
+    def compile_only(self, *args, grid, warmup, **kwargs):
+        shared = run(self, *args, grid=grid, warmup=True, **kwargs).metadata.shared
+        seen.append(self.__name__)
+        if shared > limit:
+            over.append((self.__name__, case, shared))
+
+    JITFunction.run = compile_only
+    ints = lambda *values: torch.tensor(values, dtype=torch.int32, device="cuda")
+    keys, kv_heads, group = 64, 2, 4
+    indices = torch.arange(keys, dtype=torch.int32, device="cuda")
+    for head_dim in (128, 256, 512):
+        for fmt in (NONE, KV_FORMATS["int8_per_token_head"]):
+            cache = torch.zeros(keys, kv_heads, head_dim, device="cuda", dtype=fmt.elem_store_dtype or torch.bfloat16)
+            scale = torch.ones(keys, kv_heads, device="cuda") if fmt.quantized else None
+            kv_args = dict(kv_format=fmt, k_scale=scale, v_scale=scale)
+            for rows in (1, 8):
+                case = (head_dim, fmt.name, rows)
+                q = torch.zeros(rows, kv_heads * group, head_dim, device="cuda", dtype=torch.bfloat16)
+                mid = torch.empty(rows, kv_heads * group, 64, head_dim, device="cuda")
+                attention.decode_paged_attention(
+                    q, cache, cache, ints(0, keys), indices, indices[-rows:], mid, mid[..., 0], 1.0,
+                    qo_indptr=ints(0, rows), max_q_len=rows, **kv_args,
+                )
+            extend = q[:, :kv_heads].contiguous()
+            for split in ({}, dict(k_extend=extend, v_extend=extend)):
+                case = (head_dim, fmt.name, bool(split))
+                attention.extend_paged_attention(
+                    q, cache, cache, ints(0, rows), ints(0, keys), indices, ints(keys - rows), rows, 1.0, **split, **kv_args,
+                )
+    assert {"_decode_grouped_stage1_kernel", "_extend_attention_kernel", "_extend_attention_split_kernel"} <= set(seen)
+    assert not over, over
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="needs CUDA")
+def test_attention_launches_fit_turing_shared_memory():
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(root / "python"), str(root), os.environ.get("PYTHONPATH", ""))))
+    script = "from tests.kernels.test_triton_attention import _check_turing_launches_fit; _check_turing_launches_fit()"
+    result = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton attention needs CUDA")

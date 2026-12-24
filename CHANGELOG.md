@@ -20,6 +20,8 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ### Fixed
 - Sparse attention of Qwen4 failed on Turing GPUs with more shared memory requested than they have.
+- The general attention kernels asked for up to 128 KB of shared memory on Turing GPUs, which have 64 KB: prefill failed at head sizes of 128 and more (e.g. Gemma), and so did speculative decoding with a quantized KV cache at 384 and more.
+- `--ple-backend disk` and `cached` hung on Turing GPUs when a captured graph held more than about 6000 kernels. Qwen4-35B, with about 2800, was not affected.
 - In a container, `ruskin-serve` counted reclaimable page cache as used memory and planned for too little RAM.
 
 ## [0.2.0] - 2026-12-23
