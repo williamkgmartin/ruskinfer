@@ -70,6 +70,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
     set_assigned_gpu(targets[args.tp_info.rank])
 
     import torch
+    from freetoken.models.gguf.reader import release_gguf_metadata
     from freetoken.scheduler import Scheduler
 
     if args.tp_info.is_primary():
@@ -85,6 +86,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             scheduler.sync_all_ranks()
             # every rank has its subscriber now: rank 0 waits for their subscriptions, so ready means the fan-out works
             scheduler.wait_for_ranks()
+            release_gguf_metadata()
         except Exception as exc:  # noqa: BLE001 -- surface the reason, then let it propagate
             # A startup failure (bad config, OOM, corrupt weights) would otherwise reach the
             # parent only as a dead process -> a generic "exited during load". Push the real

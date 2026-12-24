@@ -529,6 +529,8 @@ def attach_resident_banks(layers, banks: ExpertBanks) -> None:
         raise ValueError(f"resident MoE layer ids {ids} do not cover the {num_layers} expert bank layers")
     for layer in layers:
         i, e = layer.layer_id, layer.num_experts
+        if layer.expert_range is not None:
+            e = layer.expert_range[1] - layer.expert_range[0]
         layout = layer.quant_method.layout()
         rows = {role: (e, *spec.shape) for role, spec in layout.items() if not spec.resident}
         # experts of several formats: the banks span every format's roles, a layer holds data only in its own

@@ -32,6 +32,7 @@ from freetoken.utils import (
     load_tokenizer,
     load_toolcall_anchor_id,
 )
+from freetoken.utils.step_trace import StepTrace
 
 from .cache import CacheManager
 from .config import SchedulerConfig
@@ -79,6 +80,7 @@ class Scheduler(SchedulerIOMixin):
         self.device = self.engine.device
         self.stream = torch.cuda.Stream(device=self.device)
         self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)
+        self._step_trace = StepTrace.from_env(config.tp_info.rank)
         torch.cuda.set_stream(self.stream)
         # sent on the readiness ack for /v1/stats gpus; a list so TP can add one entry per rank
         self.gpus = [gpu_identity(self.device.index)] if self.device.type == "cuda" else []
@@ -1209,6 +1211,8 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
+        if self._step_trace is not None:
+            self._step_trace.before_step(not batch.is_prefill)
         batch.input_ids = self.token_pool[input_mapping]
         from freetoken import lora as _lora
 

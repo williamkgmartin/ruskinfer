@@ -7,6 +7,8 @@ Hash windows are pure functions of ``req.input_ids`` + ``device_len`` (prefix hi
 from __future__ import annotations
 
 import os
+import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -121,6 +123,35 @@ def source_from_gguf(model_path: str) -> PleRowSource:
     return PleRowSource([info.path], [0], [info.offset], rows, nbytes, nbytes, 1.0, info.ggml_type, values)
 
 
+def warm_page_cache(source: PleRowSource, workers: int = 4, chunk: int = 1 << 20) -> threading.Thread:
+    """Read the table into the page cache in the background; until a row is there, a lookup reads it from disk (small
+    chunks keep it from waiting long behind these reads)."""
+    extent = (source.rows_per_extent - 1) * source.row_stride + source.row_bytes
+    spans = [
+        (source.paths[f], base + off, min(chunk, extent - off))
+        for f, base in zip(source.extent_file, source.extent_base) for off in range(0, extent, chunk)
+    ]
+
+    def read(span: tuple[str, int, int]) -> None:
+        path, off, n = span
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.preadv(fd, [bytearray(n)], off)
+        finally:
+            os.close(fd)
+
+    def run() -> None:
+        start = time.perf_counter()
+        with ThreadPoolExecutor(workers, thread_name_prefix="ple-warm") as pool:
+            for _ in pool.map(read, spans):
+                pass
+        logger.info(f"PLE table: {sum(n for *_, n in spans) / 2**30:.1f} GiB in the page cache after {time.perf_counter() - start:.0f} s")
+
+    thread = threading.Thread(target=run, name="ple-warm", daemon=True)
+    thread.start()
+    return thread
+
+
 def resolve_row_source(model_path: str) -> PleRowSource:
     """Pick the row source for a checkpoint; the seam where a repacked format would plug in."""
     from freetoken.models.gguf.reader import gguf_config_source
@@ -143,6 +174,7 @@ class DiskRowTable:
         max_graph_rows: int = 256,
         max_eager_tokens: int = 8192,
         dtype: torch.dtype = torch.bfloat16,
+        page_cache: bool = False,
     ) -> None:
         from freetoken.kernel.row_store import PleStore
         from freetoken.layers.quantization.ggml_types import float_dtype
@@ -166,7 +198,13 @@ class DiskRowTable:
                 f"PLE row source holds {source.total_rows} rows but the hash addresses {need}; incomplete checkpoint?"
             )
         cache_env = os.getenv(_CACHE_MB_ENV)
-        cache_mb = int(cache_env) if cache_env is not None else (256 if source.total_rows > 1_000_000 else 0)
+        cache_mb = int(cache_env) if cache_env is not None else (256 if source.total_rows > 1_000_000 and not page_cache else 0)
+        self._peer_sum = None
+        if not hasattr(PleStore, "share"):
+            raise RuntimeError(
+                "the compiled _row_store extension predates --ple-backend cached; "
+                "rebuild it with `python setup.py build_ext --inplace` (or reinstall the wheel)"
+            )
         self._store = PleStore(
             paths=list(source.paths),
             extent_file=list(source.extent_file),
@@ -180,6 +218,7 @@ class DiskRowTable:
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
             cache_mb=cache_mb,
+            page_cache=page_cache,
         )
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
@@ -260,6 +299,12 @@ class DiskRowTable:
         worker = getattr(self, "_worker", None)
         if worker is not None:
             worker.shutdown(wait=False)
+
+    def share_reads(self, peer_sum, rank: int, size: int) -> None:
+        """Expert parallelism: every rank reads its share of each token's rows, and ``lookup`` sums them over the GPUs."""
+        assert peer_sum.width == self.heads * self.head_dim, (peer_sum.width, self.heads, self.head_dim)
+        self._store.share(rank, size)
+        self._peer_sum = peer_sum
 
     # ---------------- host side (engine thread, before the forward launches) ----------------
 
@@ -381,6 +426,8 @@ class DiskRowTable:
         if self.scale != 1.0:
             values = values * self.scale
         values = values.view(*row_ids.shape[:-1], -1)
+        if self._peer_sum is not None:
+            values = self._peer_sum.sum(values.float()).to(self.dtype)
         if out is None:
             return values
         out.copy_(values)

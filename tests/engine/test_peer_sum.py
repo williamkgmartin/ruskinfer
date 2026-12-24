@@ -34,8 +34,12 @@ def _worker(rank: int, size: int, port: int) -> None:
     for step, rows in enumerate((1, ROWS, 3, 2 * ROWS + 5)):
         assert torch.equal(peer.sum(_part(rank, step, rows).to(device)).cpu(), _want(size, step, rows))
 
+    for rows in (2, ROWS + 3):
+        got = peer.gather(_part(rank, 9, rows).to(device))
+        assert all(torch.equal(got[r].cpu(), _part(r, 9, rows)) for r in range(size))
+
     line = peer.timer.report()
-    assert line.startswith("6 sums, each: wait for reader") and all(p in line for p in ("send", "wait for peer", "receive")), line
+    assert line.startswith("9 sums, each: wait for reader") and all(p in line for p in ("send", "wait for peer", "receive")), line
     assert peer.timer.report() is None
 
     # two dependent sums per replay, as consecutive layers are; ranks reach them at different times

@@ -21,7 +21,7 @@ from .test_unfused_mapped_experts import Q8_0, _ensure_tp1, _load_banks, _make_g
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 L, E, H, I, TOPK = 3, 16, 256, 128, 4
-PATHS = ["prefill_overlap", "prefill_hit_d2d", "prefill_materialize", "prefill_mapped", "prefill_sparse", "offload", "hybrid", "cpu"]
+PATHS = ["prefill_overlap", "prefill_hit_d2d", "prefill_materialize", "prefill_mapped", "prefill_sparse", "offload", "hybrid", "cpu", "resident", "resident_prefill"]
 
 
 def test_ranges_cover_every_expert_once():
@@ -30,8 +30,8 @@ def test_ranges_cover_every_expert_once():
         assert ids == list(range(256))
 
 
-def _layer(layer_id: int, target: str):
-    from freetoken.layers.moe import OffloadMoELayer
+def _layer(layer_id: int, target: str, resident: bool = False):
+    from freetoken.layers.moe import MoELayer, OffloadMoELayer
     from freetoken.layers.quantization.configs.gguf import GGUFConfig
     from freetoken.layers.quantization.names import NameMap
 
@@ -41,6 +41,8 @@ def _layer(layer_id: int, target: str):
         types, lambda name, _: (f"blk.{layer_id}.ffn_{name.split('.')[-1].removesuffix('_proj')}_exps",),
         name_map=NameMap(packed=(("experts", parts),)),
     )
+    if resident:
+        return MoELayer(E, TOPK, H, I, layer_id=layer_id, quant_config=quant, prefix=f"model.layers.{layer_id}.mlp.experts")
     return OffloadMoELayer(layer_id, E, TOPK, H, I, decode_target=target, quant_config=quant, prefix=f"model.layers.{layer_id}.mlp.experts")
 
 
@@ -85,6 +87,8 @@ def _run(path, banks, owned, xs, weights, ids, monkeypatch, adapters=None):
     from freetoken.layers import moe
 
     device = torch.device("cuda")
+    if path.startswith("resident"):
+        return _run_resident(path, banks, owned, xs, weights, ids, monkeypatch, adapters)
     prefill = path.startswith("prefill")
     target = {"hybrid": "hybrid", "cpu": "cpu"}.get(path, "gpu")
     mapped = path == "prefill_mapped"
@@ -139,6 +143,23 @@ def _run(path, banks, owned, xs, weights, ids, monkeypatch, adapters=None):
     return out
 
 
+def _run_resident(path, banks, owned, xs, weights, ids, monkeypatch, adapters):
+    from freetoken.layers import moe
+    from freetoken.moe.expert_banks import attach_resident_banks
+
+    monkeypatch.setattr(moe, "get_global_ctx", lambda: SimpleNamespace(batch=SimpleNamespace(is_prefill=path == "resident_prefill")))
+    layers = [_layer(i, "gpu", resident=True) for i in range(L)]
+    for layer in layers:
+        layer.expert_range = owned
+    attach_resident_banks(layers, banks)
+    if adapters:
+        _attach_adapters(layers, adapters, owned, xs[0].shape[0])
+    return [
+        layer.routed_forward(x.clone(), weights[step].clone(), ids[step].clone()).float().cpu()
+        for step, x in enumerate(xs) for layer in layers
+    ]
+
+
 def test_shared_cpu_row_scales_the_full_machine_row():
     rows = {"g:8x4:top2:t12": {"cpu_moe_gbs": 40.0, "pcie_gather_gbs": 10.0}, "g:8x4:top2:t4": {"cpu_moe_gbs": 20.0, "pcie_gather_gbs": 10.0}}
     assert shared_cpu_row(rows, "g:8x4:top2:t6", 2) == {"cpu_moe_gbs": 20.0, "pcie_gather_gbs": 10.0}
@@ -165,8 +186,9 @@ def test_partial_outputs_add_up(tmp_path, monkeypatch, path, size):
 def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None):
     _ensure_tp1()
     _make_gguf(tmp_path / "m.gguf", num_layers=L, H=H, I=I, E=E, seed=3)
-    banks = _load_banks(tmp_path / "m.gguf", L, mapped=path == "prefill_mapped")
-    rows = 200 if path in ("prefill_overlap", "prefill_hit_d2d", "prefill_materialize", "prefill_mapped") else 4
+    device = torch.device("cuda") if path.startswith("resident") else None
+    banks = _load_banks(tmp_path / "m.gguf", L, mapped=path == "prefill_mapped") if device is None else load_gguf_expert_banks(str(tmp_path / "m.gguf"), L, device=device)
+    rows = 200 if path in ("resident_prefill", "prefill_overlap", "prefill_hit_d2d", "prefill_materialize", "prefill_mapped") else 4
     gen = torch.Generator(device="cuda").manual_seed(1)
     xs, weights, ids = [], [], []
     for _ in range(4):
@@ -183,9 +205,12 @@ def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None):
     for r in range(size):
         owned = expert_range(r, size, E)
         if path != "prefill_mapped":  # each rank's banks hold its own experts only
-            banks = load_gguf_expert_banks(str(tmp_path / "m.gguf"), L, expert_range=owned)
+            banks = load_gguf_expert_banks(str(tmp_path / "m.gguf"), L, expert_range=owned, device=device)
             others = [e for e in range(E) if not owned[0] <= e < owned[1]]
-            assert all(not b[others].any() for role in ("gate_up", "down") for b in banks.sources[role])
+            if device is not None:
+                assert all(len(b) == owned[1] - owned[0] for role in ("gate_up", "down") for b in banks.sources[role])
+            else:
+                assert all(not b[others].any() for role in ("gate_up", "down") for b in banks.sources[role])
         parts.append(_run(path, banks, owned, xs, weights, ids, monkeypatch, adapters))
     for i, want in enumerate(whole):
         got = sum(p[i] for p in parts)

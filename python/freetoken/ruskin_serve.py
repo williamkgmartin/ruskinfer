@@ -39,6 +39,7 @@ class ServeHardware:
     ram_total_gb: float
     ram_avail_gb: float
     is_wsl: bool = False
+    cpu_threads: int = 0  # 0: unknown
 
 
 def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | None] | None:
@@ -55,10 +56,20 @@ def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | 
     try:
         c_raw = Path(cur_p).read_text().strip()
         if c_raw.isdigit():
-            cur = int(c_raw)
+            # the group is charged for the page cache of the files it read, which the kernel drops on demand
+            cur = max(0, int(c_raw) - _reclaimable_bytes(Path(cur_p).with_name("memory.stat")))
     except OSError:
         pass
     return limit, cur
+
+
+def _reclaimable_bytes(stat: Path) -> int:
+    try:
+        rows = dict(line.split() for line in stat.read_text().splitlines())
+    except (OSError, ValueError):
+        return 0
+    prefix = "total_" if "total_inactive_file" in rows else ""  # v1 lists the subtree's sums as total_*
+    return sum(int(rows.get(f"{prefix}{k}", 0)) for k in ("inactive_file", "active_file"))
 
 
 def _read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
@@ -213,7 +224,8 @@ def detect_serve_hardware(device: int = 0) -> ServeHardware:
 
     props = torch.cuda.get_device_properties(device)
     free_b, total_b = torch.cuda.mem_get_info(device)
-    return ServeHardware(props.name, total_b / GiB, free_b / GiB, ram_total, ram_avail, is_wsl=wsl)
+    threads = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 0
+    return ServeHardware(props.name, total_b / GiB, free_b / GiB, ram_total, ram_avail, is_wsl=wsl, cpu_threads=threads)
 
 
 @dataclass(frozen=True)
@@ -397,6 +409,12 @@ class ServePlan:
     summary: str
 
 
+# KV cache and state of Qwen3.5 / Qwen4 (bf16): 0.16 GiB for 8K tokens
+_QWEN_KV_BYTES_PER_TOKEN = 21 << 10
+# on 4 threads, 2 GPU processes that share the experts with the CPU ran at half the speed of fetching every miss, and 1 at 3/4
+_MIN_HYBRID_THREADS = 6
+
+
 def plan_serve(
     model_path: str,
     hw: ServeHardware,
@@ -475,13 +493,23 @@ def plan_serve(
         elif auto_dspark_cand and (fits_resident_with_dspark or mtp is True):
             use_dspark = True
 
+    def expert_split_fits(mtp_gb: float) -> bool:
+        """--expert-parallel-size: each GPU's share of the experts next to its copy of the dense weights. Their KV cache for
+        the whole context replaces the floor, which would keep a share out of a 16 GB card that holds it with room to spare."""
+        kv_gb = min(kv_floor_gb, max(0.4, resolved_max_seq_len * _QWEN_KV_BYTES_PER_TOKEN / GiB))
+        return ms.dense_gb + ms.expert_gb / sharers + kv_gb + 1.5 + mtp_gb + 0.3 * len(lora_paths) <= usable_vram
+
+    if sharers > 1 and use_mtp and mtp is None and expert_split_fits(0.0) and not expert_split_fits(0.6):
+        use_mtp = False  # experts that never leave the GPU are worth more than drafts
     extra_gb = 1.5 + (0.6 if use_mtp else 0.0) + (0.7 if use_dspark else 0.0) + (0.3 * len(lora_paths))
     # a pipeline splits the layers and their KV over the GPUs; the runtime overhead repeats on each
     fits_resident = (ms.expert_gb > 0) and (
-        ((ms.dense_gb + ms.expert_gb + kv_floor_gb) / stages + extra_gb) <= usable_vram
-    ) and sharers == 1  # expert parallelism serves its experts from the slot caches, however many fit
-    # the share of all experts that the GPUs' caches hold together, each next to its own copy of the dense weights
-    cached_share = sharers * max(0.0, usable_vram - ms.dense_gb - kv_floor_gb - extra_gb) / ms.expert_gb if ms.expert_gb > 0 else 0.0
+        expert_split_fits(0.6 if use_mtp else 0.0) if sharers > 1
+        else ((ms.dense_gb + ms.expert_gb + kv_floor_gb) / stages + extra_gb) <= usable_vram
+    )
+    # the share of all experts that the GPUs' caches hold together (an underestimate: the reserves are generous)
+    gpus = max(stages, sharers)
+    cached_share = gpus * max(0.0, usable_vram - (ms.dense_gb + kv_floor_gb) / stages - extra_gb) / ms.expert_gb if ms.expert_gb > 0 else 0.0
     mtp_steps = 2 if (preset == "turbo" or fits_resident) else 1
 
     # Native-Linux pin ceiling (matches engine._pin_budget_bytes / host_banks.host_pin_ceiling_bytes): total RAM (cgroup-
@@ -523,8 +551,9 @@ def plan_serve(
         moe_strategy = "hybrid"
     else:
         moe_strategy = "hybrid" if _has_ggml_cpu() else "offload"
-        if sharers > 1 and cached_share >= 0.5:
-            moe_strategy = "offload"  # few misses: hybrid's CPU round trip per layer costs more than fetching them
+        if (gpus > 1 and cached_share >= 0.2) or 0 < hw.cpu_threads < _MIN_HYBRID_THREADS * gpus:
+            # few misses, or a CPU too small to help every GPU: hybrid's CPU round trip per layer costs more than fetching them
+            moe_strategy = "offload"
 
     # 3. Build server CLI args
     args = [
@@ -597,7 +626,10 @@ def plan_serve(
     if ms.ple_gb > 0:
         expert_anon_gb = 0.0 if (fits_resident or mapped) else ms.expert_gb
         ram_after = hw.ram_avail_gb - expert_anon_gb - ms.lora_ram_gb - 3.0
-        if ram_after < ms.ple_gb + 4.0:
+        if not mapped and ram_after >= ms.ple_gb / 2:
+            # the free RAM is the table's cache: the OS keeps what fits and takes it back when something else needs it
+            args += ["--ple-backend", "cached"]
+        else:
             args += ["--ple-backend", "disk"]
             env["FREETOKEN_PLE_CACHE_MB"] = "256" if hw.ram_total_gb >= 28.0 else "128"
     if vram_avail <= 12.0 and not fits_resident:

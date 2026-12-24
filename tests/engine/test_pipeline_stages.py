@@ -88,12 +88,16 @@ def test_link_between_processes(size, device):
     mp.spawn(_link_worker, args=(size, port, device), nprocs=size)
 
 
-def _plan(extra, **kwargs):
+def _plan(extra, *, experts=7.0, vram=8.0, threads=16, ram=60.0, **kwargs):
     from freetoken.ruskin_serve import ModelSummary, ServeHardware, plan_serve
 
-    hw = ServeHardware("RTX 2070 SUPER", 8.0, 7.8, 64.0, 60.0)
-    ms = ModelSummary("qwen4exp", 12.0, 7.0, 2.0, 3.0, has_nextn_mtp=True, has_expert_lora=False)
+    hw = ServeHardware("RTX 2070 SUPER", vram, vram - 0.2, 64.0, ram, cpu_threads=threads)
+    ms = ModelSummary("qwen4exp", experts + 5.0, experts, 2.0, 3.0, has_nextn_mtp=True, has_expert_lora=False)
     return plan_serve("m.gguf", hw, ms, extra_args=extra, **kwargs)
+
+
+def _flag(plan, name):
+    return plan.args[plan.args.index(name) + 1] if name in plan.args else None
 
 
 def test_serve_plan_pools_vram_over_the_stages():
@@ -106,14 +110,34 @@ def test_serve_plan_pools_vram_over_the_stages():
 
 
 def test_serve_plan_for_expert_parallelism():
-    # once the caches together hold most of the experts, misses are fetched instead of computed on the CPU
-    for size, want in ((2, "hybrid"), (3, "offload")):
-        plan = _plan(["--expert-parallel-size", str(size)])
-        assert plan.args[plan.args.index("--moe-strategy") + 1] == want
+    # a share that fits stays on its GPU; otherwise misses are fetched, unless the caches hold only a few of the experts
+    for kwargs, want in (
+        ({"experts": 5.0}, "fused"), ({"experts": 7.0}, "offload"), ({"experts": 50.0}, "hybrid"),
+        ({"experts": 50.0, "threads": 4}, "offload"),  # 2 threads per GPU cannot compute experts in time
+    ):
+        assert _flag(_plan(["--expert-parallel-size", "2"], **kwargs), "--moe-strategy") == want, kwargs
+    assert _flag(_plan([], threads=4), "--moe-strategy") == "offload"
+    assert _flag(_plan([], threads=0), "--moe-strategy") == "hybrid"
     plan = _plan(["--expert-parallel-size", "2"])
     assert "--speculative-algorithm" in plan.args and "2 x RTX 2070 SUPER" in plan.summary
     with pytest.raises(SystemExit):
         _plan(["--ep-size=2"], preset="fast")
+
+
+def test_serve_plan_keeps_split_experts_resident_over_drafts():
+    two_16gb = {"experts": 18.4, "vram": 15.0, "max_seq_len": 32768}
+    auto = _plan(["--expert-parallel-size", "2"], **two_16gb)
+    assert _flag(auto, "--moe-strategy") == "fused" and "--speculative-algorithm" not in auto.args
+    asked = _plan(["--expert-parallel-size", "2"], mtp=True, **two_16gb)
+    assert _flag(asked, "--moe-strategy") == "offload" and "--speculative-algorithm" in asked.args
+    short = _plan(["--expert-parallel-size", "2"], **{**two_16gb, "max_seq_len": 8192})
+    assert _flag(short, "--moe-strategy") == "fused" and "--speculative-algorithm" in short.args
+
+
+def test_serve_plan_ngram_table_backend():
+    assert _flag(_plan([], ram=60.0), "--ple-backend") == "cached"
+    assert _flag(_plan([], ram=11.0), "--ple-backend") == "disk"  # the experts leave no room for it
+    assert _flag(_plan([], ram=9.0), "--ple-backend") == "disk"  # mapped experts need the page cache
 
 
 @pytest.mark.parametrize("flag", ["--expert-parallel-size", "--pipeline-parallel-size"])

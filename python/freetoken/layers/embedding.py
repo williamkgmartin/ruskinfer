@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict
+from typing import TYPE_CHECKING, Dict
 
 import torch
 from freetoken.core import get_global_ctx
@@ -9,6 +9,9 @@ from freetoken.utils import div_ceil, init_logger, nvtx_annotate
 
 from .base import BaseOP
 from .quantization import LayerKind, QuantConfig, quant_method_for
+
+if TYPE_CHECKING:
+    from freetoken.distributed.peer import PeerSum
 
 logger = init_logger(__name__)
 
@@ -101,6 +104,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
+        # set by split_rows: the head over this GPU's rows, and the exchange that collects the other GPUs' logits
+        self.shard: ParallelLMHead | None = None
+        self.peer: PeerSum | None = None
 
     def finalize(self) -> None:
         if self.quant_method is not None:
@@ -131,6 +137,21 @@ class ParallelLMHead(VocabParallelEmbedding):
                 raise NotImplementedError(f"{self.prefix}.{name} is not stored by row (shape {list(have.shape)}), so the head cannot keep a subset of its rows")
             setattr(head, name, kept)
         self.kept_rows = head, ids
+
+    @staticmethod
+    def shard_rows(num_embeddings: int, size: int) -> int:
+        return div_ceil(num_embeddings, size * 128) * 128
+
+    def split_rows(self, rank: int, size: int, peer: PeerSum, quant_config: QuantConfig | None) -> None:
+        """Expert parallelism: keep one of ``size`` equal parts of the vocabulary here. Call when :meth:`keep_rows` may be called."""
+        rows = self.shard_rows(self.num_embeddings, size)
+        kept = self.kept_rows
+        # the last part repeats the last row; ``logits`` cuts that off
+        self.keep_rows(torch.arange(rank * rows, (rank + 1) * rows).clamp_max(self.num_embeddings - 1), quant_config)
+        shard, self.kept_rows = self.kept_rows[0], kept
+        for name in self.state_dict():
+            setattr(self, name, None)
+        self.quant_method, self.shard, self.peer = None, shard, peer
 
     def load_state_dict(
         self,
@@ -176,6 +197,8 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:
         """``num_embeddings`` logits for each row of ``x``; reads no batch state."""
+        if self.shard is not None:
+            return torch.cat(self.peer.gather(self.shard.logits(x)), dim=1)[:, : self.num_embeddings]
         if self.tied_embedding is not None:
             logits = self.tied_embedding.quant_method.logits(self.tied_embedding, x, self.bias)
         else:

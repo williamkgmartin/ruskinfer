@@ -610,6 +610,13 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
+            if config.expert_parallel_size > 1 and hasattr(self.model, "share_host_reads"):
+                self.model.share_host_reads(
+                    lambda width: PeerSum(
+                        config.tp_info.rank, config.tp_info.size, config.max_forward_len, width, torch.float32, self.device, self.tp_cpu_group
+                    ),
+                    config.tp_info.rank, config.tp_info.size,
+                )
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if config.lockstep:
@@ -747,8 +754,8 @@ class Engine:
         from freetoken.models.gguf.reader import is_gguf_path
         from freetoken.moe.cpu_executor import set_core_share
 
-        if not is_offload_moe_strategy(config.moe_strategy) or not (config.model_path and is_gguf_path(config.model_path)):
-            raise ValueError("--expert-parallel-size needs a GGUF MoE model with --moe-strategy offload, hybrid or cpu")
+        if not config.model_config.is_moe or not (config.model_path and is_gguf_path(config.model_path)):
+            raise ValueError("--expert-parallel-size needs a GGUF MoE model")
         if moe_layers._MOE_CACHE_BIAS > 0 or moe_layers._MOE_MISS_PRUNE_W > 0:
             # both route by what one GPU has cached, so the GPUs would pick different experts
             raise ValueError("--expert-parallel-size needs the standard preset (no FREETOKEN_MOE_CACHE_BIAS / MISS_PRUNE_W)")
@@ -758,6 +765,12 @@ class Engine:
         # one sampled token per request; under speculative decoding a request's k + 1 verified tokens and their count
         per_req = 1 if config.speculative_algorithm is None else config.speculative_num_steps + 2
         self._token_sum = PeerSum(rank, size, max(config.max_running_req, 1) * per_req, 1, torch.int32, self.device, self.tp_cpu_group)
+        self.peer_sum = PeerSum(
+            rank, size, config.max_forward_len, config.model_config.hidden_size, torch.float32, self.device, self.tp_cpu_group
+        )
+        if os.getenv("FREETOKEN_PEER_TIMING") == "1":
+            self.peer_sum.timer = PhaseTimer()
+            logger.info_rank0("FREETOKEN_PEER_TIMING: timing the sums between GPUs; only steps outside CUDA graphs count (--cuda-graph-max-bs 0 for all)")
         lo, hi = expert_range(rank, size, config.model_config.num_experts)
         logger.info(f"Expert-parallel GPU {rank + 1}/{size}: experts {lo}-{hi - 1} of every MoE layer on {self.device}")
 
@@ -811,6 +824,13 @@ class Engine:
             self.model.load_state_dict(self._load_weight_state_dict(config, host_keys, staged_keys))
         if config.speculative_algorithm is not None:
             _spec_runner().prepare_target(config, self.model)
+        head = getattr(self.model, "lm_head", None)
+        # an adapter may cover the whole head, and an online-quantized one is not stored by row
+        if config.expert_parallel_size > 1 and isinstance(head, ParallelLMHead) and head.tied_embedding is None and not (config.lora_paths or config.online_quant):
+            rank, size = config.tp_info.rank, config.tp_info.size
+            width = head.shard_rows(head.num_embeddings, size)
+            rows = max(config.max_running_req, 1) * config.decode_rows_per_req
+            head.split_rows(rank, size, PeerSum(rank, size, rows, width, self.dtype, self.device, self.tp_cpu_group), config.model_config.quant)
         finalize_quant(self.model)
         if resident:
             self._load_resident_experts(config, resident)
@@ -840,7 +860,15 @@ class Engine:
             staged_keys=staged_keys,
         )
 
+    def _split_experts(self, layers, owned: tuple[int, int]) -> None:
+        for layer in layers:
+            layer.expert_range, layer.peer_sum, layer.out_dtype = owned, self.peer_sum, self.dtype
+
     def _load_resident_experts(self, config: EngineConfig, layers) -> None:
+        owned = None
+        if config.expert_parallel_size > 1:
+            owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts)
+            self._split_experts(layers, owned)
         with _weight_load_context():
             banks = load_expert_banks(
                 config.model_path,
@@ -851,6 +879,7 @@ class Engine:
                 parallel={"serial": False, "parallel": True}.get(config.expert_load, None),
                 resident=True,
                 layer_methods=[layer.quant_method for layer in sorted(layers, key=lambda layer: layer.layer_id)],
+                expert_range=owned,
             )
         attach_resident_banks(layers, banks)
 
@@ -1192,16 +1221,7 @@ class Engine:
         cache.collect_stats = config.moe_collect_stats
         layers = attach_offload_moe_cache(self.model, cache)
         if cache.expert_range is not None:
-            peer_sum = PeerSum(
-                config.tp_info.rank, config.tp_info.size, config.max_forward_len, config.model_config.hidden_size,
-                torch.float32, self.device, self.tp_cpu_group,
-            )
-            if os.getenv("FREETOKEN_PEER_TIMING") == "1":
-                peer_sum.timer = PhaseTimer()
-                logger.info_rank0("FREETOKEN_PEER_TIMING: timing the sums between GPUs; only steps outside CUDA graphs count (--cuda-graph-max-bs 0 for all)")
-            self.peer_sum = peer_sum
-            for layer in layers:
-                layer.expert_range, layer.peer_sum, layer.out_dtype = cache.expert_range, peer_sum, self.dtype
+            self._split_experts(layers, cache.expert_range)
         assert len(layers) == config.model_config.num_moe_layers
         if cache.decode_target in ("cpu", "hybrid"):
             self._init_cpu_moe_executor(config, cache, layers)

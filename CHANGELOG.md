@@ -5,9 +5,21 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Experimental multi-GPU serving for Qwen3.5 and Qwen4 GGUFs, text only, with LoRA adapters. So far tested only with several processes sharing one GPU, not on several cards.
+- Experimental multi-GPU serving for Qwen3.5 and Qwen4 GGUFs, text only, with LoRA adapters. Tested on two Tesla T4s with Qwen4-35B, and with several processes sharing one GPU.
   - `--expert-parallel-size N` splits every layer's experts over N GPUs, which compute their shares at the same time. Works with speculative decoding.
   - `--pipeline-parallel-size N` splits the layers over N GPUs, and `--pipeline-split` sets the layers per GPU. The GPUs take turns within a step. No speculative decoding yet.
+  - A share of the experts that fits stays in VRAM (`--moe-strategy fused` with `--expert-parallel-size`), and the GPUs split the output head too.
+- `--ple-backend cached`: the n-gram table of Qwen4 is read through the page cache and loaded into it in the background, so the kernel can take the memory back. `ruskin-serve` picks it when at least half the table fits in the RAM that the experts leave.
+- `scripts/bench_multi_gpu.py` compares one GPU, split experts and split layers; `--vram-gb` holds every GPU to a smaller card's memory. `FREETOKEN_STEP_TRACE` records a kernel-level trace of decode or prefill steps.
+
+### Changed
+- Turing GPUs (RTX 20 series, T4): prefill of Qwen3.5 and Qwen4 is about 2.6x faster. The linear-attention kernels use tile shapes that do not spill registers there, and sparse attention over short contexts runs as dense fp32 products with a mask. Newer GPUs run the same code as before.
+- `ruskin-serve` fetches missing experts instead of computing them on the CPU (`--moe-strategy offload`) when several GPUs cache a fifth of them or more, and when there are fewer than 6 CPU threads per GPU.
+- Each server process releases the parsed GGUF header after start-up, about 0.8 GiB of RAM per process for Qwen4-35B.
+
+### Fixed
+- Sparse attention of Qwen4 failed on Turing GPUs with more shared memory requested than they have.
+- In a container, `ruskin-serve` counted reclaimable page cache as used memory and planned for too little RAM.
 
 ## [0.2.0] - 2026-12-23
 

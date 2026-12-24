@@ -75,7 +75,7 @@ ruskin-serve <model> --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 
 ### Several GPUs
 
-Experimental: tested with several processes sharing one GPU, not yet on several cards. Both modes serve Qwen3.5 and Qwen4 GGUFs, text only, with `--lora` adapters of any kind, and cannot be combined.
+Experimental: tested on two Tesla T4s, with their full memory and held to 8 GB each. Both modes serve Qwen3.5 and Qwen4 GGUFs, text only, with `--lora` adapters of any kind, and cannot be combined.
 
 **Split experts.** `--expert-parallel-size N` gives each of N GPUs an equal share of every layer's experts:
 
@@ -86,6 +86,8 @@ ruskin-serve <model.gguf> --expert-parallel-size 2 --gpu 0,2    # pick the GPUs
 
 - The GPUs compute their shares at the same time and add the results once per MoE layer, through host RAM. No NVLink, NCCL or peer-to-peer support is needed.
 - Each GPU also holds its own copy of the dense weights and the KV cache, so the VRAM left for experts is what gets pooled.
+- When its share fits, each GPU keeps it in VRAM (`--moe-strategy fused`). Otherwise the GPUs cache what they can and fetch the rest from RAM (`offload`); `hybrid` lets the CPU compute some of the misses, which pays only with many CPU cores per GPU and few cached experts. `ruskin-serve` chooses.
+- The GPUs also split the output head, unless it has an adapter.
 - Each process loads only its own experts into RAM, and the CPU cores are divided between them.
 - Works with speculative decoding. A routed-expert adapter is loaded only on the GPU that owns the expert; other adapters are copied to every GPU. Needs `--preset standard`: the other presets route by one GPU's cache.
 - To see where the exchange spends its time, set `FREETOKEN_PEER_TIMING=1` and pass `--cuda-graph-max-bs 0`: the decode log then shows the mean time per sum spent sending, waiting for the other GPU and receiving. Decoding is slower without CUDA graphs, so do not read throughput from such a run.
@@ -99,6 +101,7 @@ ruskin-serve <model.gguf> --pipeline-parallel-size 2 --pipeline-split 24,16    #
 ```
 
 - It pools VRAM, not compute: the GPUs take turns on each step. It helps when experts do not fit on one card, because fewer of them are fetched over PCIe or computed on the CPU. A model that already fits on one GPU does not get faster.
+- With one request at a time it is about as fast as splitting the experts. Compare both on your machine with `scripts/bench_multi_gpu.py`.
 - Activations cross between GPUs through host RAM, so no NVLink, NCCL or peer-to-peer support is needed.
 - Speculative decoding is not supported yet; `ruskin-serve` turns it off.
 - KV capacity and the request limit are the smallest any stage can hold. With unequal cards, give the smaller one fewer layers with `--pipeline-split`.
@@ -109,6 +112,7 @@ ruskin-serve <model.gguf> --pipeline-parallel-size 2 --pipeline-split 24,16    #
 |---|---|---|
 | `--memory-ratio` | 0.9 | Fraction of free VRAM the engine may use (weights + MoE cache + KV) |
 | `--num-pages` / `--num-tokens` | auto | KV capacity override in pages / tokens (mutually exclusive; auto sizes from VRAM left after weights and MoE cache) |
+| `--ple-backend` | disk | Where the n-gram table of Qwen4 (10.7 GiB for 35B) is read from. `pinned` locks all of it in RAM. `cached` reads it through the page cache and loads it there in the background, so the kernel can take the memory back. `disk` reads each row from disk past the page cache. `ruskin-serve` picks `cached` when at least half the table fits in RAM next to the experts |
 | `--embed-weights` | gpu | Where the input token embedding tables live. `host` keeps them in pinned host RAM and each lookup reads its rows over PCIe, so their VRAM goes to the expert cache and KV. A table tied to the LM head stays on the GPU, and `host` is refused when there is no other table; Gemma-4 E2B / E4B's per-layer table is the one that moves, the way those models fit an 8 GB GPU |
 | `--online-quant` | — | Convert the Linear layers and input embedding tables that the checkpoint stores in bf16 at load. `df11` compresses them losslessly to about 11 bits per weight and decodes them bit-for-bit on use: about 30% less VRAM for those weights, at the cost of a decode per use. Layers the checkpoint quantizes, the LM head, a table tied to it, vision encoders and layers whose weight the model reads directly are left as they are, and so are tables under TP > 1; refused when no layer qualifies |
 | `--online-quant-modules` | all | Limit `--online-quant` to these modules: comma-separated checkpoint module names or glob patterns, e.g. `model.layers.*.self_attn,model.embed_tokens` (`model.language_model.layers.*` where the checkpoint nests the text model); a name also covers the modules under it, and one that selects no convertible layer is refused. A fused layer (`qkv_proj`) must be covered in all of its checkpoint parts |

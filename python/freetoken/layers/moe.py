@@ -100,6 +100,10 @@ class MoELayer(BaseOP):
         self.strategy = strategy
         self.decode_target = decode_target
         self.prefix = prefix
+        # --expert-parallel-size: the ids this GPU computes, and the sum over the GPUs' partial outputs
+        self.expert_range: tuple[int, int] | None = None
+        self.peer_sum: PeerSum | None = None
+        self.out_dtype: torch.dtype | None = None
         self.quant_method = quant_method_for(quant_config, self, prefix)
         if allocate_experts:
             self.quant_method.create_weights(self)
@@ -107,7 +111,17 @@ class MoELayer(BaseOP):
     def finalize(self) -> None:
         self.quant_method.finalize(self)
 
+    def _own_routes(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The routing with every expert another GPU owns made inactive: id -1, weight 0."""
+        if self.expert_range is None:
+            return topk_weights, topk_ids
+        lo, hi = self.expert_range
+        own = (topk_ids >= lo) & (topk_ids < hi)
+        return torch.where(own, topk_weights, 0), torch.where(own, topk_ids, -1)
+
     def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.peer_sum is not None:
+            return self.peer_sum.sum(hidden_states.float()).to(self.out_dtype)
         if self.tp_size > 1:
             return self._comm.all_reduce(hidden_states)
         return hidden_states
@@ -118,9 +132,12 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
+        topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         if has_el:
             self._cur_expert_ids = topk_ids
+        if self.expert_range is not None:
+            topk_ids = (topk_ids - self.expert_range[0]).clamp_min(-1)  # the banks hold the owned rows only
         try:
             return self.quant_method.apply(
                 hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self),
@@ -209,23 +226,6 @@ class OffloadMoELayer(MoELayer):
             prefix=prefix,
         )
         self.offload_cache: OffloadMoeCache | None = None
-        # --expert-parallel-size: the ids this GPU computes, and the sum over the GPUs' partial outputs
-        self.expert_range: tuple[int, int] | None = None
-        self.peer_sum: PeerSum | None = None
-        self.out_dtype: torch.dtype | None = None
-
-    def _own_routes(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The routing with every expert another GPU owns made inactive: id -1, weight 0."""
-        if self.expert_range is None:
-            return topk_weights, topk_ids
-        lo, hi = self.expert_range
-        own = (topk_ids >= lo) & (topk_ids < hi)
-        return torch.where(own, topk_weights, 0), torch.where(own, topk_ids, -1)
-
-    def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.peer_sum is not None:
-            return self.peer_sum.sum(hidden_states.float()).to(self.out_dtype)
-        return super()._maybe_all_reduce(hidden_states)
 
     @property
     def skips_inactive_slots(self) -> bool:

@@ -189,8 +189,8 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 emb.attach_table(ZeroTable(offsets[-1] + sizes[-1], args.ngram_head_dim))
             return 0
 
-        if engine_config.ple_backend == "disk":
-            from .ple_disk import DiskRowTable, resolve_row_source
+        if engine_config.ple_backend in ("disk", "cached"):
+            from .ple_disk import DiskRowTable, resolve_row_source, warm_page_cache
 
             # one WAIT node per captured graph: the flag protocol supports a single consume
             assert len(ple_layers) == 1, "disk PLE backend expects exactly one PLE layer"
@@ -205,14 +205,18 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 "image_token_id": args.image_token_id,
             }
             rows = engine_config.decode_rows_per_req
+            source, page_cache = resolve_row_source(engine_config.model_path), engine_config.ple_backend == "cached"
+            if page_cache and (engine_config.expert_parallel_size == 1 or engine_config.tp_info.is_primary()):
+                warm_page_cache(source)
             disk_table = DiskRowTable(
-                resolve_row_source(engine_config.model_path),
+                source,
                 constants,
                 # verify graphs stop at max_running_req requests, decode graphs at cuda_graph_max_bs
                 max_graph_rows=engine_config.max_running_req * rows if rows > 1 else max(256, engine_config.cuda_graph_max_bs or 0),
                 # an eager decode or verify step stages max_running_req * rows tokens, which can exceed a prefill chunk
                 max_eager_tokens=max(engine_config.max_extend_tokens, engine_config.max_running_req * rows),
                 dtype=engine_config.dtype,
+                page_cache=page_cache,
             )
             self._ple_table = disk_table
             for ple in ple_layers:
@@ -230,6 +234,12 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 PinnedUVATable(table.bank.tensor, float(table.weight_scale), dtype=engine_config.dtype)
             )
         return table.bank.nbytes
+
+    def share_host_reads(self, make_peer_sum, rank: int, size: int) -> None:
+        """Expert parallelism: the GPUs' processes split each token's n-gram rows, so the disk reads every row once."""
+        table = getattr(self, "_ple_table", None)
+        if hasattr(table, "share_reads"):
+            table.share_reads(make_peer_sum(table.heads * table.head_dim), rank, size)
 
     def forward(self) -> torch.Tensor:
         batch = get_global_ctx().batch

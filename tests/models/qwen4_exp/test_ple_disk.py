@@ -38,7 +38,7 @@ def _bitwise_equal(got: torch.Tensor, want: torch.Tensor) -> bool:
     return torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
-def _make_store(tmp_path, *, write=True, use_io_uring=True):
+def _make_store(tmp_path, *, write=True, use_io_uring=True, page_cache=False):
     args = parse_config(toy_hf_config()).qwen4_args
     multipliers, sizes, offsets = hash_constants(args)
     total_rows = int(offsets[-1] + sizes[-1])
@@ -60,6 +60,7 @@ def _make_store(tmp_path, *, write=True, use_io_uring=True):
         head_offsets=offsets.tolist(),
         eos_token_id=EOS,
         use_io_uring=use_io_uring,
+        page_cache=page_cache,
     )
     return store, table, args
 
@@ -70,6 +71,31 @@ def _fill(store, args, window, tokens):
     store.stage(ctx.data_ptr(), len(tokens), staging.data_ptr())
     store.flush(0)
     return staging
+
+
+def test_page_cache_reads_and_shared_heads(tmp_path):
+    store, table, args = _make_store(tmp_path)
+    want = _fill(store, args, (3, 5), range(7, 47))
+    path = tmp_path / "ple-table.bin"
+    for cold in (True, False):
+        cached, *_ = _make_store(tmp_path, write=False, page_cache=True)
+        assert "buffered" in cached.io_backend()
+        if cold:  # rows the page cache does not hold come from the disk
+            fd = os.open(path, os.O_RDONLY)
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(fd)
+        assert torch.equal(_fill(cached, args, (3, 5), range(7, 47)), want)
+
+    parts = []
+    for rank in range(3):
+        cached.share(rank, 3)
+        parts.append(_fill(cached, args, (3, 5), range(7, 47)).view(40, args.num_ngram_heads, -1))
+        others = [h for h in range(args.num_ngram_heads) if h % 3 != rank]
+        assert not parts[-1][:, others].any()
+    assert torch.equal(sum(parts).view(-1), want)
+    with pytest.raises(RuntimeError, match="PLE share"):
+        cached.share(3, 3)
 
 
 def _write_checkpoint(tmp_path, table, n_shards):

@@ -53,10 +53,20 @@ def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | 
     try:
         c_raw = Path(cur_p).read_text().strip()
         if c_raw.isdigit():
-            cur = int(c_raw)
+            # the group is charged for the page cache of the files it read, which the kernel drops on demand
+            cur = max(0, int(c_raw) - _reclaimable_bytes(Path(cur_p).with_name("memory.stat")))
     except OSError:
         pass
     return limit, cur
+
+
+def _reclaimable_bytes(stat: Path) -> int:
+    try:
+        rows = dict(line.split() for line in stat.read_text().splitlines())
+    except (OSError, ValueError):
+        return 0
+    prefix = "total_" if "total_inactive_file" in rows else ""  # v1 lists the subtree's sums as total_*
+    return sum(int(rows.get(f"{prefix}{k}", 0)) for k in ("inactive_file", "active_file"))
 
 
 def _read_cgroup_memory_bytes() -> tuple[int | None, int | None]:

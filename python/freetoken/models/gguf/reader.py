@@ -8,10 +8,14 @@ packed bytes sit in the memory-mapped file).
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
+import gc
 import os
 import re
 import struct
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -117,6 +121,20 @@ def load_gguf_metadata(model_path: str) -> dict[str, Any]:
     return {name: field.contents() for name, field in reader.fields.items()}
 
 
+def release_gguf_metadata() -> None:
+    """Free the parsed headers once a process has started: one Python object per vocabulary entry, 0.8 GiB for Qwen4.
+
+    A later reader parses the file again; views of tensor data keep their own file mapping."""
+    if _reader.cache_info().currsize == 0:
+        return
+    _reader.cache_clear()
+    load_gguf_metadata.cache_clear()
+    gc.collect()
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, AttributeError):  # glibc only
+            ctypes.CDLL(None).malloc_trim(0)
+
+
 _SPLIT_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
@@ -189,6 +207,7 @@ __all__ = [
     "gguf_split_paths",
     "gguf_tensor_index",
     "load_gguf_metadata",
+    "release_gguf_metadata",
     "gguf_architecture",
     "gguf_tensor_names",
 ]

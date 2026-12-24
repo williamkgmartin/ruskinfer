@@ -1163,6 +1163,9 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         _serve_and_run_shell(host, port, config.api_key)
         return
     # uvicorn stays on the main thread (signal handling unchanged); ^C reaches the worker group.
+    from freetoken.models.gguf.reader import release_gguf_metadata
+
+    release_gguf_metadata()
     uvicorn.run(app, host=host, port=port)
     if _BACKEND_DIED.is_set():
         raise SystemExit(BACKEND_DEATH_EXIT_CODE)

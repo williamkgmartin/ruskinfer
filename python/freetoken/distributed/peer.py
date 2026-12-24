@@ -116,10 +116,22 @@ class PeerSum:
 
     def sum(self, x: torch.Tensor) -> torch.Tensor:
         """The sum of every rank's ``x``; bit-identical on all of them. Ranks must call it in the same order and shape."""
+        if x.shape[0] > self.max_rows:
+            return torch.cat([self.sum(part) for part in x.split(self.max_rows)])
+        parts = self.gather(x)
+        # floating-point addition is not associative: every rank adds in rank order
+        out = parts[0].float() if self.size > 2 and self.dtype.is_floating_point else parts[0]
+        for part in parts[1:]:
+            out = out + part
+        return out.to(self.dtype)
+
+    def gather(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Every rank's ``x``, in rank order."""
         rows = x.shape[0]
         assert x.shape == (rows, self.width) and x.dtype == self.dtype, (x.shape, x.dtype, self.width, self.dtype)
         if rows > self.max_rows:
-            return torch.cat([self.sum(part) for part in x.split(self.max_rows)])
+            chunks = [self.gather(part) for part in x.split(self.max_rows)]
+            return [torch.cat(parts) for parts in zip(*chunks)]
         peers = [r for r in range(self.size) if r != self.rank]
         timer = None if torch.cuda.is_current_stream_capturing() else self.timer
         if timer:
@@ -147,8 +159,4 @@ class PeerSum:
             if timer:
                 timer.mark("receive")
             parts.append(part)
-        # floating-point addition is not associative: every rank adds in rank order
-        out = parts[0].float() if self.size > 2 and self.dtype.is_floating_point else parts[0]
-        for part in parts[1:]:
-            out = out + part
-        return out.to(self.dtype)
+        return parts

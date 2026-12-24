@@ -792,10 +792,12 @@ def parse_args(
     parser.add_argument(
         "--ple-backend",
         default=ServerArgs.ple_backend,
-        choices=["pinned", "disk"],
+        choices=["pinned", "disk", "cached"],
         help=(
             "Where a PLE n-gram table lives. 'disk' (default) reads rows straight from the "
-            "checkpoint files; 'pinned' preloads the whole table into page-locked host RAM."
+            "checkpoint files; 'cached' does too, but through the OS page cache, which it fills in the "
+            "background: as fast as RAM when the table fits, and the OS can take the memory back; "
+            "'pinned' preloads the whole table into page-locked host RAM (safetensors checkpoints)."
         ),
     )
 
