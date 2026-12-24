@@ -88,11 +88,11 @@ def test_link_between_processes(size, device):
     mp.spawn(_link_worker, args=(size, port, device), nprocs=size)
 
 
-def _plan(extra, *, experts=7.0, vram=8.0, threads=16, ram=60.0, **kwargs):
+def _plan(extra, *, experts=7.0, vram=8.0, threads=16, ram=60.0, gpus=(), **kwargs):
     from freetoken.ruskin_serve import ModelSummary, ServeHardware, plan_serve
 
-    hw = ServeHardware("RTX 2070 SUPER", vram, vram - 0.2, 64.0, ram, cpu_threads=threads)
-    ms = ModelSummary("qwen4exp", experts + 5.0, experts, 2.0, 3.0, has_nextn_mtp=True, has_expert_lora=False)
+    hw = ServeHardware("RTX 2070 SUPER", vram, vram - 0.2, 64.0, ram, cpu_threads=threads, gpu_vram_gb=tuple((gb - 0.2, gb) for gb in gpus))
+    ms = ModelSummary("qwen4exp", experts + 5.0, experts, 2.0, 3.0, has_nextn_mtp=True, has_expert_lora=False, num_layers=40)
     return plan_serve("m.gguf", hw, ms, extra_args=extra, **kwargs)
 
 
@@ -132,6 +132,23 @@ def test_serve_plan_keeps_split_experts_resident_over_drafts():
     assert _flag(asked, "--moe-strategy") == "offload" and "--speculative-algorithm" in asked.args
     short = _plan(["--expert-parallel-size", "2"], **{**two_16gb, "max_seq_len": 8192})
     assert _flag(short, "--moe-strategy") == "fused" and "--speculative-algorithm" in short.args
+
+
+def test_serve_plan_for_unequal_gpus():
+    ep, pp = ["--expert-parallel-size", "2"], ["--pipeline-parallel-size", "2"]
+    for extra, flag, total in ((ep, "--expert-split", 100), (pp, "--pipeline-split", 40)):
+        assert _flag(_plan(extra, gpus=(8.0, 8.0)), flag) is None
+        assert _flag(_plan(extra, experts=9.0, gpus=(15.0, 15.5), vram=15.0), flag) is None
+        plans = [_plan(extra, gpus=g, experts=9.0) for g in ((8.0, 16.0), (16.0, 8.0))]
+        small_first, large_first = ([int(n) for n in _flag(p, flag).split(",")] for p in plans)
+        assert small_first == large_first[::-1] and sum(small_first) == total and 0 < small_first[0] < total / 2
+        # the large card makes room for what the small one cannot hold
+        assert all(_flag(p, "--moe-strategy") == "fused" for p in plans)
+        # one's own split stays, and is planned for as if every GPU were the small one
+        assert _plan([*extra, flag, "20,20"], gpus=(8.0, 16.0), experts=9.0).args.count(flag) == 1
+        # with experts left to fetch, shares by memory were no faster
+        assert _flag(_plan(extra, gpus=(8.0, 16.0), experts=17.0), flag) is None
+    assert _flag(_plan(ep, experts=9.0, gpus=(8.0, 8.0)), "--moe-strategy") == "offload"
 
 
 def test_serve_plan_ngram_table_backend():

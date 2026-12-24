@@ -28,6 +28,12 @@ def test_ranges_cover_every_expert_once():
     for size in (2, 3, 5):
         ids = [i for r in range(size) for i in range(*expert_range(r, size, 256))]
         assert ids == list(range(256))
+    for split in ((1, 3), (3, 1), (1, 1000), (1000, 1), (1, 1, 1000)):
+        parts = [expert_range(r, len(split), 16, split) for r in range(len(split))]
+        assert [i for part in parts for i in range(*part)] == list(range(16)) and all(lo < hi for lo, hi in parts)
+    assert expert_range(0, 2, 256, (1, 3)) == (0, 64)
+    with pytest.raises(ValueError):
+        expert_range(0, 2, 256, (1, 2, 3))
 
 
 def _layer(layer_id: int, target: str, resident: bool = False):
@@ -183,7 +189,12 @@ def test_partial_outputs_add_up(tmp_path, monkeypatch, path, size):
     _check_partial_outputs(tmp_path, monkeypatch, path, size)
 
 
-def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None):
+@pytest.mark.parametrize("path", PATHS)
+def test_unequal_shares_add_up(tmp_path, monkeypatch, path):
+    _check_partial_outputs(tmp_path, monkeypatch, path, 2, split=(3, 5))
+
+
+def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None, split=()):
     _ensure_tp1()
     _make_gguf(tmp_path / "m.gguf", num_layers=L, H=H, I=I, E=E, seed=3)
     device = torch.device("cuda") if path.startswith("resident") else None
@@ -203,7 +214,7 @@ def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None):
         assert all((a - b).abs().max() > 0.05 * b.abs().max() for a, b in zip(whole, base)), "the adapters change nothing"
     parts = []
     for r in range(size):
-        owned = expert_range(r, size, E)
+        owned = expert_range(r, size, E, split)
         if path != "prefill_mapped":  # each rank's banks hold its own experts only
             banks = load_gguf_expert_banks(str(tmp_path / "m.gguf"), L, expert_range=owned, device=device)
             others = [e for e in range(E) if not owned[0] <= e < owned[1]]

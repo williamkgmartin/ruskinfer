@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import mmap
 import os
+from collections.abc import Sequence
 
 import torch
 
@@ -18,9 +19,19 @@ _REGISTER_FLAGS = 0x1 | 0x2  # cudaHostRegisterPortable | cudaHostRegisterMapped
 _LINE = 64
 
 
-def expert_range(rank: int, size: int, num_experts: int) -> tuple[int, int]:
-    """The contiguous expert ids ``rank`` owns in every MoE layer; contiguous so a layer's share is one block of each bank."""
-    return rank * num_experts // size, (rank + 1) * num_experts // size
+def expert_range(rank: int, size: int, num_experts: int, split: Sequence[int] = ()) -> tuple[int, int]:
+    """The contiguous expert ids ``rank`` owns in every MoE layer; contiguous so a layer's share is one block of each bank.
+
+    ``split``: the ranks' relative shares, for GPUs of different memory; empty for equal ones."""
+    weights = list(split) or [1] * size
+    if len(weights) != size or min(weights) < 1:
+        raise ValueError(f"--expert-split {weights} must be {size} positive numbers")
+    if size > num_experts:
+        raise ValueError(f"{num_experts} experts cannot be split over {size} GPUs")
+    cuts = [sum(weights[:r]) * num_experts // sum(weights) for r in range(size + 1)]
+    for r in range(1, size):  # every GPU gets at least one expert
+        cuts[r] = min(max(cuts[r], cuts[r - 1] + 1), num_experts - (size - r))
+    return cuts[rank], cuts[rank + 1]
 
 
 def _memop(cuda, name: str):

@@ -125,6 +125,8 @@ class EngineConfig:
     # --expert-parallel-size: every GPU runs the whole model but owns only a share of each MoE layer's experts, whose
     # outputs are summed per layer. tp_info numbers the ranks; nothing else is sharded.
     expert_parallel_size: int = 1
+    # --expert-split: the GPUs' relative shares of the experts; () splits evenly
+    expert_split: tuple[int, ...] = ()
     use_dummy_weight: bool = False
     use_pynccl: bool = True
     # speculative decoding

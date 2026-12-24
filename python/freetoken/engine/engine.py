@@ -573,7 +573,7 @@ class Engine:
             rows = max(config.max_extend_tokens, max_verify, 4096)
             owned = None
             if config.expert_parallel_size > 1:
-                owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts)
+                owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts, config.expert_split)
             load_adapters(self.model, config.model_config, list(config.lora_paths), self.device, rows, config.dtype, expert_range=owned)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
@@ -771,7 +771,7 @@ class Engine:
         if os.getenv("FREETOKEN_PEER_TIMING") == "1":
             self.peer_sum.timer = PhaseTimer()
             logger.info_rank0("FREETOKEN_PEER_TIMING: timing the sums between GPUs; only steps outside CUDA graphs count (--cuda-graph-max-bs 0 for all)")
-        lo, hi = expert_range(rank, size, config.model_config.num_experts)
+        lo, hi = expert_range(rank, size, config.model_config.num_experts, config.expert_split)
         logger.info(f"Expert-parallel GPU {rank + 1}/{size}: experts {lo}-{hi - 1} of every MoE layer on {self.device}")
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
@@ -867,7 +867,7 @@ class Engine:
     def _load_resident_experts(self, config: EngineConfig, layers) -> None:
         owned = None
         if config.expert_parallel_size > 1:
-            owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts)
+            owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts, config.expert_split)
             self._split_experts(layers, owned)
         with _weight_load_context():
             banks = load_expert_banks(
@@ -1042,7 +1042,7 @@ class Engine:
                 ]
         owned = None
         if config.expert_parallel_size > 1:
-            owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts)
+            owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts, config.expert_split)
         # read before the expert load, so a bad profile fails in seconds
         expert_counts = resolve_profile(
             config.moe_cache_split, config.model_path,
@@ -2125,13 +2125,22 @@ def _cpu_moe_executor_viable(model_config) -> bool:
 _HOST_SHARE = 1.0
 
 
+def _expert_share(config) -> float:
+    """The part of every MoE layer's experts that this process owns."""
+    size = getattr(config, "expert_parallel_size", 1)
+    if size == 1:
+        return 1.0
+    lo, hi = expert_range(config.tp_info.rank, size, config.model_config.num_experts, config.expert_split)
+    return (hi - lo) / config.model_config.num_experts
+
+
 def _set_host_share(config: EngineConfig) -> None:
     global _HOST_SHARE
     from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
 
     stage = config.model_config.stage
     if stage is None:
-        _HOST_SHARE = 1.0 / config.expert_parallel_size
+        _HOST_SHARE = _expert_share(config)
         return
     _HOST_SHARE = (stage.end_layer - stage.first_layer) / stage.total_layers
     if config.model_path and is_gguf_path(config.model_path):
@@ -2184,7 +2193,7 @@ def _bank_bytes(config: EngineConfig, method=None, layer_methods=None) -> int | 
                 if stage is None or stage.first_layer <= layer < stage.end_layer
             )
             if total > 0:
-                return total // getattr(config, "expert_parallel_size", 1)  # each process loads its own experts
+                return int(total * _expert_share(config))  # each process loads its own experts
         except Exception:
             pass
     return ftw_bank_bytes(config.model_path) or bank_bytes_estimate(config.model_config, method, layer_methods)

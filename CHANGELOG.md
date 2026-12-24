@@ -9,8 +9,9 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
   - `--expert-parallel-size N` splits every layer's experts over N GPUs, which compute their shares at the same time. Works with speculative decoding.
   - `--pipeline-parallel-size N` splits the layers over N GPUs, and `--pipeline-split` sets the layers per GPU. The GPUs take turns within a step. No speculative decoding yet.
   - A share of the experts that fits stays in VRAM (`--moe-strategy fused` with `--expert-parallel-size`), and the GPUs split the output head too.
+  - GPUs of different sizes: `ruskin-serve` gives each experts or layers in proportion to what it can hold when that keeps every expert in VRAM. `--expert-split` sets the expert shares by hand.
 - `--ple-backend cached`: the n-gram table of Qwen4 is read through the page cache and loaded into it in the background, so the kernel can take the memory back. `ruskin-serve` picks it when at least half the table fits in the RAM that the experts leave.
-- `scripts/bench_multi_gpu.py` compares one GPU, split experts and split layers; `--vram-gb` holds every GPU to a smaller card's memory. `FREETOKEN_STEP_TRACE` records a kernel-level trace of decode or prefill steps.
+- `scripts/bench_multi_gpu.py` compares one GPU, split experts and split layers; `--vram-gb` holds the GPUs to a smaller card's memory, all alike or each to its own (`8,16`). `FREETOKEN_STEP_TRACE` records a kernel-level trace of decode or prefill steps.
 
 ### Changed
 - Turing GPUs (RTX 20 series, T4): prefill of Qwen3.5 and Qwen4 is about 2.6x faster. The linear-attention kernels use tile shapes that do not spill registers there, and sparse attention over short contexts runs as dense fp32 products with a mask. Newer GPUs run the same code as before.

@@ -363,6 +363,14 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--expert-split",
+        type=lambda s: tuple(int(n) for n in s.split(",")),
+        default=ServerArgs.expert_split,
+        metavar="N,N,...",
+        help="Relative share of the experts per GPU for --expert-parallel-size, first GPU first (default: an even split).",
+    )
+
+    parser.add_argument(
         "--pipeline-split",
         type=lambda s: tuple(int(n) for n in s.split(",")),
         default=ServerArgs.pipeline_split,
@@ -1142,6 +1150,8 @@ def parse_args(
         parser.error(f"{' and '.join(parallel)} cannot be combined")
     if kwargs["pipeline_split"] and len(kwargs["pipeline_split"]) != kwargs["pipeline_size"]:
         parser.error("--pipeline-split needs one layer count per --pipeline-parallel-size GPU")
+    if kwargs["expert_split"] and (len(kwargs["expert_split"]) != kwargs["expert_parallel_size"] or min(kwargs["expert_split"]) < 1):
+        parser.error("--expert-split needs one positive number per --expert-parallel-size GPU")
     if parallel and kwargs["tensor_parallel_size"] == 1:
         flag, size = next(iter(parallel.items()))
         if len(kwargs["gpu"]) not in (0, size):

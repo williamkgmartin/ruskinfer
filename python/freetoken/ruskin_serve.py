@@ -14,7 +14,7 @@ import shlex
 import shutil
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -40,6 +40,8 @@ class ServeHardware:
     ram_avail_gb: float
     is_wsl: bool = False
     cpu_threads: int = 0  # 0: unknown
+    # with several GPUs, each one's (free, total) VRAM in rank order; the fields above describe the one with the least free
+    gpu_vram_gb: tuple[tuple[float, float], ...] = ()
 
 
 def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | None] | None:
@@ -243,6 +245,8 @@ class ModelSummary:
     lora_ram_gb: float = 0.0
     # gpt-oss per-expert biases (not supported by --moe-mapped-experts)
     has_expert_bias: bool = False
+    # decoder layers with experts, without the MTP draft's; 0 when unknown
+    num_layers: int = 0
     # sibling mtp.safetensors sidecar discovered next to an inkling2_loop GGUF
     dspark_draft_path: str | None = None
 
@@ -311,6 +315,7 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
         unfused_expert_gb=unfused_b / GiB,
         lora_ram_gb=lora_ram_gb,
         has_expert_bias=has_expert_bias,
+        num_layers=len({name.split(".")[1] for name in idx if "_exps." in name} - {name.split(".")[1] for name in idx if ".nextn." in name}),
         dspark_draft_path=dspark_draft_path,
     )
 
@@ -415,6 +420,18 @@ _QWEN_KV_BYTES_PER_TOKEN = 21 << 10
 _MIN_HYBRID_THREADS = 6
 
 
+def _proportional_counts(weights: list[float], total: int) -> list[int]:
+    """``total`` split in proportion to ``weights``, at least 1 each."""
+    ideal = [w * total / sum(weights) for w in weights]
+    counts = [max(1, int(x)) for x in ideal]
+    while sum(counts) < total:
+        i = max(range(len(counts)), key=lambda i: ideal[i] - counts[i])
+        counts[i] += 1
+    while sum(counts) > total:
+        counts[counts.index(max(counts))] -= 1
+    return counts
+
+
 def plan_serve(
     model_path: str,
     hw: ServeHardware,
@@ -431,7 +448,9 @@ def plan_serve(
     kv_dtype: str = "auto",
     extra_args: list[str] | None = None,
 ) -> ServePlan:
-    """``hw`` describes one GPU; with several (``--pipeline-parallel-size`` / ``--expert-parallel-size`` in ``extra_args``), the smallest."""
+    """``hw`` describes one GPU; with several (``--pipeline-parallel-size`` / ``--expert-parallel-size`` in ``extra_args``), the smallest,
+    and ``hw.gpu_vram_gb`` all of them: when they differ, each gets experts or layers in proportion to what it can hold, if
+    that keeps every expert in VRAM."""
     stages, sharers = _parallel_sizes(extra_args or ())
     if sharers > 1 and _PRESET_ALIASES.get(preset, preset) != "standard":
         raise SystemExit("ruskin-serve: --expert-parallel-size needs --preset standard (the others route by one GPU's cache)")
@@ -470,6 +489,15 @@ def plan_serve(
         else vram_avail * memory_ratio
     )
 
+    gpus = max(stages, sharers)
+    usable_per_gpu = [usable_vram] * gpus
+    fixed_split = _extract_flag_arg(extra_args or (), "--pipeline-split" if stages > 1 else "--expert-split")
+    uneven = False
+    if gpus > 1 and len(hw.gpu_vram_gb) == gpus and fixed_split is None and (sharers > 1 or ms.num_layers >= stages):
+        usable = [min(free, total * memory_ratio) for free, total in hw.gpu_vram_gb]
+        if max(usable) > 1.1 * min(usable):
+            usable_per_gpu, uneven = usable, True
+
     # 2. Speculative decoding (native blk.40 MTP on Qwen4, DSpark mtp.safetensors on Inkling 2 Mini)
     explicit_spec_algo = _extract_flag_arg(extra_args or (), "--speculative-algorithm", "--spec-algo")
     explicit_draft_path = _extract_flag_arg(extra_args or (), "--speculative-draft-model-path", "--spec-draft-model")
@@ -493,11 +521,13 @@ def plan_serve(
         elif auto_dspark_cand and (fits_resident_with_dspark or mtp is True):
             use_dspark = True
 
+    share_kv_gb = min(kv_floor_gb, max(0.4, resolved_max_seq_len * _QWEN_KV_BYTES_PER_TOKEN / GiB))
+
     def expert_split_fits(mtp_gb: float) -> bool:
         """--expert-parallel-size: each GPU's share of the experts next to its copy of the dense weights. Their KV cache for
         the whole context replaces the floor, which would keep a share out of a 16 GB card that holds it with room to spare."""
-        kv_gb = min(kv_floor_gb, max(0.4, resolved_max_seq_len * _QWEN_KV_BYTES_PER_TOKEN / GiB))
-        return ms.dense_gb + ms.expert_gb / sharers + kv_gb + 1.5 + mtp_gb + 0.3 * len(lora_paths) <= usable_vram
+        other_gb = ms.dense_gb + share_kv_gb + 1.5 + mtp_gb + 0.3 * len(lora_paths)
+        return ms.expert_gb <= sum(max(0.0, gb - other_gb) for gb in usable_per_gpu)
 
     if sharers > 1 and use_mtp and mtp is None and expert_split_fits(0.0) and not expert_split_fits(0.6):
         use_mtp = False  # experts that never leave the GPU are worth more than drafts
@@ -505,11 +535,27 @@ def plan_serve(
     # a pipeline splits the layers and their KV over the GPUs; the runtime overhead repeats on each
     fits_resident = (ms.expert_gb > 0) and (
         expert_split_fits(0.6 if use_mtp else 0.0) if sharers > 1
-        else ((ms.dense_gb + ms.expert_gb + kv_floor_gb) / stages + extra_gb) <= usable_vram
+        else ms.dense_gb + ms.expert_gb + kv_floor_gb <= sum(max(0.0, gb - extra_gb) for gb in usable_per_gpu)
     )
+    if uneven and not fits_resident:
+        # Shares by memory cache more experts, but every layer waits for the GPU with the most work: on T4s held to 8 and
+        # 16 GB they were no faster than even shares. They pay only when no expert has to be fetched any more.
+        usable_per_gpu, uneven = [usable_vram] * gpus, False
     # the share of all experts that the GPUs' caches hold together (an underestimate: the reserves are generous)
-    gpus = max(stages, sharers)
-    cached_share = gpus * max(0.0, usable_vram - (ms.dense_gb + kv_floor_gb) / stages - extra_gb) / ms.expert_gb if ms.expert_gb > 0 else 0.0
+    if stages > 1:
+        room = [max(0.0, gb - extra_gb) for gb in usable_per_gpu]
+        cached_gb = max(0.0, sum(room) - ms.dense_gb - kv_floor_gb)
+    else:
+        room = [max(0.0, gb - ms.dense_gb - share_kv_gb - extra_gb) for gb in usable_per_gpu]
+        cached_gb = sum(max(0.0, gb - (kv_floor_gb - share_kv_gb)) for gb in room)
+    cached_share = cached_gb / ms.expert_gb if ms.expert_gb > 0 else 0.0
+    split_args: list[str] = []
+    if uneven and sum(room) > 0:
+        if stages > 1:
+            counts = _proportional_counts(room, ms.num_layers)
+            split_args = ["--pipeline-split", ",".join(map(str, counts))]
+        else:
+            split_args = ["--expert-split", ",".join(map(str, _proportional_counts(room, 100)))]
     mtp_steps = 2 if (preset == "turbo" or fits_resident) else 1
 
     # Native-Linux pin ceiling (matches engine._pin_budget_bytes / host_banks.host_pin_ceiling_bytes): total RAM (cgroup-
@@ -606,6 +652,7 @@ def plan_serve(
             if vram_avail >= 7.0:
                 args += ["--moe-prefill-hit-d2d"]
 
+    args += split_args
     if use_mtp:
         args += ["--speculative-algorithm", "mtp", "--speculative-num-steps", str(mtp_steps)]
     elif use_dspark:
@@ -673,7 +720,7 @@ def plan_serve(
         f"Model    : arch={ms.arch} | total={ms.total_gb:.1f} GiB (experts={ms.expert_gb:.1f}, "
         f"dense={ms.dense_gb:.1f}" + (f", PLE={ms.ple_gb:.1f}" if ms.ple_gb else "") + ")\n"
         f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | ctx={resolved_max_seq_len} | kv={resolved_kv} | "
-        f"{spec_label}{lora_note}\n"
+        f"{spec_label}{lora_note}{f' | split={split_args[1]}' if split_args else ''}\n"
         f"Endpoint : http://{host}:{port}/v1"
     )
     if mapped:
@@ -746,7 +793,8 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
     gpus = max(_parallel_sizes(extra))
     if cuda_ok and gpus > 1:
         # plan for the GPU with the least free memory: an even share has to fit there
-        hw = min((detect_serve_hardware(device=i) for i in _parallel_devices(_extract_gpu_arg(extra), gpus)), key=lambda h: h.vram_free_gb)
+        found = [detect_serve_hardware(device=i) for i in _parallel_devices(_extract_gpu_arg(extra), gpus)]
+        hw = replace(min(found, key=lambda h: h.vram_free_gb), gpu_vram_gb=tuple((h.vram_free_gb, h.vram_total_gb) for h in found))
     else:
         hw = detect_serve_hardware(device=_resolve_cuda_device_index(_extract_gpu_arg(extra)) if cuda_ok else 0)
     ms = inspect_model_for_serve(model_path, ns.lora)

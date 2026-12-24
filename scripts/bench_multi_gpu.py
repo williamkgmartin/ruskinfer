@@ -4,6 +4,7 @@
     python scripts/bench_multi_gpu.py MODEL.gguf                  # every configuration
     python scripts/bench_multi_gpu.py MODEL.gguf --only one,ep    # a subset
     python scripts/bench_multi_gpu.py MODEL.gguf --vram-gb 8      # give each GPU the budget of an 8 GB card
+    python scripts/bench_multi_gpu.py MODEL.gguf --vram-gb 8,16   # GPU 0 gets 8 GB, GPU 1 gets 16 GB or all it has
     python scripts/bench_multi_gpu.py MODEL.gguf -- --lora a.gguf # pass more ruskin-serve flags to every configuration
 
 Each configuration is served by ruskin-serve and gets the same prompts: one unmeasured warm-up, then REPEATS measured
@@ -112,12 +113,14 @@ sys.stdin.read()
 
 
 class Ballast:
-    """Turns every GPU into one of ``cap_mib`` by occupying the rest; exceeding it is a real out-of-memory error."""
+    """Turns GPU i into one of ``caps_mib[i]`` by occupying the rest; exceeding it is a real out-of-memory error.
 
-    def __init__(self, cap_mib: int):
+    It shows what fits and what gets offloaded, not the speed of a real card of that size."""
+
+    def __init__(self, caps_mib: list[int]):
         self.procs = [
-            subprocess.Popen([sys.executable, "-c", BALLAST, str(i), str(cap_mib)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            for i in range(len(gpu_memory()))
+            subprocess.Popen([sys.executable, "-c", BALLAST, str(i), str(cap)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            for i, cap in enumerate(caps_mib)
         ]
         self.held = [int(p.stdout.readline()) for p in self.procs]
 
@@ -211,7 +214,7 @@ def main() -> None:
     ap.add_argument("model")
     ap.add_argument("--gpus", type=int, default=2, help="GPUs for the split configurations")
     ap.add_argument("--only", default="", help="comma-separated configurations: " + ", ".join(configs(2)))
-    ap.add_argument("--vram-gb", type=float, default=None, help="hard limit per GPU, to stand in for a smaller card: a helper process occupies the rest")
+    ap.add_argument("--vram-gb", type=lambda s: [float(x) for x in s.split(",")], default=None, help="hard limit per GPU, one value for all or one each (8,16), to stand in for smaller cards: a helper process occupies the rest. A limit above the card's memory leaves it whole")
     ap.add_argument("--prompt-words", type=lambda s: [int(x) for x in s.split(",")], default=[40, 900])
     ap.add_argument("--tokens", type=int, default=128)
     ap.add_argument("--repeats", type=int, default=3)
@@ -237,9 +240,14 @@ def main() -> None:
     held = [0] * len(gpu_memory())
     ballast = None
     if ns.vram_gb:
-        ballast = Ballast(round(ns.vram_gb * 1024))
+        total = gpu_memory("total")
+        caps = ns.vram_gb * len(total) if len(ns.vram_gb) == 1 else ns.vram_gb
+        if len(caps) != len(total):
+            ap.error(f"--vram-gb has {len(caps)} values for {len(total)} GPUs")
+        ballast = Ballast([round(gb * 1024) for gb in caps])
         held = ballast.held
-        print(f"every GPU limited to {ns.vram_gb:g} GB: {'/'.join(map(str, held))} of {'/'.join(map(str, gpu_memory('total')))} MiB occupied")
+        usable = "/".join(str(t - h) for t, h in zip(total, held))
+        print(f"GPUs limited to {'/'.join(f'{gb:g}' for gb in caps)} GB: {usable} of {'/'.join(map(str, total))} MiB usable")
     results: dict = {}
     for name in names:
         label, flags, env = known[name]

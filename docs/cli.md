@@ -50,6 +50,7 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--gpu` | GPU 0 | GPU to run on: a UUID from `nvidia-smi -L` or an `nvidia-smi` index; see [below](#choosing-a-gpu) |
 | `--expert-parallel-size`, `--ep-size` | 1 | Split every layer's experts over this many GPUs; see [below](#several-gpus) |
 | `--pipeline-parallel-size`, `--pp-size` | 1 | Split the model's layers over this many GPUs; see [below](#several-gpus) |
+| `--expert-split` | even | Relative share of the experts per GPU as `N,N,...`, first GPU first |
 | `--pipeline-split` | even | Layers per GPU as `N,N,...`, first GPU first |
 | `--max-running-requests` | 4 | Max concurrently running requests |
 | `--max-output-tokens` | 32768 | Default output budget for requests that omit one |
@@ -87,6 +88,7 @@ ruskin-serve <model.gguf> --expert-parallel-size 2 --gpu 0,2    # pick the GPUs
 - The GPUs compute their shares at the same time and add the results once per MoE layer, through host RAM. No NVLink, NCCL or peer-to-peer support is needed.
 - Each GPU also holds its own copy of the dense weights and the KV cache, so the VRAM left for experts is what gets pooled.
 - When its share fits, each GPU keeps it in VRAM (`--moe-strategy fused`). Otherwise the GPUs cache what they can and fetch the rest from RAM (`offload`); `hybrid` lets the CPU compute some of the misses, which pays only with many CPU cores per GPU and few cached experts. `ruskin-serve` chooses.
+- GPUs of different sizes get even shares, unless shares in proportion to their memory keep every expert in VRAM. Set your own with `--expert-split 1,3`.
 - The GPUs also split the output head, unless it has an adapter.
 - Each process loads only its own experts into RAM, and the CPU cores are divided between them.
 - Works with speculative decoding. A routed-expert adapter is loaded only on the GPU that owns the expert; other adapters are copied to every GPU. Needs `--preset standard`: the other presets route by one GPU's cache.
@@ -104,7 +106,7 @@ ruskin-serve <model.gguf> --pipeline-parallel-size 2 --pipeline-split 24,16    #
 - With one request at a time it is about as fast as splitting the experts. Compare both on your machine with `scripts/bench_multi_gpu.py`.
 - Activations cross between GPUs through host RAM, so no NVLink, NCCL or peer-to-peer support is needed.
 - Speculative decoding is not supported yet; `ruskin-serve` turns it off.
-- KV capacity and the request limit are the smallest any stage can hold. With unequal cards, give the smaller one fewer layers with `--pipeline-split`.
+- KV capacity and the request limit are the smallest any stage can hold. `ruskin-serve` gives cards of different sizes layers in proportion to their memory when that keeps every expert in VRAM; set your own with `--pipeline-split`.
 
 ### KV cache & memory
 
