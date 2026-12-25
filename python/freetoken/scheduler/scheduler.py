@@ -830,7 +830,15 @@ class Scheduler(SchedulerIOMixin):
         3. Reset transient offload buffers and release PyTorch's caching allocator reserve.
         4. Lower ``prefill_budget`` on prefill OOM and schedule an automatic MoE cache shrink
            at the next idle safe point so subsequent requests have more VRAM headroom.
+
+        With pipeline or expert parallelism only this process knows of the OOM: the others are still inside the step and
+        would take the next step's data for this one's. Raise instead, so that the server stops as a whole.
         """
+        if self.config.lockstep:
+            raise RuntimeError(
+                f"GPU process {self.config.tp_info.rank} ran out of VRAM ({exc}) and the other GPU processes cannot continue "
+                "without it; lower --max-prefill-length or --memory-ratio"
+            ) from exc
         logger.error(f"CUDA OOM during forward ({exc}); failing batch and recovering")
         if last_data is not None:
             try:

@@ -20,6 +20,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ### Fixed
 - Sparse attention of Qwen4 failed on Turing GPUs with more shared memory requested than they have.
+- With `--expert-parallel-size` or `--pipeline-parallel-size`, a GPU that runs out of memory stops the server with an error. Recovering alone would leave the GPUs out of step.
 - In a container, `ruskin-serve` counted reclaimable page cache as used memory and planned for too little RAM.
 
 ## [0.2.0] - 2026-12-23

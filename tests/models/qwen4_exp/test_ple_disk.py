@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import threading
 from types import SimpleNamespace
 
@@ -476,3 +477,25 @@ def test_wait_sync_large_graph(tmp_path, rows_per_req):
         [sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_exit_does_not_wait_for_the_page_cache_fill(tmp_path):
+    """A process that ends during the background fill (a failed start) must not read the rest of the table first."""
+    (tmp_path / "table.bin").write_bytes(bytes(1 << 20))
+    script = f"""
+import os, time
+from types import SimpleNamespace
+from freetoken.models.qwen4_exp import ple_disk
+read, seen = os.preadv, []
+def slow(*args):
+    seen.append(1); time.sleep(0.2); return read(*args)
+os.preadv = slow
+source = SimpleNamespace(rows_per_extent=1024, row_stride=1024, row_bytes=1024, extent_file=[0], extent_base=[0], paths=[{str(tmp_path / "table.bin")!r}])
+ple_disk.warm_page_cache(source, workers=2, chunk=1024)
+while not seen: time.sleep(0.01)
+print("exit", time.time(), flush=True)
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[3] / "python"))
+    out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True, timeout=90)
+    ended = time.time()
+    assert ended - float(out.stdout.split("exit ")[1].split()[0]) < 20  # the whole fill takes 100 s

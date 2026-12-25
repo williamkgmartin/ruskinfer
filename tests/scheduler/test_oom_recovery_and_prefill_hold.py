@@ -128,6 +128,7 @@ def _make_oom_scheduler():
     sched.config = SimpleNamespace(
         page_size=page_size,
         tp_info=SimpleNamespace(size=1, rank=0),
+        lockstep=False,
     )
     moe = SimpleNamespace(cache_size=1000, num_experts=256, reset=lambda: None)
     sched.engine = SimpleNamespace(
@@ -239,6 +240,34 @@ def test_oom_after_complete_one_frees_only_allocated_pages():
     assert len(sched.cache_manager.free_slots) == 64  # was 65 before the fix
     assert len(set(sched.cache_manager.free_slots.tolist())) == 64
     sched.cache_manager.check_integrity()
+
+
+@pytest.mark.parametrize("where", ["prepare", "forward"])
+def test_oom_on_one_of_several_gpu_processes_stops_the_server(where):
+    """The other processes are inside the same step: one that dropped it alone would read their next exchange as this one's."""
+    sched, sent, _ = _make_oom_scheduler()
+    sched.config.tp_info, sched.config.lockstep = SimpleNamespace(size=2, rank=1), True
+    sched.tp_cpu_group = SimpleNamespace(broadcast=lambda t, root: SimpleNamespace(wait=lambda: None))
+    sched.prefill_manager.add_one_req(
+        UserMsg(uid=45, input_ids=torch.arange(1, 21, dtype=torch.int32), sampling_params=SamplingParams(max_tokens=8))
+    )
+    sched.receive_msg = lambda blocking=False, timeout_ms=None: []
+    sched._restore_linear_states = lambda batch: None
+    sched._process_last_data = lambda data: None
+    sched._report_prompt_admissions = lambda batch: None
+
+    def oom(_):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 128.00 MiB")
+
+    def prepare(batch):
+        sched.cache_manager.allocate_paged(batch.reqs)
+        return ForwardInput(batch=batch, sample_args=None, input_tuple=None, write_tuple=None)
+
+    sched._prepare_batch = oom if where == "prepare" else prepare
+    sched._forward = oom
+    with pytest.raises(RuntimeError, match="GPU process 1 ran out of VRAM"):
+        sched.normal_loop()
+    assert not sent and sched.prefill_budget == 4096
 
 
 def test_prefill_hold_batches_by_reqs_tokens_and_timeout():

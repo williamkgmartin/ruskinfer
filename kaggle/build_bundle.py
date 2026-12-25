@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Pack this checkout for a Kaggle GPU T4 x2 session: ruskinfer-multigpu.zip (upload as a private dataset) and the notebook.
 
-The branch changes Python files only, so the released wheel supplies the compiled extensions and the zip replaces its Python files.
+The released wheel supplies the compiled extensions and the zip replaces its Python files. The one extension this branch changes,
+_row_store, is compiled in the session (build_row_store.py).
 """
 import json, subprocess, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-files = subprocess.run(["git", "ls-files", "python/freetoken/*.py", "scripts/bench_multi_gpu.py"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
-files = sorted({*files, "scripts/bench_multi_gpu.py"})
+files = subprocess.run(["git", "ls-files", "python/freetoken/*.py"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+files = sorted({*files, "scripts/bench_multi_gpu.py", "kaggle/build_row_store.py", "python/freetoken/kernel/csrc/row_store/row_store_ext.cpp"})
 with zipfile.ZipFile(HERE / "ruskinfer-multigpu.zip", "w", zipfile.ZIP_DEFLATED) as z:
     for f in files:
         z.write(ROOT / f, f)
@@ -20,7 +21,7 @@ CELLS = [
 2. Add Input: the private dataset holding `ruskinfer-multigpu.zip`.
 3. Run all. Results land in `/kaggle/working/*.json` with the server logs next to them."""),
     ("code", """!nvidia-smi; nvidia-smi topo -m; nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max --format=csv; free -g; nproc; df -h /kaggle/working /kaggle/temp /tmp /dev/shm 2>/dev/null; uname -r"""),
-    ("code", """# A clean environment; the wheel brings the compiled parts, the zip this branch's Python files
+    ("code", """# A clean environment; the wheel brings the compiled parts, the zip this branch's Python files and _row_store source
 import re, subprocess, os, glob
 smi = subprocess.run("nvidia-smi", capture_output=True, text=True).stdout
 cuda = int(re.search(r"CUDA Version: (\\d+)", smi).group(1))
@@ -37,6 +38,7 @@ else:  # Kaggle unpacks uploaded zips
     src = os.path.dirname(os.path.dirname(glob.glob("/kaggle/input/**/scripts/bench_multi_gpu.py", recursive=True)[0]))
     !cp -r {src} $W/src
 !cp -r $W/src/python/freetoken/. $($W/venv/bin/python -c "import importlib.util as u; print(u.find_spec('freetoken').submodule_search_locations[0])")/
+!$W/venv/bin/python $W/src/kaggle/build_row_store.py
 !$W/venv/bin/python -m freetoken.ruskin_serve --version; $W/venv/bin/ruskinfer cache fetch; $W/venv/bin/ruskinfer doctor"""),
     ("code", """# About 32 GB; stops early if the disk cannot hold it
 import shutil

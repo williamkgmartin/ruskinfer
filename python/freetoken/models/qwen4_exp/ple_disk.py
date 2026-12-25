@@ -140,11 +140,20 @@ def warm_page_cache(source: PleRowSource, workers: int = 4, chunk: int = 1 << 20
         finally:
             os.close(fd)
 
+    # daemon threads, not an executor: the interpreter waits for an executor's queue before it exits
+    todo = iter(spans)
+
+    def drain() -> None:
+        for span in todo:
+            read(span)
+
     def run() -> None:
         start = time.perf_counter()
-        with ThreadPoolExecutor(workers, thread_name_prefix="ple-warm") as pool:
-            for _ in pool.map(read, spans):
-                pass
+        readers = [threading.Thread(target=drain, name=f"ple-warm-{i}", daemon=True) for i in range(workers)]
+        for t in readers:
+            t.start()
+        for t in readers:
+            t.join()
         logger.info(f"PLE table: {sum(n for *_, n in spans) / 2**30:.1f} GiB in the page cache after {time.perf_counter() - start:.0f} s")
 
     thread = threading.Thread(target=run, name="ple-warm", daemon=True)

@@ -34,7 +34,6 @@ from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_c
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
 from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
-from freetoken.utils.torch_utils import is_cuda_oom
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
@@ -50,8 +49,16 @@ from freetoken.kvcache.linear_state_pool import (
 
 logger = init_logger(__name__)
 
+def _wants_graphs(config: EngineConfig) -> bool:
+    # Match GraphRunner's explicit-size precedence, including an empty list.
+    if config.cuda_graph_bs is not None:
+        return bool(config.cuda_graph_bs)
+    return config.cuda_graph_max_bs is None or config.cuda_graph_max_bs > 0
+
+
 def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu_group) -> None:
-    safe = torch.tensor([executor.graph_capture_safe(dtype)], dtype=torch.int32)
+    """Collective over the ranks: one with no CPU executor, or no graphs to capture, passes ``executor=None``."""
+    safe = torch.tensor([executor is None or executor.graph_capture_safe(dtype)], dtype=torch.int32)
     if config.tp_info.size > 1:
         torch.distributed.all_reduce(safe, op=torch.distributed.ReduceOp.MIN, group=tp_cpu_group)
     if not safe.item():
@@ -1225,6 +1232,8 @@ class Engine:
         assert len(layers) == config.model_config.num_moe_layers
         if cache.decode_target in ("cpu", "hybrid"):
             self._init_cpu_moe_executor(config, cache, layers)
+        # on every rank: the pin budget may leave CPU layers on some of them only
+        _disable_unsafe_cpu_moe_graphs(config, self.cpu_moe_executor if _wants_graphs(config) else None, self.dtype, self.tp_cpu_group)
         if decode_target == "hybrid":
             self._resolve_hybrid_fetch(config, cache)
         if locked_fetch:
@@ -1369,11 +1378,6 @@ class Engine:
         # round a batch up to the largest captured size; cover both.
         max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
         max_tokens *= config.decode_rows_per_req
-        # Match GraphRunner's explicit-size precedence, including an empty list.
-        if config.cuda_graph_bs is not None:
-            graph_enabled = bool(config.cuda_graph_bs)
-        else:
-            graph_enabled = config.cuda_graph_max_bs is None or config.cuda_graph_max_bs > 0
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
         executor = CpuMoeExecutor(
@@ -1385,15 +1389,13 @@ class Engine:
             max_tokens=max_tokens,
             device=self.device,
             activation_dtype=self.dtype,
-            graph_enabled=graph_enabled,
+            graph_enabled=_wants_graphs(config),
             swiglu_alpha=float(sample.alpha),
             swiglu_limit=sample.limit,
             layer_formats=layer_formats,
         )
         cache.set_cpu_executor(executor)
         self.cpu_moe_executor = executor
-        if graph_enabled:
-            _disable_unsafe_cpu_moe_graphs(config, executor, self.dtype, self.tp_cpu_group)
 
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
@@ -1712,24 +1714,16 @@ class Engine:
         link = self.stage_link
         # decode batches are padded to each stage's own graph sizes, so only the real rows cross
         rows = batch.input_ids.shape[0] if batch.is_prefill else batch.size
-        try:
-            if not link.is_first:
-                hidden = link.recv_hidden(rows)
-                padded = batch.input_ids.shape[0]
-                if padded > rows:
-                    hidden = torch.cat([hidden, hidden.new_zeros(padded - rows, link.width)])
-                batch.stage_input = hidden
-            out = self.forward_logits(batch)
-            if link.is_last:
-                return link.share_tokens(self.sampler.sample(out[: batch.size], args), batch.size)
-            link.send_hidden(out[:rows])
-        except Exception as exc:
-            if is_cuda_oom(exc):
-                # recovering here would leave the other stages waiting for this step; exit so the server restarts whole
-                raise RuntimeError(
-                    f"pipeline stage {link.rank} exhausted its VRAM; lower --max-prefill-length or --memory-ratio"
-                ) from None
-            raise
+        if not link.is_first:
+            hidden = link.recv_hidden(rows)
+            padded = batch.input_ids.shape[0]
+            if padded > rows:
+                hidden = torch.cat([hidden, hidden.new_zeros(padded - rows, link.width)])
+            batch.stage_input = hidden
+        out = self.forward_logits(batch)
+        if link.is_last:
+            return link.share_tokens(self.sampler.sample(out[: batch.size], args), batch.size)
+        link.send_hidden(out[:rows])
         return link.share_tokens(None, batch.size)
 
     @torch.inference_mode()
@@ -1795,6 +1789,8 @@ class Engine:
                 with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, False):
                     self.model.forward()
         except Exception as exc:  # noqa: BLE001 — warmup is best-effort; never fail server startup
+            if self.config.expert_parallel_size > 1:
+                raise  # the other GPU processes are inside this forward's exchange and would mix it up with the next one
             logger.warning_rank0(f"Prefill warmup skipped due to error: {exc!r}")
         finally:
             dummy_row.fill_(dummy_slot)

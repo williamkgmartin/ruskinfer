@@ -89,7 +89,7 @@ ruskin-serve <model.gguf> --expert-parallel-size 2 --gpu 0,2    # pick the GPUs
 - Each GPU also holds its own copy of the dense weights and the KV cache, so the VRAM left for experts is what gets pooled.
 - When its share fits, each GPU keeps it in VRAM (`--moe-strategy fused`). Otherwise the GPUs cache what they can and fetch the rest from RAM (`offload`); `hybrid` lets the CPU compute some of the misses, which pays only with many CPU cores per GPU and few cached experts. `ruskin-serve` chooses.
 - GPUs of different sizes get even shares, unless shares in proportion to their memory keep every expert in VRAM. Set your own with `--expert-split 1,3`.
-- The GPUs also split the output head, unless it has an adapter.
+- The GPUs also split the output head, unless you load a LoRA adapter (`--lora`).
 - Each process loads only its own experts into RAM, and the CPU cores are divided between them.
 - Works with speculative decoding. A routed-expert adapter is loaded only on the GPU that owns the expert; other adapters are copied to every GPU. Needs `--preset standard`: the other presets route by one GPU's cache.
 - To see where the exchange spends its time, set `FREETOKEN_PEER_TIMING=1` and pass `--cuda-graph-max-bs 0`: the decode log then shows the mean time per sum spent sending, waiting for the other GPU and receiving. Decoding is slower without CUDA graphs, so do not read throughput from such a run.

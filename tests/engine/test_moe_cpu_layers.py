@@ -61,13 +61,15 @@ def test_resolve_backend_dispatch():
     assert resolve(_cfg("fused", "8"), L) == frozenset()
 
 
-@pytest.mark.parametrize("local_safe,remote_safe", [(True, True), (False, True), (True, False)])
+# None: this rank has no CPU layers, and still takes part in the reduction
+@pytest.mark.parametrize("local_safe,remote_safe", [(True, True), (False, True), (True, False), (None, True), (None, False)])
 def test_cpu_moe_graph_fallback_agrees_across_tp_ranks(monkeypatch, local_safe, remote_safe):
     import torch
     from freetoken.engine.engine import _disable_unsafe_cpu_moe_graphs
 
     config = SimpleNamespace(tp_info=SimpleNamespace(size=2), cuda_graph_bs=[1, 4], cuda_graph_max_bs=4)
-    executor = SimpleNamespace(graph_capture_safe=lambda dtype: local_safe)
+    executor = None if local_safe is None else SimpleNamespace(graph_capture_safe=lambda dtype: local_safe)
+    local_safe = local_safe is not False
     group = object()
     calls = []
 
