@@ -1,7 +1,11 @@
 """benchmarks/score_forced.py: the file format it shares with llama-perplexity."""
 
 import importlib.util
+import os
+import pickle
 import struct
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -32,3 +36,22 @@ def test_tokens_are_read_by_chunk(tmp_path):
     path.write_bytes(b"_logits_" + struct.pack("<Iii", 4, 10, 2) + np.arange(8, dtype="<i4").tobytes() + b"rows")
     n_vocab, tokens = score_forced.read_tokens(str(path))
     assert n_vocab == 10 and tokens.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+
+def test_the_presets_environment_is_set_before_the_engine_reads_it():
+    from freetoken.distributed import DistributedInfo
+    from freetoken.server.args import ServerArgs
+
+    config = pickle.dumps(ServerArgs(model_path="m", tp_info=DistributedInfo(0, 1), dtype=torch.bfloat16))
+    code = f"""
+import sys
+sys.path.insert(0, {str(Path(score_forced.__file__).parent)!r})
+import score_forced
+config = score_forced._apply({{"FREETOKEN_MOE_CACHE_BIAS": "0.30"}}, {config!r})
+from freetoken.layers import moe
+assert config.model_path == "m"
+print("bias", moe._MOE_CACHE_BIAS)
+"""
+    env = {k: v for k, v in os.environ.items() if k != "FREETOKEN_MOE_CACHE_BIAS"}
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
+    assert run.stdout.splitlines()[-1:] == ["bias 0.3"], run.stderr

@@ -20,7 +20,9 @@ import argparse
 import dataclasses
 import multiprocessing
 import os
+import pickle
 import struct
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 
@@ -54,7 +56,7 @@ def pack_row(logits, n_vocab: int):
 
 
 def _plan(model: str, preset: str, mtp: bool, max_seq_len: int | None, extra: list[str]):
-    """What ``ruskin-serve`` would run: its summary, environment and parsed server config."""
+    """What ``ruskin-serve`` would run: its summary, environment and pickled server config."""
     from freetoken.ruskin_serve import detect_serve_hardware, inspect_model_for_serve, plan_serve
 
     from freetoken.server.args import parse_args
@@ -62,7 +64,17 @@ def _plan(model: str, preset: str, mtp: bool, max_seq_len: int | None, extra: li
     plan = plan_serve(model, detect_serve_hardware(), inspect_model_for_serve(model), preset=preset, mtp=mtp,
                       max_seq_len=max_seq_len, extra_args=extra)
     os.environ.update({k: v for k, v in plan.env.items() if k not in os.environ})
-    return plan.summary, plan.env, parse_args(plan.args)[0]
+    return plan.summary, plan.env, pickle.dumps(parse_args(plan.args)[0])
+
+
+def _apply(env: dict[str, str], config: bytes):
+    """Set the plan's environment, then unpickle its config. In that order: unpickling imports the engine's modules, which
+    read their settings (``fast``'s expert bias among them) at import."""
+    if "freetoken" in sys.modules:
+        raise RuntimeError("freetoken was imported before the plan's environment was set")
+    for k, v in env.items():
+        os.environ.setdefault(k, v)
+    return pickle.loads(config)
 
 
 def main() -> None:
@@ -84,12 +96,11 @@ def main() -> None:
     # in a child: probing the GPU initializes CUDA, and the engine wants a process where it is not
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
         summary, env, config = pool.submit(_plan, ns.model, ns.preset, ns.mtp, ns.max_seq_len, extra).result()
+    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")  # as ruskin-serve sets it
+    config = _apply(env, config)
     print(summary, flush=True)
     if ns.mtp and config.speculative_algorithm is None:
         raise SystemExit("--mtp: this model or GPU gets no speculative decoding")
-    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")  # as ruskin-serve sets it
-    for k, v in env.items():  # before the engine modules read them at import
-        os.environ.setdefault(k, v)
 
     import torch
     from freetoken.core import SamplingParams
@@ -103,6 +114,7 @@ def main() -> None:
             Scheduler.__init__(self, config)
             self.pending_requests, self.status_map, self.counter, self._mm_processor = [], {}, 0, None
             self.targets, self.rows, self.step, self.api_logprobs = [], [], 0, []
+            self.on_row = None
             forward, sample = self.engine.forward_batch, self.engine.sampler.sample
             self._batch = None
 
@@ -117,7 +129,7 @@ def main() -> None:
                     raise RuntimeError("one request at a time")
                 if self.step == len(self.targets):  # overlap scheduling launches one step past the end
                     return sample(logits, args)
-                self.rows.append(pack_row(logits[0], self.n_vocab))
+                self.on_row(pack_row(logits[0], self.n_vocab))
                 self.step += 1
                 return torch.tensor([self.targets[self.step - 1]], device=logits.device)
 
@@ -129,7 +141,8 @@ def main() -> None:
                 emitted = 0
                 while emitted < min(k, len(want) - 1) and int(drafts[0, emitted]) == want[emitted]:
                     emitted += 1
-                self.rows += [pack_row(logits[j], self.n_vocab) for j in range(emitted + 1)]
+                for j in range(emitted + 1):
+                    self.on_row(pack_row(logits[j], self.n_vocab))
                 self.step += emitted + 1
                 self.accepted, self.drafted = self.accepted + emitted, self.drafted + k
                 out = torch.tensor([want + [0] * (k + 1 - len(want))], device=logits.device)
@@ -144,12 +157,23 @@ def main() -> None:
                 self.api_logprobs += getattr(msg, "logprobs", None) or []
             super().offline_send_result(reply)
 
-        def score(self, tokens: list[int], first: int):
+        def score(self, tokens: list[int], first: int, write):
+            """Pass each row to ``write`` as it is scored; keep them (0.5 MB each) only for ``--check``."""
+            count = 0
+
+            def on_row(row):
+                nonlocal count
+                write(row, self.targets[count])
+                count += 1
+                if ns.check:
+                    self.rows.append(row)
+
+            self.on_row = on_row
             self.targets, self.rows, self.step, self.api_logprobs = tokens[first + 1 :], [], 0, []
             self.generate([tokens[: first + 1]], SamplingParams(
                 max_tokens=len(self.targets), ignore_eos=True, logprobs=5 if ns.check else None))
-            if len(self.rows) != len(self.targets):
-                raise RuntimeError(f"scored {len(self.rows)} of {len(self.targets)} positions")
+            if count != len(self.targets):
+                raise RuntimeError(f"scored {count} of {len(self.targets)} positions")
             return self.rows
 
     n_vocab, tokens = read_tokens(ns.tokens)
@@ -160,6 +184,9 @@ def main() -> None:
     config = dataclasses.replace(config, offline_mode=True)
     if config.max_seq_len_override is not None and config.max_seq_len_override < n_ctx:
         raise SystemExit(f"--max-seq-len must be at least {n_ctx}")
+    from freetoken.layers import moe
+
+    print(f"expert cache bias {moe._MOE_CACHE_BIAS}", flush=True)
     with torch.inference_mode():
         llm = ForcedLLM(config)
         llm.n_vocab = n_vocab
@@ -168,18 +195,22 @@ def main() -> None:
         with open(ns.out, "wb") as f:
             f.write(MAGIC + struct.pack("<Iii", n_ctx, n_vocab, n_chunk))
             tokens.astype("<i4").tofile(f)
+
+            def write(row, target):
+                nonlocal nll
+                head, steps = row
+                f.write(head.astype("<f4").tobytes() + steps.tobytes() + b"\0\0" * pad)
+                nll -= float(head[0]) * int(steps[target]) + float(head[1])
+
             for c, chunk in enumerate(tokens.tolist()):
-                rows = llm.score(chunk, first)
-                for (head, steps), target in zip(rows, chunk[first + 1 :], strict=True):
-                    f.write(head.astype("<f4").tobytes() + steps.tobytes() + b"\0\0" * pad)
-                    nll -= float(head[0]) * int(steps[target]) + float(head[1])
+                rows = llm.score(chunk, first, write)
                 if ns.check:
                     for (head, steps), (token, lp, top) in zip(rows, llm.api_logprobs, strict=True):
                         for i, p in [(token, lp), *top]:
                             if steps[i] > 0:  # not clamped at the 16-nat floor
                                 worst = max(worst, abs(float(head[0]) * int(steps[i]) + float(head[1]) - p))
                                 checked += 1
-                done = (c + 1) * len(rows)
+                done = (c + 1) * (n_ctx - 1 - first)
                 print(f"chunk {c + 1}/{n_chunk}  ppl {np.exp(nll / done):.4f}  {time.time() - start:.0f}s", flush=True)
         if llm.drafted:
             print(f"drafts equal to the text: {llm.accepted} of {llm.drafted}")
