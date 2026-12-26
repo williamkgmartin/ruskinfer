@@ -1,4 +1,5 @@
 # Modified by William Martin (2026) for ruskinfer (Apache-2.0).
+import re
 from dataclasses import dataclass
 from typing import Dict, FrozenSet, List
 
@@ -65,6 +66,16 @@ def _stop_prefix_holdback(text: str, stop_strs: list[str]) -> int:
     return hold
 
 
+def _byte_level_alphabet() -> dict[str, int]:
+    """GPT-2's printable stand-in for each byte, inverted: the characters byte-level BPE vocabularies are written in."""
+    printable = [*range(0x21, 0x7F), *range(0xA1, 0xAD), *range(0xAE, 0x100)]
+    rest = [b for b in range(256) if b not in printable]
+    return {chr(b): b for b in printable} | {chr(256 + i): b for i, b in enumerate(rest)}
+
+
+_BYTE_OF = _byte_level_alphabet()
+
+
 @dataclass
 class DecodeStatus:
     decoded_ids: List[int]
@@ -91,6 +102,15 @@ class DetokenizeManager:
         accumulated ids and text stay in ``decode_map`` for the life of the worker."""
         self.decode_map.pop(uid, None)
 
+    def _token_bytes(self, token_id: int, text: str) -> List[int] | None:
+        """The token's bytes; None when it holds part of a character and its vocabulary piece does not spell bytes."""
+        if "\ufffd" not in text:
+            return list(text.encode("utf-8"))
+        piece = self.tokenizer.convert_ids_to_tokens(token_id) or ""
+        if byte := re.fullmatch(r"<0x([0-9A-Fa-f]{2})>", piece):  # sentencepiece byte fallback
+            return [int(byte[1], 16)]
+        return [_BYTE_OF[c] for c in piece] if piece and all(c in _BYTE_OF for c in piece) else None
+
     def logprob_entries(self, msg: DetokenizeMsg) -> List[dict] | None:
         """The reply's logprobs in OpenAI's chat shape, plus the token ``id`` as llama.cpp adds. A terminal EOS has no text and gets no entry."""
         if msg.logprobs is None:
@@ -101,9 +121,7 @@ class DetokenizeManager:
 
         def describe(token_id: int, logprob: float) -> dict:
             text = self.tokenizer.decode([token_id])
-            # a token holding part of a character has no text of its own; its bytes are unknown here
-            data = None if "\ufffd" in text else list(text.encode("utf-8"))
-            return {"id": token_id, "token": text, "bytes": data, "logprob": logprob}
+            return {"id": token_id, "token": text, "bytes": self._token_bytes(token_id, text), "logprob": logprob}
 
         return [
             {**describe(token, lp), "top_logprobs": [describe(i, p) for i, p in top]}

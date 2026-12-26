@@ -1,6 +1,7 @@
 # Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
+import codecs
 import asyncio
 import json
 import time
@@ -68,7 +69,7 @@ def _logprobs_error(req: ChatCompletionRequest | CompletionRequest) -> JSONRespo
     """A 400 for an out-of-range or inconsistent logprobs request, else None."""
     chat = isinstance(req, ChatCompletionRequest)
     param, n = ("top_logprobs", req.top_logprobs) if chat else ("logprobs", req.logprobs)
-    if n is None:
+    if n is None or (chat and n == 0 and not req.logprobs):  # 0 with logprobs off asks for nothing
         return None
     if not 0 <= n <= MAX_TOP_LOGPROBS:
         return create_error_response(f"{param} must be between 0 and {MAX_TOP_LOGPROBS}", param=param)
@@ -84,18 +85,28 @@ def _requested_logprobs(req: ChatCompletionRequest | CompletionRequest) -> int |
     return req.logprobs
 
 
-def _completion_logprobs(entries: list[dict[str, Any]], offset: int = 0) -> dict[str, Any]:
-    """Chat-shaped entries in the legacy completions layout; ``offset`` is the text length of the tokens before them."""
-    offsets = []
-    for e in entries:
-        offsets.append(offset)
-        offset += len(e["token"])
+class _TextOffsets:
+    """Where each token starts in the text; a character split over several tokens counts once."""
+
+    def __init__(self) -> None:
+        self.length = 0
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def next(self, entry: dict[str, Any]) -> int:
+        start, data = self.length, entry["bytes"]
+        self.length += len(entry["token"] if data is None else self._decoder.decode(bytes(data)))
+        return start
+
+
+def _completion_logprobs(entries: list[dict[str, Any]], offsets: _TextOffsets) -> dict[str, Any]:
+    """Chat-shaped entries in the legacy completions layout; ``offsets`` has seen the tokens before them."""
     return {
         "tokens": [e["token"] for e in entries],
         "token_logprobs": [e["logprob"] for e in entries],
-        # reversed: alternatives that share a text (bytes of a split character) keep the likeliest one
-        "top_logprobs": [{t["token"]: t["logprob"] for t in reversed(e["top_logprobs"])} for e in entries],
-        "text_offset": offsets,
+        # OpenAI adds the sampled token to the likeliest n; reversed: alternatives that share a text
+        # (bytes of a split character) keep the likeliest one
+        "top_logprobs": [{t["token"]: t["logprob"] for t in [e, *reversed(e["top_logprobs"])]} for e in entries],
+        "text_offset": [offsets.next(e) for e in entries],
     }
 
 
@@ -600,7 +611,7 @@ async def handle_completion(
                     first_timings = getattr(ack, "timings", None)
                 finish_reason = getattr(ack, "finish_reason", None) or "stop"
                 break
-        logprobs = _completion_logprobs(entries) if req.logprobs is not None else None
+        logprobs = _completion_logprobs(entries, _TextOffsets()) if req.logprobs is not None else None
         choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": logprobs})
 
     response: dict[str, Any] = {
@@ -631,15 +642,11 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
             chunk["timings"] = t
         return _sse(chunk)
 
-    text_offset = 0
+    offsets = _TextOffsets()
 
     def take_logprobs() -> dict[str, Any] | None:
-        nonlocal text_offset
-        if not (entries := usage.take_logprobs()):
-            return None
-        block = _completion_logprobs(entries, text_offset)
-        text_offset = block["text_offset"][-1] + len(block["tokens"][-1])
-        return block
+        entries = usage.take_logprobs()
+        return _completion_logprobs(entries, offsets) if entries else None
 
     finish_reason = "stop"
     async for ack in state.wait_for_ack(uid):

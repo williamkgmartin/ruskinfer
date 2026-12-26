@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from freetoken.core import SamplingParams
+from freetoken.core import Req, SamplingParams
+from freetoken.engine.engine import Engine, ForwardOutput
 from freetoken.engine.sample import MIN_LOGPROB, BatchSamplingArgs, Sampler
+from freetoken.message import DetokenizeMsg
 from freetoken.scheduler.scheduler import Scheduler
+from freetoken.spec.runner import SpecRunner
 
 VOCAB = 32
 CPU = torch.device("cpu")
@@ -116,3 +120,67 @@ def test_drain_attaches_entries_to_the_reply_of_the_right_request():
     assert replies[0].logprobs is None
     assert [e[0] for e in replies[1].logprobs] == [4, 5]
     assert replies[1].logprobs[1][1] == pytest.approx(float(torch.log_softmax(logits[4], -1)[5]), abs=1e-5)
+
+
+def _mixed_batch(width):
+    """Two requests, of which only the second asks; distinct logits per row."""
+    logits = 4 * torch.randn(2 * width, VOCAB, generator=torch.Generator().manual_seed(5))
+    return logits, BatchSamplingArgs(temperatures=None, logprobs={1: 2})
+
+
+@pytest.fixture
+def cpu_events(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda stream: None))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+
+
+def test_a_decode_step_reports_its_own_rows(cpu_events):
+    logits, args = _mixed_batch(1)
+    batch = SimpleNamespace(reqs=[SimpleNamespace(complete_one=lambda: None)] * 2, size=2, is_prefill=False, mm_gather_plan=None)
+    padded = torch.cat([logits, torch.randn(2, VOCAB)])  # a captured graph's logits can have more rows than the batch
+    engine = SimpleNamespace(stream=None, spec=None, sampler=_sampler(), forward_logits=lambda b: padded)
+    out = Engine.forward_batch(engine, batch, args)
+    (token, lp, _), = out.logprobs.entries(1, out.next_tokens_cpu[1:2].tolist())
+    assert token == int(logits[1].argmax())
+    assert lp == pytest.approx(float(torch.log_softmax(logits[1], -1).max()), abs=1e-5)
+
+
+def test_a_verify_step_reports_its_own_rows(cpu_events):
+    logits, args = _mixed_batch(3)
+    best = logits.argmax(-1).view(2, 3)
+    ids = torch.cat([torch.zeros(2, 1, dtype=torch.int64), best[:, :2]], dim=1)  # every draft is right
+    runner = SimpleNamespace(
+        k=2, _host=torch.zeros(3, 4, dtype=torch.int64), feature_sink=lambda b: None,
+        engine=SimpleNamespace(stream=None, sampler=_sampler(), forward_logits=lambda b: logits),
+        proposer=SimpleNamespace(post_verify=lambda *a: None), _proposal=SimpleNamespace(draft_support_probs=None),
+    )
+    out = SpecRunner.verify_step(runner, SimpleNamespace(size=2, input_ids=ids.flatten()), args)
+    assert out.emitted_cpu.tolist() == [2, 2]
+    entries = out.logprobs.entries(1, out.next_tokens_cpu[1].tolist())
+    assert [e[0] for e in entries] == best[1].tolist()
+    assert [e[1] for e in entries] == pytest.approx(torch.log_softmax(logits[3:], -1).max(-1).values.tolist(), abs=1e-5)
+
+
+def test_a_decode_drain_gives_the_entries_to_the_request_that_asked():
+    logits, args = _mixed_batch(1)
+    tokens = logits.argmax(-1)
+    stats = SimpleNamespace(stamp_token=lambda now: None)
+    reqs = [Req(input_ids=torch.zeros(1, dtype=torch.int32), table_idx=i, cached_len=0, output_len=4, uid=i,
+                sampling_params=SamplingParams(), cache_handle=None) for i in range(2)]
+    for req in reqs:
+        req.stats = stats
+    sent = []
+    stub = SimpleNamespace(
+        cache_manager=SimpleNamespace(lazy_free_region=contextlib.nullcontext), finished_reqs=set(), send_result=sent.extend,
+        _commit_tokens=lambda req, t: (DetokenizeMsg(uid=req.uid, next_tokens=t.tolist(), finished=False), 1),
+        status_reporter=SimpleNamespace(report_batch=lambda *_, **__: None), _kv_usage_pages=lambda: (0, 0),
+        _mamba_slot_usage=lambda: None, _swa_token_usage=lambda: None, _gpu_mem_bytes=lambda: 0,
+        decode_manager=SimpleNamespace(running_reqs=reqs), prefill_manager=SimpleNamespace(pending_list=[]),
+        config=SimpleNamespace(page_size=1),
+    )
+    output = ForwardOutput(tokens, tokens, SimpleNamespace(synchronize=lambda: None),
+                           _sampler().token_logprobs(logits, args, tokens))
+    batch = SimpleNamespace(phase="decode", reqs=reqs, is_prefill=False, size=2)
+    Scheduler._process_last_data(stub, (SimpleNamespace(batch=batch), output))
+    assert [m.logprobs is None for m in sent] == [True, False]
+    assert sent[1].logprobs[0][:2] == [int(tokens[1]), pytest.approx(float(torch.log_softmax(logits[1], -1).max()), abs=1e-5)]

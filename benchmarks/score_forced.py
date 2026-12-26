@@ -9,7 +9,9 @@ decode-only approximations (``--preset fast``) visible; scoring through prefill 
 
 ``--tokens`` is any file in that format; only its tokens are read, so all engines score the same ones. With ``--mtp``
 the verify step is forced too: a draft counts as accepted when it equals the text, and the rows the step would commit
-are saved. ``--check`` also asks for the API's logprobs and compares them with the saved distributions.
+are saved. Without ``--mtp`` speculative decoding is off, while ``ruskin-serve`` turns it on by itself when it can.
+Only the KV state is new for each chunk: the experts on the GPU stay, as in a running server, so with ``--preset fast`` a
+chunk depends on those before it, and runs are comparable only over the same chunks. ``--check`` also asks for the API's logprobs and compares them with the saved distributions.
 """
 
 from __future__ import annotations
@@ -40,7 +42,9 @@ def pack_row(logits, n_vocab: int):
     """One row as llama.cpp stores it: scale and minimum log-prob (f32), then u16 steps; a 16-nat range below the top."""
     import torch
 
-    x = logits[:n_vocab].float()
+    if logits.shape[-1] != n_vocab:
+        raise RuntimeError(f"the model has {logits.shape[-1]} logits, the token file is for a vocabulary of {n_vocab}")
+    x = logits.float()
     top = x.max()
     low = torch.maximum(x.min(), top - 16)
     log_sum = torch.logsumexp(x - top, 0)
@@ -72,11 +76,17 @@ def main() -> None:
     ap.add_argument("--max-seq-len", type=int, default=None)
     ap.add_argument("--check", action="store_true")
     ns, extra = ap.parse_known_args()
+    # ruskin-serve acts on these before it parses the server's flags, so passed through they would mean something else
+    for flag in ("--lora", "--gpu", "--mmproj"):
+        if any(a.split("=")[0] == flag for a in extra):
+            ap.error(f"{flag} is not supported")
 
     # in a child: probing the GPU initializes CUDA, and the engine wants a process where it is not
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
         summary, env, config = pool.submit(_plan, ns.model, ns.preset, ns.mtp, ns.max_seq_len, extra).result()
     print(summary, flush=True)
+    if ns.mtp and config.speculative_algorithm is None:
+        raise SystemExit("--mtp: this model or GPU gets no speculative decoding")
     os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")  # as ruskin-serve sets it
     for k, v in env.items():  # before the engine modules read them at import
         os.environ.setdefault(k, v)

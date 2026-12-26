@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from freetoken.core import SamplingParams
@@ -15,6 +16,7 @@ from freetoken.server.openai_api import (
     stream_chat_completion_chunks,
     stream_completion_chunks,
 )
+from freetoken.tokenizer import server as worker
 from freetoken.tokenizer.detokenize import DetokenizeManager
 
 from .test_openai_api import FakeState, run
@@ -28,6 +30,9 @@ class _Tokenizer:
 
     def decode(self, ids):
         return "".join(PIECES[i] for i in ids)
+
+    def convert_ids_to_tokens(self, i):
+        return {3: "\u00f0\u0141", 4: "\u013a\u0122"}.get(i, PIECES[i])  # 😀 = f0 9f | 98 80, in byte-level spelling
 
     def batch_decode(self, batch):
         return [self.decode(ids) for ids in batch]
@@ -66,7 +71,7 @@ def test_detokenizer_describes_tokens_and_drops_only_the_terminal_eos():
     entries = [[1, -0.1, [[1, -0.1], [3, -2.0]]], [EOS, -0.2, []]]
     got = dm.logprob_entries(DetokenizeMsg(uid=1, next_tokens=[1, EOS], finished=True, logprobs=entries))
     assert [(e["id"], e["token"], e["bytes"], e["logprob"]) for e in got] == [(1, "Hel", list(b"Hel"), -0.1)]
-    assert got[0]["top_logprobs"][1] == {"id": 3, "token": "\ufffd", "bytes": None, "logprob": -2.0}
+    assert got[0]["top_logprobs"][1] == {"id": 3, "token": "\ufffd", "bytes": [0xF0, 0x9F], "logprob": -2.0}
     running = dm.logprob_entries(DetokenizeMsg(uid=1, next_tokens=[EOS], finished=False, logprobs=[[EOS, -0.2, []]]))
     assert [e["id"] for e in running] == [EOS]  # ignore_eos: an EOS inside the text is a token like any other
     assert dm.logprob_entries(DetokenizeMsg(uid=1, next_tokens=[1], finished=False)) is None
@@ -88,7 +93,7 @@ def test_chat_returns_the_entries():
     assert [e["token"] for e in resp["choices"][0]["logprobs"]["content"]] == ["Hel", "lo", "!"]
 
 
-@pytest.mark.parametrize("kw", [{}, {"logprobs": False}])
+@pytest.mark.parametrize("kw", [{}, {"logprobs": False}, {"logprobs": False, "top_logprobs": 0}])
 def test_chat_without_logprobs_is_unchanged(kw):
     state = FakeState([UserReply(uid=42, incremental_output="hi", finished=True)])
     resp = run(handle_chat_completion(_chat(**kw), None, state, {}))
@@ -116,7 +121,7 @@ def test_completion_uses_the_legacy_layout():
     assert resp["choices"][0]["logprobs"] == {
         "tokens": ["Hel", "lo", "!"],
         "token_logprobs": [-0.5, -0.5, -0.5],
-        "top_logprobs": [{"Hel": -0.5, "H": -1.0}, {}, {}],
+        "top_logprobs": [{"Hel": -0.5, "H": -1.0}, {"lo": -0.5}, {"!": -0.5}],  # the sampled token is always there
         "text_offset": [0, 3, 5],
     }
     off = run(handle_completion(CompletionRequest(model="m", prompt="p"), None, FakeState(_replies()), {}))
@@ -126,7 +131,7 @@ def test_completion_uses_the_legacy_layout():
 def test_completion_keeps_the_likeliest_of_alternatives_with_the_same_text():
     replies = [UserReply(uid=42, incremental_output="x", finished=True, logprobs=[_entry("x", top=[("\ufffd", -1.0), ("\ufffd", -3.0)])])]
     resp = run(handle_completion(CompletionRequest(model="m", prompt="p", logprobs=2), None, FakeState(replies), {}))
-    assert resp["choices"][0]["logprobs"]["top_logprobs"] == [{"\ufffd": -1.0}]
+    assert resp["choices"][0]["logprobs"]["top_logprobs"] == [{"\ufffd": -1.0, "x": -0.5}]
 
 
 def test_completion_stream_continues_the_text_offsets():
@@ -138,7 +143,7 @@ def test_completion_stream_continues_the_text_offsets():
 
 
 @pytest.mark.parametrize("kw", [{"logprobs": True, "top_logprobs": 21}, {"logprobs": True, "top_logprobs": -1},
-                                {"top_logprobs": 3}, {"logprobs": False, "top_logprobs": 0}])
+                                {"top_logprobs": 3}])
 def test_bad_chat_requests_are_rejected(kw):
     resp = run(handle_chat_completion(_chat(**kw), None, FakeState([]), {}))
     assert resp.status_code == 400 and json.loads(resp.body)["error"]["param"] == "top_logprobs"
@@ -148,3 +153,50 @@ def test_bad_chat_requests_are_rejected(kw):
 def test_bad_completion_requests_are_rejected(n):
     resp = run(handle_completion(CompletionRequest(model="m", prompt="p", logprobs=n), None, FakeState([]), {}))
     assert resp.status_code == 400
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_text_offsets_count_a_split_character_once(stream):
+    """😀 arrives as two tokens whose own texts are both U+FFFD; the token after it starts at index 1 of the text."""
+    dm = DetokenizeManager(_Tokenizer())
+    replies = [
+        UserReply(uid=42, incremental_output=text, finished=done,
+                  logprobs=dm.logprob_entries(DetokenizeMsg(uid=42, next_tokens=[t], finished=done, logprobs=[[t, -0.5, []]])))
+        for t, text, done in ((3, "", False), (4, "😀", False), (1, "Hel", False), (2, "lo", True))
+    ]
+    req = CompletionRequest(model="m", prompt="p", stream=stream, logprobs=0)
+    if stream:
+        chunks = run(_collect(stream_completion_chunks(42, req, FakeState(replies))))
+        blocks = [c["choices"][0]["logprobs"] for c in chunks if c["choices"] and c["choices"][0]["logprobs"]]
+    else:
+        blocks = [run(handle_completion(req, None, FakeState(replies), {}))["choices"][0]["logprobs"]]
+    assert [o for b in blocks for o in b["text_offset"]] == [0, 0, 1, 4]
+
+
+def test_bytes_of_partial_tokens():
+    dm = DetokenizeManager(_Tokenizer())
+    dm.tokenizer = SimpleNamespace(convert_ids_to_tokens=lambda i: {1: "<0xF0>", 2: "▁é日"}[i])
+    assert dm._token_bytes(1, "\ufffd") == [0xF0]
+    assert dm._token_bytes(2, "\ufffd") is None  # not a byte-level piece
+
+
+def test_the_worker_forwards_the_entries(monkeypatch):
+    """The real worker loop, fed one DetokenizeMsg; its second read ends it as Ctrl-C does."""
+    inbox, sent = [DetokenizeMsg(uid=7, next_tokens=[1], finished=False, logprobs=[[1, -0.25, []]])], []
+
+    class Pull:
+        def __init__(self, *a, **kw): ...
+        def empty(self): return True
+        def get(self):
+            if not inbox:
+                raise KeyboardInterrupt
+            return inbox.pop()
+
+    monkeypatch.setattr(worker, "ZmqPullQueue", Pull)
+    monkeypatch.setattr(worker, "ZmqPushQueue", lambda *a, **kw: SimpleNamespace(put=sent.append))
+    monkeypatch.setattr(worker, "load_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr(worker, "load_eos_token_ids", lambda *a: frozenset({EOS}))
+    monkeypatch.setattr("freetoken.mm.processor.get_mm_processor", lambda *a: None)
+    monkeypatch.setattr("freetoken.tokenizer.tokenize.TokenizeManager", lambda *a: None)
+    worker.tokenize_worker(tokenizer_path="", addr="", create=False, backend_addr="", frontend_addr="", local_bs=1)
+    assert [(r.uid, r.incremental_output, [e["logprob"] for e in r.logprobs]) for r in sent] == [(7, "Hel", [-0.25])]
