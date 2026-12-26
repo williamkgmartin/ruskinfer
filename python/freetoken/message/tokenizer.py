@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -53,6 +54,8 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.
     timings: dict | None = None
+    # One [token, logprob, [[id, logprob], ...]] per entry of next_tokens; None unless requested.
+    logprobs: list | None = None
 
 
 @dataclass

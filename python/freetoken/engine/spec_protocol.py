@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """The speculative-decoding runtime as the engine and scheduler see it; they import these types only, never ``freetoken.spec``."""
 
 from __future__ import annotations
@@ -8,7 +9,7 @@ import torch
 
 if TYPE_CHECKING:
     from freetoken.core import Batch, Req
-    from freetoken.engine.sample import BatchSamplingArgs
+    from freetoken.engine.sample import BatchSamplingArgs, TokenLogprobs
     from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import SlotStateSpec
 
@@ -22,6 +23,7 @@ class SpecForwardOutput(NamedTuple):
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
     emitted_cpu: torch.Tensor            # [bs] accepted drafts, 0..k
+    logprobs: TokenLogprobs | None = None  # k+1 rows per request, valid up to its emitted count
 
 
 class SpecRuntime(Protocol):

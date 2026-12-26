@@ -450,6 +450,8 @@ class Scheduler(SchedulerIOMixin):
                         # client's terminal reply.
                         continue
                     msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
+                    if getattr(output, "logprobs", None) is not None:
+                        msg.logprobs = output.logprobs.entries(i, msg.next_tokens)
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -515,6 +517,8 @@ class Scheduler(SchedulerIOMixin):
             cached = req.cached_len
             emitted = int(output.emitted_cpu[i])
             msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1])
+            if getattr(output, "logprobs", None) is not None:
+                msg.logprobs = output.logprobs.entries(i, msg.next_tokens)
             # k drafts were proposed; the step hands _commit_tokens the emitted accepted
             # drafts plus the target's own token, so when a stop lands on a draft every
             # committed token is an accepted draft: count min(n, emitted), with n already

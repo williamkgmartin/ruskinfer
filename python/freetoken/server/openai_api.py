@@ -61,6 +61,44 @@ def _thinking_type(req: Any) -> str | None:
 
 
 
+MAX_TOP_LOGPROBS = 20  # OpenAI's chat limit; its legacy completions limit is 5
+
+
+def _logprobs_error(req: ChatCompletionRequest | CompletionRequest) -> JSONResponse | None:
+    """A 400 for an out-of-range or inconsistent logprobs request, else None."""
+    chat = isinstance(req, ChatCompletionRequest)
+    param, n = ("top_logprobs", req.top_logprobs) if chat else ("logprobs", req.logprobs)
+    if n is None:
+        return None
+    if not 0 <= n <= MAX_TOP_LOGPROBS:
+        return create_error_response(f"{param} must be between 0 and {MAX_TOP_LOGPROBS}", param=param)
+    if chat and not req.logprobs:
+        return create_error_response("top_logprobs requires logprobs: true", param=param)
+    return None
+
+
+def _requested_logprobs(req: ChatCompletionRequest | CompletionRequest) -> int | None:
+    """SamplingParams.logprobs: the alternatives per token, None when logprobs are off."""
+    if isinstance(req, ChatCompletionRequest):
+        return (req.top_logprobs or 0) if req.logprobs else None
+    return req.logprobs
+
+
+def _completion_logprobs(entries: list[dict[str, Any]], offset: int = 0) -> dict[str, Any]:
+    """Chat-shaped entries in the legacy completions layout; ``offset`` is the text length of the tokens before them."""
+    offsets = []
+    for e in entries:
+        offsets.append(offset)
+        offset += len(e["token"])
+    return {
+        "tokens": [e["token"] for e in entries],
+        "token_logprobs": [e["logprob"] for e in entries],
+        # reversed: alternatives that share a text (bytes of a split character) keep the likeliest one
+        "top_logprobs": [{t["token"]: t["logprob"] for t in reversed(e["top_logprobs"])} for e in entries],
+        "text_offset": offsets,
+    }
+
+
 def _with_lora(req: Any, sp: SamplingParams, state: Any = None) -> SamplingParams:
     cfg = getattr(state, "config", None) if state is not None else None
     paths = getattr(cfg, "lora_paths", ()) or ()
@@ -117,6 +155,7 @@ def chat_request_to_genspec(
                 presence_penalty=req.presence_penalty,
                 frequency_penalty=req.frequency_penalty,
                 timings_per_token=timings_per_token,
+                logprobs=_requested_logprobs(req),
             ),
             state,
         ),
@@ -213,6 +252,8 @@ async def handle_chat_completion(
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
+    if (err := _logprobs_error(req)) is not None:
+        return err
     if _response_format_unsupported(req.response_format):
         return create_error_response(
             "response_format json_object/json_schema is not supported (no constrained decoding)",
@@ -295,6 +336,7 @@ async def handle_chat_completion(
                 "index": 0,
                 "message": message,
                 "finish_reason": result.finish_reason,
+                **({"logprobs": {"content": result.logprobs}} if req.logprobs else {}),
             }
         ],
         "usage": _usage(
@@ -340,6 +382,9 @@ async def stream_chat_completion_chunks(
         # terminal snapshot rides every request, so post-terminal residue must stay clean.
         if req.timings_per_token and (t := timings_block(state, usage.timings)) is not None:
             chunk["timings"] = t
+        # the tokens committed since the last chunk: held-back text can put them on a later one
+        if req.logprobs and (entries := usage.take_logprobs()):
+            chunk["choices"][0]["logprobs"] = {"content": entries}
         return _sse(chunk)
 
     tool_calls_sent = 0
@@ -481,6 +526,8 @@ async def handle_completion(
     unsupported = _completion_unsupported_reason(req)
     if unsupported is not None:
         return create_error_response(unsupported)
+    if (err := _logprobs_error(req)) is not None:
+        return err
     if req.n != 1:
         return create_error_response("Only n=1 is supported", param="n")
     try:  # surfaces an out-of-range max_tokens as a 400 rather than a 500 from the worker
@@ -538,6 +585,7 @@ async def handle_completion(
             )
         )
         text = ""
+        entries: list[dict[str, Any]] = []
         finish_reason = "stop"
         async for ack in state.wait_for_ack(uid):
             if getattr(ack, "error", None):
@@ -546,12 +594,14 @@ async def handle_completion(
             completion_tokens += ack.completion_tokens_delta
             cached_tokens += ack.cached_tokens
             text += ack.incremental_output
+            entries += getattr(ack, "logprobs", None) or []
             if ack.finished:
                 if index == 0:
                     first_timings = getattr(ack, "timings", None)
                 finish_reason = getattr(ack, "finish_reason", None) or "stop"
                 break
-        choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None})
+        logprobs = _completion_logprobs(entries) if req.logprobs is not None else None
+        choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": logprobs})
 
     response: dict[str, Any] = {
         "id": f"cmpl-{uuid.uuid4().hex}",
@@ -581,6 +631,16 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
             chunk["timings"] = t
         return _sse(chunk)
 
+    text_offset = 0
+
+    def take_logprobs() -> dict[str, Any] | None:
+        nonlocal text_offset
+        if not (entries := usage.take_logprobs()):
+            return None
+        block = _completion_logprobs(entries, text_offset)
+        text_offset = block["text_offset"][-1] + len(block["tokens"][-1])
+        return block
+
     finish_reason = "stop"
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
@@ -594,6 +654,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
             usage.timings = timings
+        usage.logprobs += getattr(ack, "logprobs", None) or []
         if ack.incremental_output:
             yield emit(
                 {
@@ -606,7 +667,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
                             "text": ack.incremental_output,
                             "index": 0,
                             "finish_reason": None,
-                            "logprobs": None,
+                            "logprobs": take_logprobs(),
                         }
                     ],
                 }
@@ -620,7 +681,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
         "object": "text_completion.chunk",
         "created": int(time.time()),
         "model": req.model,
-        "choices": [{"text": "", "index": 0, "finish_reason": finish_reason, "logprobs": None}],
+        "choices": [{"text": "", "index": 0, "finish_reason": finish_reason, "logprobs": take_logprobs()}],
     }
     if not include_usage and (t := timings_block(state, timings)) is not None:
         # as on the chat stream: the finish chunk is the last one only when no usage
@@ -706,6 +767,7 @@ def _resolve_sampling(
             presence_penalty=req.presence_penalty,
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
+            logprobs=_requested_logprobs(req),
         ),
         state,
     )
@@ -813,8 +875,6 @@ def _response_format_unsupported(response_format: dict[str, Any] | None) -> bool
 def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
     if _is_token_prompt(req.prompt):
         return "OpenAI token-id prompt inputs are not supported; pass text prompt strings instead"
-    if req.logprobs is not None:
-        return "logprobs is not supported"
     if req.echo:
         return "echo is not supported"
     if req.suffix is not None:

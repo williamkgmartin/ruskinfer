@@ -30,6 +30,9 @@ class SamplingParams:
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
+    # Log-probabilities of each generated token: None = off, n = the token itself plus the n
+    # likeliest alternatives. Read from the raw logits, before temperature, penalties, top-k and top-p.
+    logprobs: int | None = None
     # Per-request LoRA adapters: [[adapter_id, scale], ...] (freetoken/lora.py)
     lora: list = field(default_factory=list)
 

@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """SpecRunner: the target side of speculative decoding and the order of one step; the Proposer it holds is the draft side."""
 
 from __future__ import annotations
@@ -124,11 +125,12 @@ class SpecRunner:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
         host = self._host[:bs]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
+        logprobs = engine.sampler.token_logprobs(logits, sample_args, out.flatten(), width)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
-        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
+        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width], logprobs)
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)

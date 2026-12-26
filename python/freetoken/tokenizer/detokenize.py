@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from dataclasses import dataclass
 from typing import Dict, FrozenSet, List
 
@@ -89,6 +90,25 @@ class DetokenizeManager:
         request never sends one (its terminal reply is an ErrorReplyMsg), so without this its
         accumulated ids and text stay in ``decode_map`` for the life of the worker."""
         self.decode_map.pop(uid, None)
+
+    def logprob_entries(self, msg: DetokenizeMsg) -> List[dict] | None:
+        """The reply's logprobs in OpenAI's chat shape, plus the token ``id`` as llama.cpp adds. A terminal EOS has no text and gets no entry."""
+        if msg.logprobs is None:
+            return None
+        entries = msg.logprobs
+        if msg.finished and entries and entries[-1][0] in self.eos_token_ids:
+            entries = entries[:-1]
+
+        def describe(token_id: int, logprob: float) -> dict:
+            text = self.tokenizer.decode([token_id])
+            # a token holding part of a character has no text of its own; its bytes are unknown here
+            data = None if "\ufffd" in text else list(text.encode("utf-8"))
+            return {"id": token_id, "token": text, "bytes": data, "logprob": logprob}
+
+        return [
+            {**describe(token, lp), "top_logprobs": [describe(i, p) for i, p in top]}
+            for token, lp, top in entries
+        ]
 
     def detokenize(self, msgs: List[DetokenizeMsg]) -> List[str]:
         read_ids: List[List[int]] = []

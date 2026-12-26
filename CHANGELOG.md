@@ -4,6 +4,9 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `logprobs` on `/v1/completions` (0 to 20 alternatives) and `logprobs` / `top_logprobs` on `/v1/chat/completions`, streamed or not, also with speculative decoding. The values come from the model's raw logits, before temperature, penalties, top-k and top-p. Chat requests used to ignore the fields silently.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
