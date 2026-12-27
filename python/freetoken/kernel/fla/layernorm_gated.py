@@ -14,6 +14,7 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
@@ -23,6 +24,18 @@ MAX_ROWS_PER_BLOCK = 4
 def _device_context(device: torch.device):
     with torch.cuda.device(device):
         yield
+
+
+@triton.jit
+def _silu(z):
+    """z * sigmoid(z), written with exp(-|z|): tl.sigmoid's 1 + exp(-z) overflows fp32 for z < -88.7."""
+    # libdevice.exp: tl.exp rounds z * log2(e), an error of |z| * eps. Two factors: exp(-|z|) alone is subnormal
+    # (imprecise) from |z| = 87.3 on, before z * exp(-|z|) is.
+    az = tl.abs(z)
+    b = tl.minimum(az, 64.0)
+    e1 = libdevice.exp(-b)
+    e2 = libdevice.exp(b - az)
+    return tl.div_rn(tl.where(z < 0, z * e1 * e2, z), 1.0 + e1 * e2)
 
 
 @triton.jit
@@ -76,7 +89,7 @@ def _layer_norm_fwd_1pass_kernel(
         Z_base = Z + rows[:, None] * stride_z_row + col_offsets
         z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
         if ACTIVATION == "swish" or ACTIVATION == "silu":
-            x *= z * tl.sigmoid(z)
+            x *= _silu(z)
         elif ACTIVATION == "sigmoid":
             x *= tl.sigmoid(z)
 
@@ -122,7 +135,7 @@ def _layer_norm_fwd_1pass_kernel(
         Z_base = Z + rows[:, None] * stride_z_row + col_offsets
         z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
         if ACTIVATION == "swish" or ACTIVATION == "silu":
-            y *= z * tl.sigmoid(z)
+            y *= _silu(z)
         elif ACTIVATION == "sigmoid":
             y *= tl.sigmoid(z)
 
