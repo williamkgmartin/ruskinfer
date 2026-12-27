@@ -644,3 +644,32 @@ def test_kv_target_takes_at_most_a_quarter_of_the_budget(page_bytes, pages):
         kv_reserve_tokens=200 * 64, page_size=64, kv_target_min_tokens=20 * 64,
     )
     assert got == pages and size == (10_000 - pages * page_bytes) // 100
+
+
+def test_engine_shrinks_a_kv_reserve_with_a_warning(monkeypatch):
+    """The engine's own rules: a quarter of the budget for a target, and the default 8192 tokens as the last resort."""
+    from freetoken.engine import engine as engine_module
+
+    warnings = []
+    monkeypatch.setattr(engine_module.logger, "warning_rank0", warnings.append)
+    monkeypatch.setattr(engine_module, "state_pool_bytes", lambda config: 0)
+    engine = engine_module.Engine.__new__(engine_module.Engine)
+    engine._weights_bytes = 0
+    engine._spec_budget = lambda config: (0, 0)
+    engine._pool_cls = SimpleNamespace(kv_cost=lambda config: (10, 0, 16, 0))  # 10 B per page of 16 tokens
+    banks = SimpleNamespace(sources={"w": [torch.zeros(4, 100, dtype=torch.uint8)] * 500})  # 100 B per expert
+
+    def resolve(budget, **config):
+        engine._baseline_free = budget
+        warnings.clear()
+        size, pages, _ = engine._resolve_auto_moe_cache_size(SimpleNamespace(
+            memory_ratio=1.0, moe_prefill_overlap=False, model_config=SimpleNamespace(num_experts=4, num_moe_layers=500),
+            **config), banks)
+        return size, pages, len(warnings)
+
+    assert resolve(40_000, kv_reserve_tokens=32_000) == (200, 2000, 0)
+    assert resolve(40_000, kv_reserve_tokens=32_000, kv_reserve_min_tokens=16_000) == (300, 1000, 1)
+    assert resolve(40_000, kv_reserve_tokens=32_000, kv_reserve_min_tokens=24_000) == (250, 1500, 1)
+    assert resolve(8_000, kv_reserve_tokens=16_000, kv_reserve_min_tokens=16_000) == (4, 760, 1)  # what 4 experts leave
+    with pytest.raises(AssertionError, match="budget too small"):  # not even 8192 tokens fit
+        resolve(5_000, kv_reserve_tokens=16_000)

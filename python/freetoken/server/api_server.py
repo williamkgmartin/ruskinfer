@@ -1045,6 +1045,22 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
         _reap_backend_workers(_GLOBAL_STATE.backend_processes)
 
 
+def _apply_ready_meta(state: FrontendManager, meta: dict) -> None:
+    # Per-unit cache VRAM costs + the free-VRAM seed + per-pool floors + the actual pool
+    # sizes allocated at load, delivered once on the ack path; surfaced by cache_geometry
+    # (unit_bytes + the limits block + the pre-first-chat pool seed). Unpack the extras
+    # aside so unit_bytes keeps its original three-key shape; unknown keys, if any, are inert.
+    meta = dict(meta or {})
+    state.free_vram_bytes = int(meta.pop("free_vram_bytes", 0) or 0)
+    state.cache_floors = meta.pop("floors", None)
+    state.cache_pools = meta.pop("pools", None)
+    state.engine_max_seq_len = int(meta.pop("max_seq_len", 0) or 0)
+    state.swa_full_tokens_ratio = float(meta.pop("swa_full_tokens_ratio", 0.0) or 0.0)
+    state.cache_budget_bytes = int(meta.pop("cache_budget_bytes", 0) or 0)
+    state.gpus = list(meta.pop("gpus", None) or [])
+    state.unit_bytes = meta
+
+
 def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_shell: bool) -> None:
     """
     Run the frontend API server (FastAPI + uvicorn) and wire it to the tokenizer process via ZMQ.
@@ -1132,19 +1148,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
             _exit_after_backend_death(BACKEND_DEATH_EXIT_GRACE_S)
 
     def _on_meta(meta: dict) -> None:
-        # Per-unit cache VRAM costs + the free-VRAM seed + per-pool floors + the actual pool
-        # sizes allocated at load, delivered once on the ack path; surfaced by cache_geometry
-        # (unit_bytes + the limits block + the pre-first-chat pool seed). Unpack the extras
-        # aside so unit_bytes keeps its original three-key shape; unknown keys, if any, are inert.
-        meta = dict(meta or {})
-        _GLOBAL_STATE.free_vram_bytes = int(meta.pop("free_vram_bytes", 0) or 0)
-        _GLOBAL_STATE.cache_floors = meta.pop("floors", None)
-        _GLOBAL_STATE.cache_pools = meta.pop("pools", None)
-        _GLOBAL_STATE.engine_max_seq_len = int(meta.pop("max_seq_len", 0) or 0)
-        _GLOBAL_STATE.swa_full_tokens_ratio = float(meta.pop("swa_full_tokens_ratio", 0.0) or 0.0)
-        _GLOBAL_STATE.cache_budget_bytes = int(meta.pop("cache_budget_bytes", 0) or 0)
-        _GLOBAL_STATE.gpus = list(meta.pop("gpus", None) or [])
-        _GLOBAL_STATE.unit_bytes = meta
+        _apply_ready_meta(_GLOBAL_STATE, meta)
 
     # Early-bind: supervise the backend on a daemon thread so uvicorn can bind
     # immediately and /health can report loading progress. Shell mode wants exactly the same

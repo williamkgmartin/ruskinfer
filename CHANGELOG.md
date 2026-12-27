@@ -5,12 +5,12 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- `ruskin-serve` defaults to a 32,768-token context on GPUs with up to 12 GB of available VRAM (was 16,640). On all GPUs the default is lowered, to no less than 16,640, where its KV cache would take more than a quarter of the memory shared with the expert cache, and it never exceeds the model's own context length. `--max-seq-len` sets it exactly. Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 3% slower at 32,768 than with the old 8,192-token reserve (about 8% at 65,536); other models were not measured.
+- `ruskin-serve` defaults to a 32,768-token context on GPUs with up to 12 GB of available VRAM (was 16,640). On all GPUs the default is lowered towards 16,640 where its KV cache would take more than a quarter of the memory it shares with the expert cache, and it stays within the model's own context length. `--max-seq-len` is not subject to that quarter. On prompts of 500 and 4,000 tokens, Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 3% slower at 32,768 than with the old 8,192-token reserve (about 8% at 65,536); other models were not measured.
 - New engine flag `--kv-reserve-min-tokens`, which makes `--kv-reserve-tokens` such a target.
 
 ### Fixed
-- `ruskin-serve` with `hybrid` or `offload` now reserves KV cache for the whole context it announces. It announced 16,640 tokens or more but kept room for 8,192, so longer prompts were refused with `prompt is too long`. The reserve takes expert-cache slots; `--kv-reserve-tokens 8192` gives the old split.
-- A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning that names the resulting limit, instead of stopping the start-up.
+- `ruskin-serve` now reserves KV cache for the whole context it announces. It announced 16,640 tokens or more but kept room for 8,192, so longer prompts were refused with `prompt is too long`. The reserve takes expert-cache slots; `--kv-reserve-tokens 8192` gives the old split.
+- A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning, instead of stopping the start-up.
 - `/v1/models` and `/v1/stats` report the longest request (prompt + output) the engine accepts, also after a cache rebuild, instead of the configured ceiling.
 
 ## [0.2.0] - 2026-12-23

@@ -374,3 +374,54 @@ def test_cache_rebuild_request_rejects_unknown_mode():
     assert CacheRebuildRequest(mode="if_idle").mode == "if_idle"
     with pytest.raises(ValidationError):
         CacheRebuildRequest(mode="drain")
+
+
+def test_ready_meta_publishes_the_engine_limit():
+    from freetoken.server.api_server import _apply_ready_meta
+    from freetoken.server.openai_api import _model_context_length
+
+    state = SimpleNamespace(config=SimpleNamespace(max_seq_len=32768))
+    _apply_ready_meta(state, {"max_seq_len": 8191, "kv_bytes_per_token": 7})
+    assert _model_context_length(state) == 8191
+    assert state.unit_bytes == {"kv_bytes_per_token": 7}
+
+
+def test_rebuild_result_carries_the_engine_limit_to_the_api(monkeypatch):
+    """scheduler -> tokenizer worker -> api server: each hop copies the fields by hand."""
+    from freetoken.scheduler.scheduler import Scheduler
+    from freetoken.tokenizer import detokenize, server, tokenize
+
+    sent = []
+    geometry = dict(moe_cache_size=5, num_pages=64, num_mamba_slots=8, num_swa_pages=None)
+    Scheduler._reply_rebuild(SimpleNamespace(
+        engine=SimpleNamespace(max_seq_len=4095), _current_cache_geometry=lambda: geometry, send_result=sent.extend), "r1", "ok")
+
+    class Stop(Exception):
+        pass
+
+    class Pull:
+        def __init__(self, *args, **kwargs):
+            self.queue = list(sent)
+
+        def get(self):
+            if not self.queue:
+                raise Stop
+            return self.queue.pop(0)
+
+        def empty(self):
+            return True
+
+    replies = []
+    monkeypatch.setattr(server, "ZmqPullQueue", Pull)
+    monkeypatch.setattr(server, "ZmqPushQueue", lambda addr, **kw: SimpleNamespace(
+        put=replies.append if addr == "frontend" else None, stop=lambda: None))
+    monkeypatch.setattr(server, "load_tokenizer", lambda path: None)
+    monkeypatch.setattr(server, "load_eos_token_ids", lambda path, tokenizer: set())
+    monkeypatch.setattr("freetoken.mm.processor.get_mm_processor", lambda path, mm: None)
+    monkeypatch.setattr(tokenize, "TokenizeManager", lambda *a: None)
+    monkeypatch.setattr(detokenize, "DetokenizeManager", lambda *a: None)
+    try:
+        server.tokenize_worker(tokenizer_path="", addr="", create=False, backend_addr="backend", frontend_addr="frontend", local_bs=1)
+    except Stop:
+        pass
+    assert [(r.request_id, r.status, r.num_pages, r.max_seq_len) for r in replies] == [("r1", "ok", 64, 4095)]

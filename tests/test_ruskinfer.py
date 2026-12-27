@@ -649,7 +649,7 @@ def test_ruskin_serve_vram_tier_scaling_and_l4_summary(monkeypatch):
     ink_elora = ModelSummary("inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=True)
 
     p8 = plan_serve("/m/q4.gguf", hw8, q4)
-    assert p8.args[p8.args.index("--max-seq-len-override") + 1] == "32768"
+    assert p8.args[p8.args.index("--max-seq-len-override") + 1] == "16640"
     assert p8.args[p8.args.index("--max-prefill-length") + 1] == "2048"
 
     # 22 GiB L4 auto-selects hybrid + cache-auto + prefill-hit-d2d for Qwen4-35B
@@ -1012,30 +1012,53 @@ def test_ruskin_serve_reserves_kv_for_the_context_it_announces(monkeypatch):
         assert _flag(p, "--moe-strategy") == strategy
         assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override")
 
-    assert _flag(plan_serve("/m/q4.gguf", hw8, q4, max_seq_len=4096), "--kv-reserve-tokens") == "4096"
+    # requests and the prefix cache share the reserve: a short context must not shrink it below the engine's default
+    assert _flag(plan_serve("/m/q4.gguf", hw8, q4, max_seq_len=4096), "--kv-reserve-tokens") == "8192"
     p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--max-seq-len-override", "20000"])
     assert _flag(p, "--kv-reserve-tokens") == "20000" and "ctx=20000" in p.summary
     # the user's own KV sizing wins
     p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--kv-reserve-tokens=8192"])
     assert "--kv-reserve-tokens" not in p.args and "--kv-reserve-tokens=8192" in p.args
     assert _flag(plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--num-tokens", "4096"]), "--kv-reserve-tokens") is None
-    # resident experts leave KV the rest of the VRAM: nothing to reserve
-    assert _flag(plan_serve("/m/q4.gguf", hw80, q4), "--kv-reserve-tokens") is None
+    # the engine can end up offloading although the planner did not choose it
+    p = plan_serve("/m/q4.gguf", hw80, q4, extra_args=["--moe-strategy", "offload"])
+    assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "65536"
+    hf = ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False, context_length=262144)
+    p = plan_serve("/m/hf-moe", hw8, hf)
+    assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "32768"
 
 
 def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeypatch):
     monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
     hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
-    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False, context_length=262144)
 
     p = plan_serve("/m/q4.gguf", hw8, q4)
     assert _flag(p, "--kv-reserve-tokens") == "32768" and _flag(p, "--kv-reserve-min-tokens") == "16640"
-    assert "ctx=32768 (at least 16640)" in p.summary
+    assert "ctx=32768 (less if" in p.summary
     for kw in (dict(max_seq_len=65536), dict(extra_args=["--max-seq-len-override", "65536"]), dict(extra_args=["--kv-reserve-tokens", "9000"])):
         p = plan_serve("/m/q4.gguf", hw8, q4, **kw)
-        assert _flag(p, "--kv-reserve-min-tokens") is None and "at least" not in p.summary
+        assert _flag(p, "--kv-reserve-min-tokens") is None and "less if" not in p.summary
 
     # the default never exceeds what the model was trained for
     q4 = dataclasses.replace(q4, context_length=8192)
     p = plan_serve("/m/q4.gguf", hw8, q4)
     assert _flag(p, "--max-seq-len-override") == _flag(p, "--kv-reserve-tokens") == _flag(p, "--kv-reserve-min-tokens") == "8192"
+    # unknown (a hub id): the engine refuses a context beyond the model's, so keep the smaller default
+    assert _flag(plan_serve("org/moe", hw8, ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False)), "--max-seq-len-override") == "16640"
+
+
+def test_inspect_model_reads_the_trained_context(tmp_path):
+    import json
+
+    from freetoken.ruskin_serve import inspect_model_for_serve
+
+    (tmp_path / "flat").mkdir()
+    (tmp_path / "flat" / "config.json").write_text(json.dumps({"max_position_embeddings": 40960}))
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "config.json").write_text(json.dumps({"text_config": {"max_position_embeddings": 20480}}))
+    (tmp_path / "none").mkdir()
+    assert [inspect_model_for_serve(str(tmp_path / d)).context_length for d in ("flat", "nested", "none")] == [40960, 20480, 0]
+
+    _write_gguf(tmp_path / "m.gguf", "qwen4exp", {"context_length": 12288}, {})
+    assert inspect_model_for_serve(str(tmp_path / "m.gguf")).context_length == 12288
