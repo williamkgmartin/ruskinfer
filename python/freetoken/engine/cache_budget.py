@@ -118,6 +118,7 @@ def plan_cache_budget(
     kv_reserve_pages: int,
     max_slots: int,
     min_slots: int = 0,
+    kv_min_pages: int | None = None,
 ) -> tuple[int, int, bool]:
     """Split ``budget_bytes`` MoE-first into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -126,6 +127,9 @@ def plan_cache_budget(
     Experts greedily fill the budget after reserving ``kv_reserve_pages`` for KV, clamped
     to ``[floor, min(total_experts, max_slots)]`` (floor is ``2*num_experts`` when prefill
     overlap is feasible else ``num_experts``, and at least ``min_slots``); KV pages take whatever remains.
+
+    ``kv_min_pages`` lets a reserve that does not fit next to the minimum expert slots shrink to what
+    does, down to that many pages. Without it the whole reserve is required.
     """
     assert per_expert_bytes > 0, "per_expert_bytes must be positive"
     assert cache_per_page > 0, "cache_per_page must be positive (owned-KV models unsupported here)"
@@ -137,6 +141,9 @@ def plan_cache_budget(
     lo = max(2 * num_experts if overlap else num_experts, min(min_slots, hi))
     assert hi >= lo, f"slot cap {hi} below the minimum {lo} slots"
 
+    if kv_min_pages is not None:
+        affordable = (budget_bytes - lo * per_expert_bytes) // cache_per_page
+        kv_reserve_pages = min(kv_reserve_pages, max(affordable, kv_min_pages))
     kv_reserve_bytes = kv_reserve_pages * cache_per_page
     # MoE-priority: reserve KV first, then experts greedily take the remaining budget.
     raw = (budget_bytes - kv_reserve_bytes) // per_expert_bytes
@@ -174,6 +181,7 @@ def resolve_moe_cache_auto(
     page_size: int,
     max_slots: int | None = None,
     min_slots: int = 0,
+    kv_min_tokens: int | None = None,
 ) -> tuple[int, int, bool]:
     """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -196,4 +204,5 @@ def resolve_moe_cache_auto(
         kv_reserve_pages=kv_reserve_pages,
         max_slots=max_slots,
         min_slots=min_slots,
+        kv_min_pages=None if kv_min_tokens is None else div_ceil(kv_min_tokens, page_size),
     )

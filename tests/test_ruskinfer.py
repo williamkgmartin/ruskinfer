@@ -992,3 +992,32 @@ def test_exact_is_still_accepted_as_the_old_name_of_standard():
     q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
     old, new = (plan_serve("/m/q4.gguf", hw, q4, preset=p) for p in ("exact", "standard"))
     assert (old.args, old.env, old.summary) == (new.args, new.env, new.summary) and "preset=standard" in new.summary
+
+
+def _flag(plan, name):
+    return plan.args[plan.args.index(name) + 1] if name in plan.args else None
+
+
+def test_ruskin_serve_reserves_kv_for_the_context_it_announces(monkeypatch):
+    """The expert cache takes all VRAM but the KV reserve, so a smaller reserve refuses prompts the announced context allows."""
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    hw80 = ServeHardware("NVIDIA A100-SXM4-80GB", 80.0, 79.0, 128.0, 110.0)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+    q4_elora = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=True)
+
+    for hw, ms, strategy in ((hw8, q4, "hybrid"), (hw8, q4_elora, "offload"), (hw_l4, q4, "hybrid")):
+        p = plan_serve("/m/q4.gguf", hw, ms)
+        assert _flag(p, "--moe-strategy") == strategy
+        assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override")
+
+    assert _flag(plan_serve("/m/q4.gguf", hw8, q4, max_seq_len=4096), "--kv-reserve-tokens") == "4096"
+    p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--max-seq-len-override", "20000"])
+    assert _flag(p, "--kv-reserve-tokens") == "20000" and "ctx=20000" in p.summary
+    # the user's own KV sizing wins
+    p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--kv-reserve-tokens=8192"])
+    assert "--kv-reserve-tokens" not in p.args and "--kv-reserve-tokens=8192" in p.args
+    assert _flag(plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--num-tokens", "4096"]), "--kv-reserve-tokens") is None
+    # resident experts leave KV the rest of the VRAM: nothing to reserve
+    assert _flag(plan_serve("/m/q4.gguf", hw80, q4), "--kv-reserve-tokens") is None

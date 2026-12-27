@@ -4,6 +4,11 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `ruskin-serve` with `hybrid` or `offload` now reserves KV cache for the whole context it announces. It announced 16,640 tokens or more but kept room for 8,192, so longer prompts were refused with `prompt is too long`. The reserve takes expert-cache slots; `--kv-reserve-tokens 8192` gives the old split.
+- A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning that names the resulting limit, instead of stopping the start-up.
+- `/v1/models` and `/v1/stats` report the longest request (prompt + output) the engine accepts, also after a cache rebuild, instead of the configured ceiling.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

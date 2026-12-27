@@ -420,6 +420,9 @@ def plan_serve(
             resolved_max_seq_len = 65536
     else:
         resolved_max_seq_len = max_seq_len
+    explicit_ctx = _extract_flag_arg(extra_args or (), "--max-seq-len-override")
+    if explicit_ctx is not None and explicit_ctx.isdigit():
+        resolved_max_seq_len = int(explicit_ctx)
     usable_vram = (
         min(vram_avail, hw.vram_total_gb * memory_ratio)
         if hw.vram_total_gb > 0
@@ -528,6 +531,9 @@ def plan_serve(
             args += ["--moe-mapped-experts"]
         if moe_strategy in ("hybrid", "offload"):
             args += ["--moe-cache-auto"]
+            if _extract_flag_arg(extra_args or (), "--num-tokens", "--num-pages") is None:
+                # The expert cache takes all VRAM but this reserve, so it is also the longest request served
+                args += ["--kv-reserve-tokens", str(resolved_max_seq_len)]
             if not mapped:
                 if not ms.has_expert_lora:
                     if hw.is_wsl:

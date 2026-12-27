@@ -658,6 +658,11 @@ class Engine:
         # ======================= Page table initialization ========================
         # NOTE: 1. aligned to 128 bytes; 2. store raw locations instead of pages
         self.max_seq_len, aligned_max_seq_len = _seq_limits(config, num_tokens)
+        if config.max_seq_len_override is not None and num_tokens < config.max_seq_len_override:
+            logger.warning_rank0(
+                f"The KV cache holds {num_tokens} tokens, less than the requested context of "
+                f"{config.max_seq_len_override}: prompt + output is limited to {self.max_seq_len} tokens"
+            )
         self.ctx.page_table = self.page_table = torch.zeros(  # + 1 for dummy request
             (config.max_running_req + 1, aligned_max_seq_len),
             dtype=torch.int32,
@@ -865,6 +870,8 @@ class Engine:
             total_experts=total_experts,
             prefill_overlap=config.moe_prefill_overlap,
             kv_reserve_tokens=max(config.kv_reserve_tokens, min_reserve),
+            # a reserve above the default is a target: on a small card it shrinks rather than stop the start-up
+            kv_min_tokens=max(min(config.kv_reserve_tokens, EngineConfig.kv_reserve_tokens), min_reserve),
             page_size=page_tokens,
             max_slots=max_slots if max_slots is not None or method is None else method.slot_limit(),
         )

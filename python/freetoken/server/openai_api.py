@@ -863,8 +863,10 @@ def _served_model_name(state: Any) -> str:
 
 
 def _model_context_length(state: Any) -> int | None:
-    """The model ceiling, not `min(ceiling, KV budget)`: a rebuild moves the latter, and agents
-    read this once at startup."""
+    """The longest prompt + output the engine accepts, which the KV cache can hold below the configured
+    ceiling; the ceiling until the engine has reported it."""
+    if (limit := getattr(state, "engine_max_seq_len", 0)) > 0:
+        return limit
     try:  # never 500 a metadata route: max_seq_len walks into the HF config on some builds
         value = int(state.config.max_seq_len)
     except Exception:  # noqa: BLE001

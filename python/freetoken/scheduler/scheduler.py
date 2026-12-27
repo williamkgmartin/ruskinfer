@@ -806,6 +806,7 @@ class Scheduler(SchedulerIOMixin):
                     num_pages=geo["num_pages"],
                     mamba_slots=geo["num_mamba_slots"] or 0,
                     num_swa_pages=geo["num_swa_pages"] or 0,
+                    max_seq_len=int(getattr(self.engine, "max_seq_len", 0) or 0),
                     error=error,
                 )
             ]

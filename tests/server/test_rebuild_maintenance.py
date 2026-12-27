@@ -61,6 +61,7 @@ def _reply(request_id, status, **over):
         num_pages=0,
         mamba_slots=0,
         num_swa_pages=0,
+        max_seq_len=0,
         error=None,
     )
     base.update(over)
@@ -122,6 +123,18 @@ def test_resolve_nonfatal_statuses_keep_serving():
         state = _FakeState(None, maintenance_state="rebuilding")
         FrontendManager._resolve_rebuild(state, _reply("r1", status))
         assert state.maintenance_state == "serving", status
+
+
+def test_rebuild_reply_updates_the_published_context_length():
+    from freetoken.server.openai_api import _model_context_length
+
+    state = _FakeState(None, maintenance_state="rebuilding")
+    state.config = SimpleNamespace(max_seq_len=16640)
+    state.engine_max_seq_len = 16639
+    FrontendManager._resolve_rebuild(state, _reply("r1", "ok", num_pages=64, max_seq_len=4095))
+    assert _model_context_length(state) == 4095
+    FrontendManager._resolve_rebuild(state, _reply("r2", "busy"))  # a reply without the limit keeps the last one
+    assert _model_context_length(state) == 4095
 
 
 def test_late_reply_cannot_resurrect_a_fatal_latch():

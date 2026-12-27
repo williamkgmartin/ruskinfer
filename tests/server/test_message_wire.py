@@ -55,12 +55,13 @@ def test_cache_rebuild_backend_msg_roundtrip():
 
 
 def test_cache_rebuild_result_msg_roundtrip():
-    msg = CacheRebuildResultMsg(request_id="r2", status="ok", moe_cache_size=16, num_pages=512)
+    msg = CacheRebuildResultMsg(request_id="r2", status="ok", moe_cache_size=16, num_pages=512, max_seq_len=8191)
     out = BaseTokenizerMsg.decoder(BaseTokenizerMsg.encoder(msg))
     assert isinstance(out, CacheRebuildResultMsg)
     assert (out.request_id, out.status, out.moe_cache_size, out.num_pages, out.error) == (
         "r2", "ok", 16, 512, None,
     )
+    assert out.max_seq_len == 8191
 
 
 def test_cache_rebuild_reply_roundtrip():

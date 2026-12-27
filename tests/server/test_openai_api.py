@@ -550,6 +550,19 @@ def test_models_route_publishes_the_model_context_length():
     assert card["context_length"] == 262144
 
 
+def test_models_route_publishes_what_the_engine_accepts():
+    """A KV cache smaller than the ceiling bounds the request, so clients must not be told the ceiling."""
+    state = FakeState([])
+    state.config.max_seq_len = 16640
+    state.engine_max_seq_len = 8191
+    app = FastAPI()
+    register_openai_routes(app, lambda: state, lambda: {})
+
+    card = TestClient(app).get("/v1/models").json()["data"][0]
+
+    assert card["max_model_len"] == card["context_length"] == 8191
+
+
 async def _collect(generator):
     return [chunk async for chunk in generator]
 

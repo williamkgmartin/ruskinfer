@@ -106,6 +106,7 @@ class CacheRebuildResultMsg(BaseTokenizerMsg):
     num_pages: int = 0
     mamba_slots: int = 0
     num_swa_pages: int = 0
+    max_seq_len: int = 0  # longest prompt + output the engine accepts now
     error: str | None = None
 
 

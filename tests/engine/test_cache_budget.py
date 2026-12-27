@@ -610,3 +610,23 @@ def test_moe_pool_flags_and_decode_batch_clamp():
     )
     _clamp_decode_batch_to_pools(config, [12, 16, 9])
     assert (config.max_running_req, config.cuda_graph_max_bs, config.cuda_graph_bs) == (1, 1, [1])
+
+
+# budget 1000 B, 100 B per expert, 10 B per KV page, at least 4 slots: 60 pages fit next to the minimum
+_TIGHT = dict(budget_bytes=1000, per_expert_bytes=100, cache_per_page=10, num_experts=4, total_experts=50,
+              prefill_overlap=False, max_slots=50)
+
+
+def test_kv_reserve_that_fits_is_kept_whole():
+    assert plan_cache_budget(**_TIGHT, kv_reserve_pages=50, kv_min_pages=20) == (5, 50, False)
+
+
+def test_kv_reserve_shrinks_to_what_fits_beside_the_minimum_experts():
+    assert plan_cache_budget(**_TIGHT, kv_reserve_pages=200, kv_min_pages=20) == (4, 60, False)
+    with pytest.raises(AssertionError, match="budget too small"):  # no floor given: the reserve is required
+        plan_cache_budget(**_TIGHT, kv_reserve_pages=200)
+
+
+def test_kv_reserve_does_not_shrink_below_its_floor():
+    with pytest.raises(AssertionError, match="budget too small"):
+        plan_cache_budget(**_TIGHT, kv_reserve_pages=200, kv_min_pages=61)

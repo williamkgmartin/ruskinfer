@@ -137,6 +137,8 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
     ready_at = getattr(state, "ready_at", None)
     uptime_s = max(0, int(time.monotonic() - ready_at)) if ready_at is not None else 0
     pools = getattr(state, "cache_pools", None) or {}
+    card = derive_model_card(config)
+    card["ctx"] = getattr(state, "engine_max_seq_len", 0) or card["ctx"]
     kv = (
         {"used_pages": tr.kv_used_pages, "total_pages": tr.kv_total_pages,
          "page_size": pools.get("page_size") or getattr(config, "page_size", 1)}
@@ -154,7 +156,7 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
     )
     return {
         "instance_id": getattr(state, "instance_id", None),
-        "model": derive_model_card(config),
+        "model": card,
         "uptime_s": uptime_s,
         "kv": kv,
         "mamba": mamba,

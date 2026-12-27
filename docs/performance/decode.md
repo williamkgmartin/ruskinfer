@@ -140,7 +140,8 @@ Qwen3.6 at 8 requests.
 
 With `--moe-cache-auto` (the default), the expert cache gets what is left of
 `--memory-ratio` x free VRAM after the weights, the fixed caches (the linear
-attention state pool, MTP) and a KV reserve of `--kv-reserve-tokens` (8192).
+attention state pool, MTP) and a KV reserve of `--kv-reserve-tokens` (8192;
+`ruskin-serve` reserves its whole context length).
 Anything that shrinks those gives slots back, each at a price. Measured with
 Qwen3.6 on the RTX PRO 6000 with all but 16 GiB of VRAM held by another
 process (as on a 16 GB card; FreeToken saw 15.4 GiB free), where the defaults
