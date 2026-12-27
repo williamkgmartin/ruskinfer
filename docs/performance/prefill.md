@@ -43,6 +43,8 @@ and 808 tokens on an RTX 4060 Laptop with Qwen4-35B-A3B, the only setup measured
 `FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` changes the limit (0 always streams). It does
 not apply while some layers are not pinned, or if any slot pool holds less than one
 layer of experts.
+DeepSeek-V4 also loads only the routed experts when a chunk has fewer routes
+(tokens × experts per token) than a layer has experts, whatever the limit is set to.
 
 ## Step 1: make sure overlap is on
 
