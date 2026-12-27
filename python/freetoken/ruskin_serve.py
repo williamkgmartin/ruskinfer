@@ -215,6 +215,8 @@ class ModelSummary:
     has_expert_bias: bool = False
     # sibling mtp.safetensors sidecar discovered next to an inkling2_loop GGUF
     dspark_draft_path: str | None = None
+    # context length the model was trained for (GGUF metadata); 0 when unknown
+    context_length: int = 0
 
 
 def _split_lora_spec(spec: str) -> tuple[str | None, str]:
@@ -234,7 +236,7 @@ def _looks_like_local_path(spec: str) -> bool:
 
 
 def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None) -> ModelSummary:
-    from freetoken.models.gguf.reader import gguf_architecture, gguf_tensor_index, is_gguf_path
+    from freetoken.models.gguf.reader import gguf_architecture, gguf_context_length, gguf_tensor_index, is_gguf_path
 
     expanded_model = os.path.expanduser(model_path)
     if _looks_like_local_path(model_path) and not os.path.exists(expanded_model):
@@ -282,6 +284,7 @@ def inspect_model_for_serve(model_path: str, lora_paths: list[str] | None = None
         lora_ram_gb=lora_ram_gb,
         has_expert_bias=has_expert_bias,
         dspark_draft_path=dspark_draft_path,
+        context_length=gguf_context_length(expanded_model),
     )
 
 
@@ -412,17 +415,17 @@ def plan_serve(
     else:
         max_extend = 8192
     if max_seq_len is None:
-        if vram_avail <= 12.0:
-            resolved_max_seq_len = 16640
-        elif vram_avail <= 24.0:
-            resolved_max_seq_len = 32768
-        else:
-            resolved_max_seq_len = 65536
+        resolved_max_seq_len = 32768 if vram_avail <= 24.0 else 65536
+        if ms.context_length > 0:
+            resolved_max_seq_len = min(resolved_max_seq_len, ms.context_length)
     else:
         resolved_max_seq_len = max_seq_len
     explicit_ctx = _extract_flag_arg(extra_args or (), "--max-seq-len-override")
     if explicit_ctx is not None and explicit_ctx.isdigit():
         resolved_max_seq_len = int(explicit_ctx)
+    # a context nobody asked for must not cost much decode speed: the engine may lower it to this
+    min_seq_len = min(16640, resolved_max_seq_len) if max_seq_len is None and explicit_ctx is None else None
+    ctx_note = ""
     usable_vram = (
         min(vram_avail, hw.vram_total_gb * memory_ratio)
         if hw.vram_total_gb > 0
@@ -534,6 +537,10 @@ def plan_serve(
             if _extract_flag_arg(extra_args or (), "--num-tokens", "--num-pages") is None:
                 # The expert cache takes all VRAM but this reserve, so it is also the longest request served
                 args += ["--kv-reserve-tokens", str(resolved_max_seq_len)]
+                if min_seq_len is not None and _extract_flag_arg(extra_args or (), "--kv-reserve-tokens") is None:
+                    args += ["--kv-reserve-min-tokens", str(min_seq_len)]
+                    if min_seq_len < resolved_max_seq_len:
+                        ctx_note = f" (at least {min_seq_len})"
             if not mapped:
                 if not ms.has_expert_lora:
                     if hw.is_wsl:
@@ -613,7 +620,7 @@ def plan_serve(
         f"{hw.ram_avail_gb:.1f}/{hw.ram_total_gb:.1f} GiB RAM)\n"
         f"Model    : arch={ms.arch} | total={ms.total_gb:.1f} GiB (experts={ms.expert_gb:.1f}, "
         f"dense={ms.dense_gb:.1f}" + (f", PLE={ms.ple_gb:.1f}" if ms.ple_gb else "") + ")\n"
-        f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | ctx={resolved_max_seq_len} | kv={resolved_kv} | "
+        f"Strategy : moe={moe_strategy or 'dense'} | preset={preset} | ctx={resolved_max_seq_len}{ctx_note} | kv={resolved_kv} | "
         f"{spec_label}{lora_note}\n"
         f"Endpoint : http://{host}:{port}/v1"
     )
@@ -669,7 +676,7 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-seq-len", type=int, default=None,
-                    help="Max context length (default: auto by VRAM: 16640 <= 12 GiB, 32768 <= 24 GiB, 65536 above (available VRAM))")
+                    help="Max context length (default: 32768 up to 24 GiB of available VRAM, 65536 above; less, but at least 16640, where its KV cache would take over a quarter of the expert cache memory)")
     ap.add_argument("--kv-cache-dtype", default="auto")
     ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable native MTP speculative decoding")
     ap.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Print resolved plan and exit without serving")

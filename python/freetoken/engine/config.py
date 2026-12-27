@@ -63,6 +63,8 @@ class EngineConfig:
     # --moe-cache-split: how pools share the slots; equal or profile:<path> (by expert use from a profile file)
     moe_cache_split: str = "equal"
     kv_reserve_tokens: int = 8192  # KV floor for --moe-cache-auto; small by design (MoE-priority)
+    # when set, kv_reserve_tokens is a target: KV takes at most KV_TARGET_SHARE of the cache budget, but at least this many tokens
+    kv_reserve_min_tokens: int | None = None
     moe_cache_policy: str = "lru"
     moe_prefill_overlap: bool = True
     # Prefill hit/miss split: serve cache-resident experts D2D during prefill

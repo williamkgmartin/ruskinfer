@@ -108,6 +108,11 @@ def required_bytes(
     return moe_cache_size * per_expert_bytes + num_pages * cache_per_page
 
 
+# Largest part of the expert + KV budget that a KV reserve with --kv-reserve-min-tokens takes. KV bytes per token differ
+# widely between models, so a token count alone cannot bound what a context costs in expert slots.
+KV_TARGET_SHARE = 0.25
+
+
 def plan_cache_budget(
     budget_bytes: int,
     per_expert_bytes: int,
@@ -182,6 +187,7 @@ def resolve_moe_cache_auto(
     max_slots: int | None = None,
     min_slots: int = 0,
     kv_min_tokens: int | None = None,
+    kv_target_min_tokens: int | None = None,
 ) -> tuple[int, int, bool]:
     """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -194,6 +200,9 @@ def resolve_moe_cache_auto(
     budget_bytes = net_cache_budget_bytes(memory_ratio, baseline_free, weights_bytes, fixed_cache_size)
     max_slots = total_experts if max_slots is None else min(max_slots, total_experts)
     kv_reserve_pages = div_ceil(kv_reserve_tokens, page_size)
+    if kv_target_min_tokens is not None:
+        share_pages = int(budget_bytes * KV_TARGET_SHARE) // cache_per_page
+        kv_reserve_pages = min(kv_reserve_pages, max(share_pages, div_ceil(kv_target_min_tokens, page_size)))
     return plan_cache_budget(
         budget_bytes=budget_bytes,
         per_expert_bytes=per_expert_bytes,

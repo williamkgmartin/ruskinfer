@@ -156,6 +156,7 @@ Base-model serving measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 29.8 G
 | **`ruskin-serve --preset turbo`** (`MTP K=2`, miss pruning) | 0.50 s | **80–91 tok/s** *(113 peak)* | **1,717 / 93.3 tok/s** | **1,707 / 82–84 tok/s** |
 
 ¹ *Measured on the same machine with `llama.cpp` PR #33626 (`-ngl 99 -fa on -cmoe 4200M -c 16640`, BF16 KV, standard decode without MTP).*
+*These runs set the context to 16,640. The default on this GPU is now 32,768, which decoded 0–5% slower than 16,640 in a separate comparison; pass `--max-seq-len 16640` to match the table.*
 *GPUs with 24–32+ GB VRAM select `--moe-strategy fused` automatically (100% GPU-resident).*
 
 ### 2. Qwen3.8-Flash-Next — RTX 4060 Laptop (model 2.7× larger than RAM)

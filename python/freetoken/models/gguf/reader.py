@@ -175,6 +175,11 @@ def gguf_architecture(model_path: str) -> str:
     return str(arch)
 
 
+def gguf_context_length(model_path: str) -> int:
+    """The context length the model was trained for, or 0 when the file does not say. Reads one field: load_gguf_metadata would decode the whole tokenizer."""
+    return int(_field_value(_reader(model_path), f"{gguf_architecture(model_path)}.context_length") or 0)
+
+
 def gguf_tensor_names(model_path: str) -> set[str]:
     return {t.name for path in gguf_split_paths(model_path) for t in _reader(path).tensors}
 
@@ -190,5 +195,6 @@ __all__ = [
     "gguf_tensor_index",
     "load_gguf_metadata",
     "gguf_architecture",
+    "gguf_context_length",
     "gguf_tensor_names",
 ]

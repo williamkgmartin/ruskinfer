@@ -872,6 +872,7 @@ class Engine:
             kv_reserve_tokens=max(config.kv_reserve_tokens, min_reserve),
             # a reserve above the default is a target: on a small card it shrinks rather than stop the start-up
             kv_min_tokens=max(min(config.kv_reserve_tokens, EngineConfig.kv_reserve_tokens), min_reserve),
+            kv_target_min_tokens=None if (target_min := getattr(config, "kv_reserve_min_tokens", None)) is None else max(target_min, min_reserve),
             page_size=page_tokens,
             max_slots=max_slots if max_slots is not None or method is None else method.slot_limit(),
         )

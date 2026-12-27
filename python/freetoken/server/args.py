@@ -877,6 +877,16 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--kv-reserve-min-tokens",
+        type=int,
+        default=ServerArgs.kv_reserve_min_tokens,
+        help=(
+            "Make --kv-reserve-tokens a target: KV takes at most a quarter of the expert + KV memory, "
+            "but at least this many tokens. Default: reserve --kv-reserve-tokens whatever it costs."
+        ),
+    )
+
+    parser.add_argument(
         "--moe-cache-scope",
         choices=SCOPES,
         default=ServerArgs.moe_cache_scope,

@@ -630,3 +630,17 @@ def test_kv_reserve_shrinks_to_what_fits_beside_the_minimum_experts():
 def test_kv_reserve_does_not_shrink_below_its_floor():
     with pytest.raises(AssertionError, match="budget too small"):
         plan_cache_budget(**_TIGHT, kv_reserve_pages=200, kv_min_pages=61)
+
+
+@pytest.mark.parametrize("page_bytes, pages", [
+    (10, 200),   # cheap KV: a quarter of the budget holds more than the target, so the target is kept
+    (50, 50),    # a quarter of the budget holds 50 pages
+    (200, 20),   # expensive KV: the minimum wins over the quarter
+])
+def test_kv_target_takes_at_most_a_quarter_of_the_budget(page_bytes, pages):
+    size, got, _ = resolve_moe_cache_auto(
+        baseline_free=10_000, weights_bytes=0, memory_ratio=1.0, cache_per_page=page_bytes, fixed_cache_size=0,
+        per_expert_bytes=100, num_experts=4, total_experts=1000, prefill_overlap=False,
+        kv_reserve_tokens=200 * 64, page_size=64, kv_target_min_tokens=20 * 64,
+    )
+    assert got == pages and size == (10_000 - pages * page_bytes) // 100
