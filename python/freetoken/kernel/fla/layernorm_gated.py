@@ -32,7 +32,7 @@ def _silu(z):
     # libdevice.exp: tl.exp rounds z * log2(e), an error of |z| * eps. Two factors: exp(-|z|) alone is subnormal
     # (imprecise) from |z| = 87.3 on, before z * exp(-|z|) is.
     az = tl.abs(z)
-    b = tl.minimum(az, 64.0)
+    b = tl.minimum(az, 80.0)
     e1 = libdevice.exp(-b)
     e2 = libdevice.exp(b - az)
     return tl.div_rn(tl.where(z < 0, z * e1 * e2, z), 1.0 + e1 * e2)

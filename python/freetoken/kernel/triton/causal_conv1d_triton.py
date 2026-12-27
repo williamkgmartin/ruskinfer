@@ -79,7 +79,7 @@ def _silu(x, EXACT: tl.constexpr):
     rounding and faster."""
     if EXACT:
         az = tl.abs(x)
-        b = tl.minimum(az, 64.0)
+        b = tl.minimum(az, 80.0)
         e1 = libdevice.exp(-b)
         e2 = libdevice.exp(b - az)
         return tl.div_rn(tl.where(x < 0, x * e1 * e2, x), 1.0 + e1 * e2)

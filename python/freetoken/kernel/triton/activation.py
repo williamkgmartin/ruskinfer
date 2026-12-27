@@ -54,9 +54,9 @@ def _pdl_supported() -> bool:
 def _mul_sigmoid(x, z):
     """x * sigmoid(z), written with exp(-|z|): 1 + exp(-z) overflows fp32 for z < -88.7, which would round the
     result to zero while it is still a normal number. exp(-|z|) goes subnormal at the same point, so it is applied as
-    two normal factors (the second is exactly 1 for |z| <= 64)."""
+    two normal factors (the second is exactly 1 for |z| <= 80)."""
     az = tl.abs(z)
-    b = tl.minimum(az, 64.0)
+    b = tl.minimum(az, 80.0)
     e1 = libdevice.exp(-b)
     e2 = libdevice.exp(b - az)
     return tl.div_rn(tl.where(z < 0, x * e1 * e2, x), 1.0 + e1 * e2)
@@ -68,30 +68,32 @@ def _gelu_tanh(x):
     x << 0. The sigmoid turns an absolute error in z into a relative one, so z is carried as an unevaluated fp32 pair
     (z, zl) and zl is applied to first order: sigmoid(z + zl) = sigmoid(z) (1 + sigmoid(-z) zl)."""
     q = x * x
-    ql = libdevice.fma_rn(x, x, -q)
-    t = 0.044714998453855515 * q  # fp32(0.044715); the rest of the constant is 1.546e-09
-    t_lo = libdevice.fma_rn(0.044714998453855515, q, -t) + 0.044714998453855515 * ql + 1.5461444832776117e-09 * q
-    s = 1.0 + t  # TwoSum
+    ql = tl.fma(x, x, -q)
+    s = 1.0 + 0.044714998453855515 * q  # fp32(0.044715); the rest of the constant is 1.546e-09
     bb = s - 1.0
-    sl = ((1.0 - (s - bb)) + (t - bb)) + t_lo
+    # The rounding error of s: a TwoSum whose product goes through an explicit FMA. Naming the product (t) and using
+    # t - bb would let LLVM contract that into the same FMA, which then counts the error of t twice.
+    sl = (1.0 - (s - bb)) + tl.fma(0.044714998453855515, q, -bb)
+    sl = sl + (0.044714998453855515 * ql + 1.5461444832776117e-09 * q)
     m = 1.5957691669464111 * x
-    ml = libdevice.fma_rn(1.5957691669464111, x, -m) + -4.534068032135963e-08 * x
+    ml = tl.fma(1.5957691669464111, x, -m) + -4.534068032135963e-08 * x
     z = m * s
-    zl = libdevice.fma_rn(m, s, -z) + m * sl + ml * s
-    zl = tl.where(tl.abs(z) < 128.0, zl, 0.0)  # sigmoid has saturated beyond, and huge x would give inf - inf
+    zl = tl.fma(m, s, -z) + m * sl + ml * s
     act = _mul_sigmoid(x, z)
-    return act + act * _mul_sigmoid(1.0, -z) * zl
+    # beyond |z| = 128 sigmoid has saturated, and huge or infinite x would make the correction NaN
+    return act + tl.where(tl.abs(z) < 128.0, act * _mul_sigmoid(1.0, -z) * zl, 0.0)
 
 
 @triton.jit
 def _gelu(x):
     """0.5 x (1 + erf(z)) == 0.5 x erfc(a), a = -x / sqrt(2), which does not cancel for x << 0. erfc amplifies the
     rounding of ``a`` by about 2 a^2, so the rounding error r is recovered with an FMA and put back to first order:
-    erfc(a + r) = erfc(a) - 2 / sqrt(pi) exp(-a^2) r."""
+    erfc(a + r) = erfc(a) - 2 / sqrt(pi) exp(-a^2) r. Where nothing cancels, 1 + erf is the more accurate form."""
     a = -x * 0.7071067690849304  # fp32(1 / sqrt(2)); the rest of the constant is 1.21e-8
-    r = libdevice.fma_rn(-x, 0.7071067690849304, -a) - x * 1.2101617152815436e-08
+    r = tl.fma(-x, 0.7071067690849304, -a) - x * 1.2101617152815436e-08
     r = tl.where(tl.abs(a) < 16.0, r, 0.0)  # erfc is 0 or 2 beyond; also keeps x = inf from becoming NaN
-    return 0.5 * x * (libdevice.erfc(a) - 1.1283791670955126 * libdevice.exp(-a * a) * r)
+    tail = libdevice.erfc(a) - 1.1283791670955126 * libdevice.exp(-a * a) * r
+    return 0.5 * x * tl.where(x > -0.5, 1.0 + libdevice.erf(-a), tail)
 
 
 @triton.jit
