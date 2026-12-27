@@ -74,6 +74,50 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     )
 
 
+def ensure_experts_prefill(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
+    """``ensure_experts`` for a prefill's routing: the same LRU decisions, from plain tensor ops.
+
+    ``lru_ensure`` keeps the whole query in registers and is specialized on its size, so a prompt's
+    routes (tokens * top_k) cost a compile of up to minutes per power of two. Here the query is
+    reduced to a mask over this layer's experts first: nothing is compiled, and the cost does not
+    grow with the prompt. Fixed shapes and no host sync, but too many launches for a decode step.
+    The pool must hold at least ``num_experts`` slots."""
+    id_of_slot, usage = cache.pool_state(layer_id)
+    slot_row = cache.slot_for_id[layer_id]
+    num_experts, num_slots = cache.num_experts, id_of_slot.numel()
+    assert num_slots >= num_experts, "a prefill may route to every expert of the layer"
+    ids = expert_ids.reshape(-1).long()
+    order = torch.arange(num_slots, device=ids.device)
+
+    active = torch.zeros(num_experts, dtype=torch.bool, device=ids.device).index_fill_(0, ids, True)
+    hit = active & (slot_row >= 0)
+    missing = active & (slot_row < 0)
+    num_missing = missing.sum()
+    step = cache.step.add_(1)
+    # amax with 0 leaves a slot alone, so the experts that are no hit can all point at slot 0
+    usage.scatter_reduce_(0, slot_row.clamp_min(0).long(), torch.where(hit, step, 0), "amax")
+
+    # least-recently-used slots, ties to the lowest; the hits carry this step and so sort last
+    victims = torch.topk(usage * num_slots + order, num_experts, largest=False).indices
+    taken = order[:num_experts] < num_missing
+    rows = torch.sort(missing, descending=True, stable=True).indices  # the missing experts in id order, then the rest
+    old = id_of_slot[victims]
+    # amin with a value no slot reaches leaves an entry alone
+    cache.slot_for_id.view(-1).scatter_reduce_(
+        0, old.clamp_min(0).long(), torch.where(taken & (old >= 0), -1, num_slots).to(torch.int32), "amin"
+    )
+    id_of_slot[victims] = torch.where(taken, layer_id * num_experts + rows, old).to(torch.int32)
+    usage[victims] = torch.where(taken, step, usage[victims])
+    slot_row.copy_(torch.where(missing, victims[(missing.cumsum(0) - 1).clamp_min(0)], slot_row))
+
+    cache.evict_slots[:num_experts] = victims.to(torch.int32)
+    cache.src_indices[:num_experts] = rows.to(torch.int32)
+    cache.num_indices.copy_(num_missing)
+    if cache.collect_stats:
+        cache.lru_stats[layer_id] += torch.stack([active.sum(), num_missing, torch.ones_like(num_missing)])
+    expert_ids.copy_(slot_row[ids].view_as(expert_ids))
+
+
 class HybridRoutes(NamedTuple):
     """One layer's routes split between the GPU and the CPU, each [bs, top_k]."""
 

@@ -1184,6 +1184,15 @@ class OffloadMoeCache:
             self._pending_fetch_cap = None
         ensure_experts(self, layer_id, expert_ids)
 
+    def ensure_experts_prefill(self, layer_id: int, expert_ids: torch.Tensor) -> None:
+        """:meth:`ensure_experts` for the many routes of a short prompt (pinned layers only)."""
+        from freetoken.moe.offload_kernels import ensure_experts_prefill
+
+        self._pending_src_layer = layer_id
+        self._pending_whole_layer = False
+        self._pending_fetch_cap = None
+        ensure_experts_prefill(self, layer_id, expert_ids)
+
     def ensure_experts_hybrid(
         self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
     ) -> HybridRoutes:

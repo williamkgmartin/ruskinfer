@@ -14,9 +14,9 @@ that one. Some fixes are flags; others need development work. The
 ## How a chunk spends its time
 
 Experts live in host RAM. During prefill each MoE layer copies all of its
-experts from host to GPU, for every chunk, however short (a large chunk routes
-to nearly every expert anyway). For a chunk of `T` tokens
-(`--max-prefill-length`, default 8192):
+experts from host to GPU (a large chunk routes to nearly every expert anyway).
+Short chunks are the exception, see [below](#short-prompts). For a chunk of `T`
+tokens (`--max-prefill-length`, default 8192):
 
 - **copy** depends on the expert bytes and the PCIe bandwidth
   (`ruskinfer bench bw` measures it), not on `T`. On PCIe 5.0, contiguous copies of
@@ -32,6 +32,16 @@ The two run in one of two modes:
   Chunk time = copy + compute.
 - **Overlap** (the default): the copy of layer N+1 runs while layer N
   computes. Chunk time ≈ max(copy, compute).
+
+### Short prompts
+
+A chunk of at most 384 tokens copies only the experts it routes to that are not
+in the GPU cache yet. Without this, every short prompt pays the copy of the whole
+model's experts. The copy cannot start before the layer's router has run, so there
+is no overlap, and past a few hundred tokens streaming whole layers is faster.
+`FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` changes the limit (0 always streams). It does
+not apply while some layers are not pinned, or if the cache holds less than one
+layer of experts.
 
 ## Step 1: make sure overlap is on
 

@@ -29,7 +29,7 @@ _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 # Sparse short-prompt prefill: for prompts with at most this many tokens, load only the
 # missing active experts into the LRU slot cache instead of streaming all num_experts over
 # PCIe and invalidating the 2*num_experts prefill staging slots. Set to 0 to disable.
-_SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "64"))
+_SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "384"))
 # unpinned (locked / mapped) layers' prefill copies only the routed experts; 0 copies whole layers (A/B switch)
 _UNPINNED_SPARSE_PREFILL = os.getenv("FREETOKEN_UNPINNED_SPARSE_PREFILL", "1") != "0"
 
@@ -433,14 +433,13 @@ class OffloadMoELayer(MoELayer):
             and cache.decode_target in ("gpu", "hybrid")
             and not cache._unpinned_layers
             and min(cache.pool_sizes) >= self.num_experts
-            and topk_ids.numel() <= cache.evict_slots.numel()
         ):
             orig_ids = topk_ids.clone() if has_el else None
-            cache.ensure_experts(self.layer_id, topk_ids)
+            cache.ensure_experts_prefill(self.layer_id, topk_ids)
             cache.copy_missing()
             if has_el:
                 self._cur_expert_ids = orig_ids
-            # ensure_experts rewrote topk_ids to slot ids of this layer's pool, so the
+            # ensure_experts_prefill rewrote topk_ids to slot ids of this layer's pool, so the
             # prefill kernels' id range is the pool's slot count, not num_experts
             views = cache.pool_bank_views(self.layer_id)
             try:

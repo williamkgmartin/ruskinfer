@@ -1369,3 +1369,92 @@ def test_host_ram_fits_parallel_sizes_subdirectory_shards(tmp_path, monkeypatch)
 
     monkeypatch.setattr(builtins, "open", fake_open)
     assert not _host_ram_fits_parallel(str(tmp_path))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("cache_size", [32, 40, 200])
+def test_prefill_lru_makes_the_same_decisions_as_the_kernel(cache_size):
+    """ensure_experts_prefill replaces flashlib's kernel for prefill: every state tensor and the copy plan must
+    match it over a trace that fills the pool, evicts within and across layers and repeats experts."""
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    L, E = 5, 32
+    caches = [OffloadMoeCache(num_layers=L, num_experts=E, cache_size=cache_size, device=torch.device("cuda")) for _ in range(2)]
+    for c in caches:
+        c.collect_stats = True
+    gen = torch.Generator().manual_seed(0)
+    for i in range(60):
+        layer = int(torch.randint(L, (1,), generator=gen))
+        tokens = (1, 4, 8, 16)[i % 4]
+        spread = (4, E)[(i // 4) % 2]  # few experts with many repeats, or up to all of them
+        ids = torch.randint(spread, (tokens, 4), generator=gen, dtype=torch.int32).cuda()
+        got, want = ids.clone(), ids.clone()
+        caches[0].ensure_experts_prefill(layer, got)
+        caches[1].ensure_experts(layer, want)
+        assert torch.equal(got, want), i
+        for name in ("slot_for_id", "id_of_slot", "usage", "step", "num_indices", "lru_stats"):
+            assert torch.equal(getattr(caches[0], name), getattr(caches[1], name)), (i, name)
+        n = int(caches[0].num_indices)
+        for name in ("evict_slots", "src_indices"):
+            assert torch.equal(getattr(caches[0], name)[:n], getattr(caches[1], name)[:n]), (i, name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_prefill_lru_takes_any_number_of_routes_without_the_kernel(monkeypatch):
+    """The kernel is recompiled per power of two of routes (minutes from a few hundred): prefill must not launch it,
+    and more routes than the pool has slots are fine while the layer's experts fit."""
+    from freetoken.moe import offload_kernels
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    def no_kernel(*args, **kwargs):
+        raise AssertionError("prefill launched lru_ensure")
+
+    monkeypatch.setattr(offload_kernels, "lru_ensure", no_kernel)
+    E = 32
+    cache = OffloadMoeCache(num_layers=2, num_experts=E, cache_size=40, device=torch.device("cuda"))
+    for tokens in (3, 100, 1000):
+        for layer in range(2):
+            ids = torch.randint(E, (tokens, 8), dtype=torch.int32).cuda()
+            slots = ids.clone()
+            cache.ensure_experts_prefill(layer, slots)
+            assert torch.equal(cache.id_of_slot[slots.long()], layer * E + ids)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_short_prompt_prefill_matches_whole_layer_streaming(monkeypatch):
+    """A prompt with more routes than the pool has slots takes the sparse path up to the token limit, copies only the
+    routed experts, and gives the streamed layer's output, also when some of its experts are already cached."""
+    from freetoken.layers import moe
+    from freetoken.moe import offload_kernels
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    E, H, I, tokens = 16, 64, 32, 100
+    layer = _bf16_offload_layer(0, E, 4, H, I)
+    cache = OffloadMoeCache(num_layers=1, num_experts=E, cache_size=40, device=torch.device("cuda"))
+    cache.set_bank_sources({
+        "gate_up": [torch.randn(E, 2 * I, H, dtype=torch.bfloat16, device="cuda")],
+        "down": [torch.randn(E, H, I, dtype=torch.bfloat16, device="cuda")],
+    })
+    layer.offload_cache = cache
+    monkeypatch.setattr(offload_kernels, "lru_ensure", None)  # prefill must not need the kernel
+    x = torch.randn(tokens, H, dtype=torch.bfloat16, device="cuda")
+    w = torch.rand(tokens, 4, device="cuda").softmax(-1)
+    routed = torch.tensor([1, 2, 5, 8, 9, 14], device="cuda")  # 6 of the 16 experts
+    ids = routed[torch.rand(tokens, 6, device="cuda").argsort(-1)[:, :4]].to(torch.int32)
+
+    def prefill(limit):
+        monkeypatch.setattr(moe, "_SPARSE_PREFILL_MAX_TOKENS", limit)
+        return layer._prefill_routed(x.clone(), w.clone(), ids.clone())
+
+    cache.ensure_experts_prefill(0, torch.tensor([[2, 7]], dtype=torch.int32, device="cuda"))
+    cache.copy_missing()
+    got = prefill(tokens)
+    assert int(cache.num_indices) == 5  # 2 was cached
+    again = prefill(tokens)
+    assert int(cache.num_indices) == 0
+    cache.reset()
+    want = prefill(tokens - 1)
+    assert int(cache.num_indices) == E
+    assert torch.equal(got, again)
+    torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)

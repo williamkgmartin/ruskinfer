@@ -558,9 +558,6 @@ def plan_serve(
         args += ["--lora-init-without-apply"]
 
     # 4. Environment variables (PLE cache + unified presets)
-    if moe_strategy in ("hybrid", "offload"):
-        env["FREETOKEN_SPARSE_PREFILL_MAX_TOKENS"] = "64"
-
     if ms.ple_gb > 0:
         expert_anon_gb = 0.0 if (fits_resident or mapped) else ms.expert_gb
         ram_after = hw.ram_avail_gb - expert_anon_gb - ms.lora_ram_gb - 3.0
