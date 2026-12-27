@@ -1372,16 +1372,15 @@ def test_host_ram_fits_parallel_sizes_subdirectory_shards(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("cache_size", [32, 40, 200])
-def test_prefill_lru_makes_the_same_decisions_as_the_kernel(cache_size):
+@pytest.mark.parametrize("pools", [[32], [40], [200], [96, 32], [32, 96], [64, 40, 33]])
+def test_prefill_lru_makes_the_same_decisions_as_the_kernel(pools):
     """ensure_experts_prefill replaces flashlib's kernel for prefill: every state tensor and the copy plan must
-    match it over a trace that fills the pool, evicts within and across layers and repeats experts."""
+    match it over a trace that fills the pools, evicts within and across layers and repeats experts."""
     from freetoken.moe.offload_cache import OffloadMoeCache
 
     L, E = 5, 32
-    caches = [OffloadMoeCache(num_layers=L, num_experts=E, cache_size=cache_size, device=torch.device("cuda")) for _ in range(2)]
-    for c in caches:
-        c.collect_stats = True
+    split = dict(pool_of_layer=[i % len(pools) for i in range(L)], pool_sizes=pools) if len(pools) > 1 else {}
+    caches = [OffloadMoeCache(num_layers=L, num_experts=E, cache_size=sum(pools), device=torch.device("cuda"), **split) for _ in range(2)]
     gen = torch.Generator().manual_seed(0)
     for i in range(60):
         layer = int(torch.randint(L, (1,), generator=gen))
@@ -1392,11 +1391,34 @@ def test_prefill_lru_makes_the_same_decisions_as_the_kernel(cache_size):
         caches[0].ensure_experts_prefill(layer, got)
         caches[1].ensure_experts(layer, want)
         assert torch.equal(got, want), i
-        for name in ("slot_for_id", "id_of_slot", "usage", "step", "num_indices", "lru_stats"):
+        for name in ("slot_for_id", "id_of_slot", "usage", "step", "num_indices"):
             assert torch.equal(getattr(caches[0], name), getattr(caches[1], name)), (i, name)
         n = int(caches[0].num_indices)
         for name in ("evict_slots", "src_indices"):
             assert torch.equal(getattr(caches[0], name)[:n], getattr(caches[1], name)[:n]), (i, name)
+
+
+def test_prefill_lru_leaves_the_other_pools_alone():
+    """Filling an empty slot of a small pool must not move an expert cached at a higher slot of a larger pool: layer 0's
+    expert 0 would silently run with another expert's weights."""
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    E = 16
+    cache = OffloadMoeCache(
+        num_layers=3, num_experts=E, cache_size=48, device=torch.device("cpu"), pool_of_layer=[0, 0, 1], pool_sizes=[32, 16],
+    )
+
+    def ensure(layer, experts):
+        ids = torch.tensor([experts], dtype=torch.int32)
+        cache.ensure_experts_prefill(layer, ids)
+        return ids[0].tolist()
+
+    ensure(1, list(range(E)))
+    ensure(0, list(range(1, E)))
+    assert ensure(0, [0]) == [31]
+    ensure(2, [3])
+    assert ensure(0, [0]) == [31]
+    assert int(cache.num_indices) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -1458,3 +1480,38 @@ def test_short_prompt_prefill_matches_whole_layer_streaming(monkeypatch):
     assert int(cache.num_indices) == E
     assert torch.equal(got, again)
     torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("pools,hit_d2d", [([48], False), ([60], True), ([48, 16], False), ([56, 20], True)])
+def test_short_prompts_streamed_prompts_and_decode_can_alternate(pools, hit_d2d):
+    """Whichever way each step moves its experts, every layer must compute with its own weights."""
+    from freetoken.moe.fused import fused_experts_impl
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    L, E, H, I = 4, 16, 64, 32
+    gen = torch.Generator().manual_seed(0)
+    layers = [_bf16_offload_layer(i, E, 4, H, I) for i in range(L)]
+    cache = OffloadMoeCache(
+        num_layers=L, num_experts=E, cache_size=sum(pools), device=torch.device("cuda"), prefill_overlap=True,
+        prefill_hit_d2d=hit_d2d, pool_of_layer=[0, 0, 0, len(pools) - 1], pool_sizes=pools,
+    )
+    banks = {
+        "gate_up": [torch.randn(E, 2 * I, H, generator=gen).bfloat16().pin_memory() for _ in range(L)],
+        "down": [torch.randn(E, H, I, generator=gen).bfloat16().pin_memory() for _ in range(L)],
+    }
+    cache.set_bank_sources(banks)
+    for step in range(60):
+        tokens = (3, 100, 500, 1, 384, 1)[int(torch.randint(6, (1,), generator=gen))]  # 1: decode, 500: streamed
+        spread = (5, E)[step % 2]
+        for i, layer in enumerate(layers):
+            layer.offload_cache = cache
+            x = torch.randn(tokens, H, generator=gen).bfloat16().cuda()
+            w = torch.rand(tokens, 4, generator=gen).softmax(-1).cuda()
+            ids = torch.rand(tokens, spread, generator=gen).argsort(-1)[:, :4].to(torch.int32).contiguous().cuda()
+            want = fused_experts_impl(x.clone(), banks["gate_up"][i].cuda(), banks["down"][i].cuda(), w.clone(), ids.clone(), "silu", False).float()
+            move = layer._decode_routed if tokens == 1 else layer._prefill_routed
+            got = move(x.clone(), w.clone(), ids.clone()).float()
+            # rounding is about 1e-2 of the largest value, another expert's weights about 1
+            assert (got - want).abs().max() < 0.05 * want.abs().max(), (step, i, tokens)

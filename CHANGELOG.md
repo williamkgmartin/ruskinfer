@@ -5,10 +5,10 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- Prompts of up to 384 tokens (was 64) load only the experts they route to with `hybrid` and `offload`, instead of streaming every expert over PCIe. On an RTX 4060 Laptop with Qwen4-35B-A3B IQ4_XS, time to first token went from 1.19 to 0.68 s at 77 tokens and from 1.25 to 1.10 s at 366; decode speed is unchanged. `FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` still sets the limit, and `ruskin-serve` no longer overrides the default.
+- Prompts of up to 384 tokens (was 64) load only the experts they route to with `hybrid` and `offload`, instead of streaming every expert over PCIe. With `hybrid` on an RTX 4060 Laptop and Qwen4-35B-A3B IQ4_XS, time to first token went from 1.19 to 0.68 s at 77 tokens and from 1.25 to 1.10 s at 366; decode speed is unchanged. `FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` still sets the limit, and `ruskin-serve` no longer overrides the default.
 
 ### Fixed
-- The first short prompt of each size range no longer waits for a GPU kernel to compile (27.2 to 2.6 s for a 34-token prompt with an empty kernel cache on the same laptop). Prefill now updates the expert cache without that kernel.
+- A short prompt no longer waits for the expert-cache kernel to compile: prefill makes the same caching decisions without it (DeepSeek-V4's own short-prompt path still uses the kernel). With an empty kernel cache, the first prompt (34 tokens) took 2.6 instead of 27.2 s on the same laptop, one run each; other kernels still compile on first use.
 
 ## [0.2.0] - 2026-12-23
 

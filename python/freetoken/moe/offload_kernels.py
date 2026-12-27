@@ -81,7 +81,7 @@ def ensure_experts_prefill(cache, layer_id: int, expert_ids: torch.Tensor) -> No
     routes (tokens * top_k) cost a compile of up to minutes per power of two. Here the query is
     reduced to a mask over this layer's experts first: nothing is compiled, and the cost does not
     grow with the prompt. Fixed shapes and no host sync, but too many launches for a decode step.
-    The pool must hold at least ``num_experts`` slots."""
+    The pool must hold at least ``num_experts`` slots. ``lru_stats`` is left alone: it reports decode."""
     id_of_slot, usage = cache.pool_state(layer_id)
     slot_row = cache.slot_for_id[layer_id]
     num_experts, num_slots = cache.num_experts, id_of_slot.numel()
@@ -102,9 +102,11 @@ def ensure_experts_prefill(cache, layer_id: int, expert_ids: torch.Tensor) -> No
     taken = order[:num_experts] < num_missing
     rows = torch.sort(missing, descending=True, stable=True).indices  # the missing experts in id order, then the rest
     old = id_of_slot[victims]
-    # amin with a value no slot reaches leaves an entry alone
+    # amin with the largest int32 leaves an entry alone: the slots that evict nothing all point at id 0, which may be
+    # cached in a larger pool, so this pool's size would not do
+    keep = torch.iinfo(torch.int32).max
     cache.slot_for_id.view(-1).scatter_reduce_(
-        0, old.clamp_min(0).long(), torch.where(taken & (old >= 0), -1, num_slots).to(torch.int32), "amin"
+        0, old.clamp_min(0).long(), torch.where(taken & (old >= 0), -1, keep).to(torch.int32), "amin"
     )
     id_of_slot[victims] = torch.where(taken, layer_id * num_experts + rows, old).to(torch.int32)
     usage[victims] = torch.where(taken, step, usage[victims])
@@ -113,8 +115,6 @@ def ensure_experts_prefill(cache, layer_id: int, expert_ids: torch.Tensor) -> No
     cache.evict_slots[:num_experts] = victims.to(torch.int32)
     cache.src_indices[:num_experts] = rows.to(torch.int32)
     cache.num_indices.copy_(num_missing)
-    if cache.collect_stats:
-        cache.lru_stats[layer_id] += torch.stack([active.sum(), num_missing, torch.ones_like(num_missing)])
     expert_ids.copy_(slot_row[ids].view_as(expert_ids))
 
 

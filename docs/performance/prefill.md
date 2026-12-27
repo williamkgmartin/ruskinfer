@@ -38,9 +38,10 @@ The two run in one of two modes:
 A chunk of at most 384 tokens copies only the experts it routes to that are not
 in the GPU cache yet. Without this, every short prompt pays the copy of the whole
 model's experts. The copy cannot start before the layer's router has run, so there
-is no overlap, and past a few hundred tokens streaming whole layers is faster.
+is no overlap, and past some length streaming whole layers is faster: between 474
+and 808 tokens on an RTX 4060 Laptop with Qwen4-35B-A3B, the only setup measured.
 `FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` changes the limit (0 always streams). It does
-not apply while some layers are not pinned, or if the cache holds less than one
+not apply while some layers are not pinned, or if any slot pool holds less than one
 layer of experts.
 
 ## Step 1: make sure overlap is on
