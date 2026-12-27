@@ -611,7 +611,11 @@ def _silu(c, func, x):
 
 @_rule(aten.gelu)
 def _gelu(c, func, x, approximate="none"):
-    return _unary(c, x, lambda t: torch.nn.functional.gelu(t, approximate=approximate), crit=_GELU_MIN)
+    # not F.gelu: its 1 + erf / 1 + tanh cancels, also in fp64 (2% off at x = -8, exactly 0 from -8.4 down)
+    if approximate == "tanh":
+        k0, k1 = math.sqrt(2 / math.pi), 0.044715
+        return _unary(c, x, lambda t: t * torch.sigmoid(2 * k0 * (t + k1 * t * t * t)), crit=_GELU_MIN)
+    return _unary(c, x, lambda t: 0.5 * t * torch.erfc(t * -math.sqrt(0.5)), crit=_GELU_MIN)
 
 
 @_rule(aten.softplus)
