@@ -168,6 +168,11 @@ def test_fuzz_failures_are_compared_by_case_not_by_test_name(repo, bad, verdict)
     assert status == "FAIL" and verdict in detail
 
 
+def test_compile_cache_outlives_a_reboot(repo, monkeypatch):
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+    assert Path(repo.child_env()["TORCHINDUCTOR_CACHE_DIR"]).is_relative_to(repo.STORE)
+
+
 def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
     import fcntl
     import os

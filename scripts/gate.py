@@ -85,6 +85,8 @@ def child_env(**extra: str) -> dict:
     # The tree under test must win over any editable install of another checkout, also in subprocesses.
     env["PYTHONPATH"] = str(SRC)
     env.setdefault("PYTHONFAULTHANDLER", "1")
+    # torch.compile keeps its cache in /tmp, which a reboot empties: ruskin's tests then took 13 minutes, not 1.5.
+    env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(STORE / "torchinductor"))
     bin_dir = Path(sys.executable).parent
     path = [str(bin_dir)]
     if INFER:
