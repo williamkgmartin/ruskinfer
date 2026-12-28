@@ -557,6 +557,15 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--kv-storage",
+        choices=["gpu", "host"],
+        default=ServerArgs.kv_storage,
+        help="Where K and V live. 'host' keeps them in pinned host RAM and copies the token groups each step attends to into "
+        "a small GPU cache, which leaves more GPU memory to the expert cache at long contexts (compressed sparse attention "
+        "only: Qwen4). It holds --kv-reserve-tokens tokens unless --num-tokens is given.",
+    )
+
+    parser.add_argument(
         "--text-model-only",
         action="store_true",
         default=False,

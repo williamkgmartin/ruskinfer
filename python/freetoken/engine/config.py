@@ -32,6 +32,8 @@ class EngineConfig:
     attention_backend: str = "auto"
     # --kv-cache-dtype: "auto" stores K and V in the compute dtype
     kv_cache_dtype: str = "auto"
+    # --kv-storage: "host" keeps K and V in pinned host RAM behind a GPU cache (QSA models)
+    kv_storage: str = "gpu"
     moe_strategy: str = "auto"
     # old name of moe_strategy; __post_init__ folds it in
     moe_backend: str | None = field(default=None, repr=False)

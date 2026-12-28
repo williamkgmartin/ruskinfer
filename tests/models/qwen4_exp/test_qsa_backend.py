@@ -160,7 +160,10 @@ def test_chunked_prefill_matches_one_shot(cut: int):
 def test_decode_graph_replay_matches_eager(rows_per_req):
     config = parsed_config()
     # the pending ring holds the rows a verify may reject
-    fixture = Fixture(config, num_pages=256, num_speculative_tokens=rows_per_req - 1)
+    _check_graph_replay(Fixture(config, num_pages=256, num_speculative_tokens=rows_per_req - 1), config, rows_per_req)
+
+
+def _check_graph_replay(fixture, config, rows_per_req):
     attn = fixture.layer(QSA_LAYER)
     lengths, steps = [300, 411], 4
     bs, phase = len(lengths), "decode" if rows_per_req == 1 else "verify"
@@ -288,3 +291,56 @@ def test_two_qsa_layers_keep_separate_slab_slots(monkeypatch):
 
     slab = fixture.pool.cmp_k_cache
     assert not torch.equal(slab(0), slab(1))
+
+
+# ---------------------------------------------------------------------- K/V in host RAM (--kv-storage host)
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows_per_req", [1, 3], ids=["decode", "verify"])
+def test_host_kv_attends_bit_for_bit_like_gpu_kv(rows_per_req):
+    """Long prompts in chunks, then steps whose cache has room for one step only, so that every step evicts."""
+    config = parsed_config()
+    lengths, steps, bs = [5000, 3100], 6, 2
+    slots = bs * rows_per_req * 513
+    outputs = []
+    for host_slots in (0, slots):
+        fixture = Fixture(config, num_pages=256, num_speculative_tokens=rows_per_req - 1, host_slots=host_slots)
+        layers = [fixture.layer(QSA_LAYER)]
+        inputs = _inputs(fixture, lengths, extra=steps * rows_per_req + 100)
+        out = []
+        for i, n in enumerate(lengths):
+            req = None
+            for lo in range(0, n, 2048):
+                hi = min(n, lo + 2048)
+                req = fixture.req(i, lo, hi) if req is None else (fixture.step(req, hi - lo), req)[1]
+                out.append(layers[0].forward(inputs[i][lo:hi], fixture.batch([req], "prefill")))
+        reqs = [SimpleNamespace(table_idx=i, cached_len=0, device_len=n, extend_len=n) for i, n in enumerate(lengths)]
+        phase = "decode" if rows_per_req == 1 else "verify"
+        at = [0, 0]
+        for step in range(steps):
+            for req in reqs:
+                fixture.step(req, rows_per_req)
+            x = torch.cat([row[n + a : n + a + rows_per_req] for row, n, a in zip(inputs, lengths, at)])
+            out.append(layers[0].forward(x, fixture.batch(reqs, phase)))
+            at = [a + rows_per_req for a in at]
+            if rows_per_req > 1 and step % 2:  # rejected drafts: the same slots are written again with other K/V
+                for i, req in enumerate(reqs):
+                    req.cached_len, req.device_len = req.cached_len - 2, req.device_len - 2
+                    at[i] += 1
+        # one more prompt chunk after decoding, a multi-turn request
+        fixture.step(reqs[0], 90)
+        out.append(layers[0].forward(inputs[0][-90:], fixture.batch(reqs[:1], "prefill")))
+        outputs.append(out)
+        if host_slots:
+            assert fixture.pool.group_cache.slots == slots and fixture.pool.k_cache(QSA_LAYER).is_cuda
+    assert len(outputs[0]) == len(outputs[1])
+    for step, (gpu, host) in enumerate(zip(*outputs)):
+        assert torch.equal(gpu, host), f"output {step} differs"
+
+
+@requires_cuda
+def test_host_kv_graph_replay_matches_eager():
+    config = parsed_config()
+    fixture = Fixture(config, num_pages=256, host_slots=2048)
+    _check_graph_replay(fixture, config, 1)

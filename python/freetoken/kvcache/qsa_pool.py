@@ -18,15 +18,23 @@ Two tiers ride alongside the shadow slab and are NOT per-token:
 
 The slab is amortized into the per-token KV price (``unit_bytes``); the ring and scratch are
 fixed and priced through ``kv_cost``'s ``fixed_cache_size``.
+
+With ``host_slots`` (``--kv-storage host``) K/V live in pinned host RAM and only the index stays on the GPU, next to a cache
+of ``host_slots`` token groups per layer for decode and a one-layer window for prefill, see ``host_kv.py``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
+import os
 from typing import Sequence
 
 import torch
 
+from freetoken.utils import div_ceil, mem_GB
+
+from .base import CacheRebuildRejected
 from .format import NONE, KVFormat
 from .mha_pool import MHAKVCache
 
@@ -34,6 +42,8 @@ from .mha_pool import MHAKVCache
 _INDEX_DTYPE_BYTES = 2
 # t/h/w int32 rope position kept per KV slot on mrope models
 _ROPE_POS_BYTES = 3 * 4
+# host RAM a runtime resize of --kv-storage host leaves free
+_HOST_RAM_MARGIN = 2 << 30
 
 
 class QSAKVCache(MHAKVCache):
@@ -68,6 +78,7 @@ class QSAKVCache(MHAKVCache):
         layer_ids: Sequence[int] | None = None,
         mrope: bool = False,
         kv_format: KVFormat = NONE,
+        host_slots: int = 0,
     ) -> None:
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
@@ -95,6 +106,10 @@ class QSAKVCache(MHAKVCache):
         self._index_dtype = dtype
         self._page_size = page_size
         self._mrope = mrope
+        if host_slots and kv_format.quantized:
+            raise ValueError("K/V in host RAM are kept in the compute dtype")
+        self._host_slots = host_slots
+        self._host = self._window = self.group_cache = None
         super().__init__(
             num_kv_heads=num_kv_heads,
             num_layers=num_layers,
@@ -108,6 +123,32 @@ class QSAKVCache(MHAKVCache):
         )
         self._zero_kv_slabs()
         self._alloc_index_tiers(num_pages)
+
+    def _alloc(self, num_storage_layers: int, num_pages: int, page_size: int, local_kv_heads: int) -> None:
+        self._host = self._window = self.group_cache = None
+        if not self._host_slots:
+            return super()._alloc(num_storage_layers, num_pages, page_size, local_kv_heads)
+        from .host_kv import GroupCache, alloc_host_kv
+
+        shape = (2, num_storage_layers, num_pages, page_size, local_kv_heads, self._head_dim)
+        self._host, self._kv_buffer = alloc_host_kv(shape, self._dtype, self._device)
+        self._scale_buffer = None
+        self._k_buffer, self._v_buffer = self._kv_buffer[0], self._kv_buffer[1]
+        self._storage_shape = (num_pages * page_size, local_kv_heads, self._head_dim)
+        self._window = torch.zeros((2, *shape[2:]), dtype=self._dtype, device=self._device)
+        self.group_cache = GroupCache(self._k_buffer, self._v_buffer, self._host_slots, self._index_ratio, self._device)
+
+    def load_window(self, layer_id: int, first_page: int, end_page: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Copy one layer's K/V pages ``[first_page, end_page)`` to the GPU window; its rows keep their page numbers."""
+        dense = self._dense(layer_id)
+        for window, host in zip(self._window, self._host):
+            window[first_page:end_page].copy_(host[dense, first_page:end_page], non_blocking=True)
+        return self._window[0], self._window[1]
+
+    def store_kv(self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int) -> None:
+        super().store_kv(k, v, out_loc, layer_id)
+        if self.group_cache is not None:
+            self.group_cache.invalidate(self._dense(layer_id), out_loc)
 
     def _zero_kv_slabs(self) -> None:
         # Defense-in-depth: the attend kernels pos-mask every K/V load (the real fix for
@@ -160,7 +201,26 @@ class QSAKVCache(MHAKVCache):
             self._k_buffer = None
             self._v_buffer = None
             self._scale_buffer = None
+            self._host = self._window = self.group_cache = None
             raise
+
+    @staticmethod
+    def host_slots_for(config) -> int:
+        """Token groups per layer the GPU keeps with ``--kv-storage host``, 0 with K/V on the GPU.
+
+        One step must find room for every group it reads. 2,048 groups (8,192 tokens) miss ~15% of a decode step's groups
+        with one draft token per step."""
+        if getattr(config, "kv_storage", "gpu") != "host":
+            return 0
+        from .host_kv import GroupCache
+
+        spec = next(s for s in config.model_config.kv_cache_group_specs() if s.index_ratio > 1)
+        budget = max(int(os.getenv("FREETOKEN_QSA_TOPK", "0")), config.model_config.qwen4_args.index_budget)
+        # decode graphs may be captured for more requests than run
+        graph_bs = getattr(config, "cuda_graph_bs", None) or [getattr(config, "cuda_graph_max_bs", None) or 0]
+        rows = max(config.max_running_req, *graph_bs) * getattr(config, "decode_rows_per_req", 1)
+        need = GroupCache.groups_per_step(rows, budget + spec.index_ratio - 1, spec.index_ratio)
+        return max(2048, 1 << (need - 1).bit_length())
 
     @classmethod
     def kv_cost(cls, config) -> tuple[int, int, int, int]:
@@ -174,6 +234,14 @@ class QSAKVCache(MHAKVCache):
             if spec.is_swa:
                 continue
             per_token += spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
+            host_slots = cls.host_slots_for(config)
+            if host_slots:
+                from .host_kv import GroupCache
+
+                kv = cls.host_bytes_per_token(config)
+                per_token += kv // spec.num_layers - kv  # the window holds one layer
+                per_token += GroupCache.bytes_per_token(spec.num_layers, spec.index_ratio)
+                fixed += GroupCache.bytes_for(spec.num_layers, host_slots, spec.index_ratio, kv // spec.num_layers)
             if spec.attn_type is AttnType.QSA:
                 # One index-key row = all index layers at one position.
                 row = spec.index_head_dim * spec.num_index_layers * _INDEX_DTYPE_BYTES
@@ -183,10 +251,47 @@ class QSAKVCache(MHAKVCache):
                     per_token += _ROPE_POS_BYTES
         return per_token * config.page_size, fixed, config.page_size, 0
 
+    @staticmethod
+    def host_bytes_per_token(config) -> int:
+        """K/V bytes per token of all layers, which ``--kv-storage host`` keeps in RAM."""
+        from .base import spec_kv_bytes_per_token
+
+        spec = next(s for s in config.model_config.kv_cache_group_specs() if s.index_ratio > 1)
+        return spec_kv_bytes_per_token(dataclasses.replace(spec, index_head_dim=0), config)
+
+    @classmethod
+    def solve_num_pages(cls, config, available_memory: int) -> int:
+        pages = super().solve_num_pages(config, available_memory)
+        return cls.cap_host_pages(config, pages)
+
+    @classmethod
+    def cap_host_pages(cls, config, pages: int) -> int:
+        """Pages in host RAM cost little GPU memory, so a budget of GPU bytes must not size them: keep to the reserve."""
+        if not cls.host_slots_for(config) or config.num_page_override is not None:
+            return pages
+        return min(pages, div_ceil(config.kv_reserve_tokens, config.page_size))
+
+    def validate_rebuild(self, config, *, num_pages: int | None, current_num_pages: int, **kwargs) -> None:
+        super().validate_rebuild(config, num_pages=num_pages, current_num_pages=current_num_pages, **kwargs)
+        grow = (num_pages or current_num_pages) - current_num_pages
+        if self.group_cache is None or grow <= 0:
+            return
+        from freetoken.moe.host_banks import read_mem_available_bytes
+
+        need, room = grow * config.page_size * self.host_bytes_per_token(config), read_mem_available_bytes()
+        if room is not None and need > room - _HOST_RAM_MARGIN:
+            raise CacheRebuildRejected(
+                f"kv={num_pages} pages need {mem_GB(need)} more host RAM, {mem_GB(room)} is available and "
+                f"{mem_GB(_HOST_RAM_MARGIN)} must stay free; old cache kept, still serving"
+            )
+
     def unit_bytes(self) -> tuple[int, int]:
         # Only the shadow slab scales with pages, and only its non-scratch rows; the ring and
         # the scratch rows are the fixed term kv_cost reports separately.
         kv, swa = super().unit_bytes()
+        if self.group_cache is not None:
+            layers = int(self._kv_buffer.shape[1])
+            kv = kv // layers + self.group_cache.bytes_per_token(layers, self._index_ratio)
         tokens = int(self._kv_buffer.shape[2]) * int(self._kv_buffer.shape[3])
         slab = (
             self._num_index_layers

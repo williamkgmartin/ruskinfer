@@ -190,6 +190,26 @@ gain scale with free VRAM; the other rows do not:
   (an NVFP4 expert is 56% the size of an FP8 one), at the cost of a different
   checkpoint with more coarsely quantized experts.
 
+## KV in host RAM
+
+Qwen4's compressed sparse attention reads about 2,000 tokens per layer and
+query, whatever the context length. `--kv-storage host` uses that: K and V live
+in pinned host RAM (20 KB per token, 2.5 GiB for 131,072 tokens), and the GPU keeps
+
+- the compressed index, which every step scans in full,
+- a cache of 2,048 or more groups of 4 tokens per layer. A decode step copies
+  only the groups it misses, and evicts the least recently used ones,
+- a window for one layer's K and V. A prefill chunk reads all over the context,
+  so it copies one layer at a time.
+
+The attention output is bit-identical to K and V on the GPU. The gain is expert
+slots: at 131,072 tokens K and V would take most of an 8 GB card's expert cache.
+At 65,536 tokens and below they are small enough that the GPU is the faster
+place, so `ruskin-serve` chooses host RAM only for longer contexts that do not
+fit on the GPU next to the experts.
+
+RESULTS
+
 ## For developers: where to look
 
 An Nsight Systems trace of one decode step (`nsys profile -t cuda,nvtx

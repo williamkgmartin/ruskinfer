@@ -276,6 +276,30 @@ def _align_ref(topk_ids, block_size, num_experts):
     return (topk_ids,)
 
 
+def _copy_rows_inputs(g):
+    # ``take`` picks at most the destination's rows; the others name rows that must stay as they are
+    n, m, words = g.d["N"], g.d["M"], g.d["W"]
+    too_big((n + m) * words)
+    dst_row = torch.argsort(g.rand(m))[: min(n, m)]
+    dst_row = torch.cat([dst_row, dst_row.new_zeros(n - len(dst_row))])
+    take = g.rand(n) < 0.6
+    take[m:] = False
+    return dict(src=g.act(n + 1, words, dtype=g.dt("src")), dst=g.act(m, words, dtype=g.dt("src")),
+                src_row=(g.rand(n) * (n + 1)).long().clamp(max=n), dst_row=dst_row, take=take)
+
+
+def _copy_rows_ref(src, dst, src_row, dst_row, take):
+    out = dst.clone()
+    out[dst_row[take]] = src[src_row[take]]
+    return out
+
+
+def _copy_rows_fn(src, dst, src_row, dst_row, take):
+    from freetoken.kernel.triton.kv_groups import copy_rows
+    copy_rows(src, dst, src_row, dst_row, take)
+    return dst
+
+
 def _align_fn(topk_ids, block_size, num_experts):
     from freetoken.kernel.triton.moe_align import moe_align_block_size
     return moe_align_block_size(topk_ids, block_size, num_experts)
@@ -806,6 +830,9 @@ KERNEL_SPECS: list[KernelSpec] = [
     KernelSpec("moe_align_block_size", _align_inputs, _align_fn, _align_ref, dims={"N": Dim(0, 4096), "E": Dim(1, 512)},
                variants={"k": (1, 2, 4, 8), "block": (16, 32, 64, 128)}, layout=("topk_ids",), strided="either",
                compare=_align_compare, magnitudes=("normal",), dtypes=("fp32",)),
+    KernelSpec("kv_groups_copy_rows", _copy_rows_inputs, _copy_rows_fn, _copy_rows_ref,
+               dims={"N": Dim(1, 3000), "M": Dim(1, 3000), "W": Dim(2, 2048, 2)}, exact=True,
+               layout=("src", "src_row", "dst_row", "take"), strided="either", inplace=("dst",)),
     KernelSpec("softmax", _sm_inputs, _sm_fn, _sm_ref, dims={"B": Dim(0, 64), "V": Dim(1, 160000)},
                variants={"temp": (1.0, 0.7, 1e-3, "tensor")}, layout=("logits",), strided="either"),
     KernelSpec("topk_topp_renorm", _renorm_inputs, _renorm_fn, _renorm_ref, dims={"B": Dim(1, 64), "V": Dim(1, 160000)},

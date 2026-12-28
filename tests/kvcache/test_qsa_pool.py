@@ -217,3 +217,80 @@ def test_resolve_pool_class_and_factory():
 
     with pytest.raises(ValueError, match="num_req_slots"):
         create_kvcache_pool(mc, num_pages=4, page_size=64, dtype=torch.bfloat16, device=DEV)
+
+
+# ------------------------------------------------------------------------------- K/V in host RAM
+
+
+def _host_config(**kw):
+    config = _config(_spec(), max_running_req=1)
+    config.model_config.qwen4_args = SimpleNamespace(index_budget=2048)
+    config.kv_storage, config.kv_reserve_tokens, config.num_page_override = "host", 4096, None
+    for name, value in kw.items():
+        setattr(config, name, value)
+    return config
+
+
+def test_host_slots_hold_every_group_of_a_step(monkeypatch):
+    monkeypatch.delenv("FREETOKEN_QSA_TOPK", raising=False)
+    assert QSAKVCache.host_slots_for(_host_config(kv_storage="gpu")) == 0
+    assert QSAKVCache.host_slots_for(_host_config()) == 2048
+    assert QSAKVCache.host_slots_for(_host_config(decode_rows_per_req=5)) == 4096  # 5 x 513 groups
+    assert QSAKVCache.host_slots_for(_host_config(max_running_req=4, decode_rows_per_req=2)) == 8192
+    assert QSAKVCache.host_slots_for(_host_config(cuda_graph_max_bs=8)) == 8192  # a graph wider than the running requests
+
+
+def test_growing_host_pages_is_checked_against_host_ram(monkeypatch):
+    from freetoken.kvcache.base import CacheRebuildRejected
+
+    config = _host_config(memory_ratio=0.9)
+    monkeypatch.setattr(QSAKVCache.__mro__[1], "validate_rebuild", lambda self, *a, **kw: None)
+    monkeypatch.setattr("freetoken.moe.host_banks.read_mem_available_bytes", lambda: 3 << 30)
+    page = QSAKVCache.host_bytes_per_token(config) * 64
+    live = object.__new__(QSAKVCache)
+    live.group_cache = object()
+    room = (1 << 30) // page
+    live.validate_rebuild(config, num_pages=10 + room, current_num_pages=10)
+    live.validate_rebuild(config, num_pages=5, current_num_pages=10)
+    live.validate_rebuild(config, num_pages=None, current_num_pages=10)
+    with pytest.raises(CacheRebuildRejected, match="host RAM"):
+        live.validate_rebuild(config, num_pages=11 + room, current_num_pages=10)
+
+
+def test_host_kv_cost_keeps_one_layer_on_the_gpu():
+    gpu, host = _host_config(kv_storage="gpu"), _host_config()
+    kv = QSAKVCache.host_bytes_per_token(host)
+    assert kv == 2 * 2 * 64 * 2 * 4  # K and V, 2 heads, head_dim 64, bf16, 4 layers
+    saved = QSAKVCache.kv_cost(gpu)[0] - QSAKVCache.kv_cost(host)[0]
+    assert saved == 64 * (kv * 3 // 4 - 4)  # less one int32 per group and layer
+
+
+def test_gpu_memory_does_not_size_host_pages():
+    assert QSAKVCache.solve_num_pages(_host_config(), 1 << 34) == 4096 // 64
+    assert QSAKVCache.solve_num_pages(_host_config(num_page_override=100), 1 << 34) == 100
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_host_pool_matches_its_cost_and_rebuilds():
+    pool = QSAKVCache(num_kv_heads=2, num_layers=8, head_dim=64, num_pages=8, page_size=64, dtype=torch.bfloat16,
+                      device=torch.device("cuda"), index_head_dim=32, num_index_layers=4, index_ratio=4, num_req_slots=4,
+                      layer_ids=(1, 3, 5, 7), host_slots=16)
+    config = _host_config()
+    assert pool.unit_bytes()[0] * 64 == QSAKVCache.kv_cost(config)[0]
+    assert pool._host.is_pinned() and not pool._kv_buffer.any()
+    cache, k = pool.group_cache, torch.randn(64, 2, 64, dtype=torch.bfloat16, device="cuda")
+    loc = torch.arange(64, 128, dtype=torch.int32, device="cuda")
+    pool.store_kv(k.flatten(1), -k.flatten(1), loc, 3)
+    for _ in range(3):  # each round evicts the one before
+        for lo in (64, 96):
+            want = torch.arange(lo, lo + 32, dtype=torch.int32, device="cuda")[None]
+            ck, cv, table = cache.fetch(1, want)
+            rows = table[0, want[0].long() // 4].long()
+            assert (rows >= 0).all()
+            assert torch.equal(ck[rows, want[0].long() % 4], k[want[0].long() - 64])
+            assert torch.equal(cv[rows, want[0].long() % 4], -k[want[0].long() - 64])
+    pool.store_kv((k + 1).flatten(1), k.flatten(1), loc, 3)  # rewritten slots must not be served from the cache
+    ck, _, table = cache.fetch(1, loc[:8][None])
+    assert torch.equal(ck[table[0, loc[:8].long() // 4].long(), loc[:8].long() % 4], (k + 1)[:8])
+    pool.rebuild(4)
+    assert pool._host.shape[2] == 4 and pool.group_cache is not cache and pool.group_cache.num_groups == 64

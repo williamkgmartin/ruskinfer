@@ -89,6 +89,8 @@ class QSASparseMetadata(BaseAttnMetadata):
     cmp_rows:         torch.Tensor | None = None  # [T] int32, compressed slab destination
     ring_rows:        torch.Tensor | None = None  # [T] int32, flat ring row or -1
     positions:        torch.Tensor | None = None  # [T] int32, logical query positions
+    # K/V in host RAM only: the KV pages [first, end) this forward's requests can read
+    kv_pages:         tuple[int, int] | None = None
     # mrope only, built once per forward: row r of the caches is token r's [cos | sin] (queries) or its group start's (keys)
     rope_rows:        torch.Tensor | None = None  # [T] int32 arange
     q_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
@@ -301,6 +303,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
 
         self._update_index_cache(index, md, slot)
         indices = self._select(index, md, slot)
+        if self.kvcache.group_cache is not None:
+            return self._attend_host_kv(q, indices, md, layer_id)
         return qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),
@@ -313,6 +317,27 @@ class QSASparseAttnBackend(BaseAttnBackend):
             k_scale=self.kvcache.k_scale(layer_id),
             v_scale=self.kvcache.v_scale(layer_id),
         )
+
+    def _attend_host_kv(self, q: torch.Tensor, indices: torch.Tensor, md: QSASparseMetadata, layer_id: int) -> torch.Tensor:
+        """Attend with K/V in host RAM: a few rows read through the GPU's group cache, a prefill chunk through the window."""
+        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+
+        pool, page = self.kvcache, self.page_size
+        if not pool.group_cache.fits(*indices.shape):
+            if md.kv_pages is None:
+                table = md.block_table
+                columns = torch.arange(table.shape[1], device=table.device)
+                live = table[columns < (md.seq_lens[:, None] + page - 1) // page]
+                first, last = torch.stack(torch.aminmax(live)).tolist()
+                md.kv_pages = (first, last + 1)
+            k, v = pool.load_window(layer_id, *md.kv_pages)
+            return qsa_sparse_paged_attention(q, k, v, indices, md.block_table, md.token_to_req, torch.empty_like(q))
+        # logical positions -> KV slots, which the cache's group table then maps like a page table of ``ratio``-token pages
+        pages = md.block_table.index_select(0, md.token_to_req.to(torch.int64))
+        base = pages.gather(1, indices.clamp(min=0).to(torch.int64) // page)
+        slots = torch.where((indices >= 0) & (base >= 0), base * page + indices % page, -1).to(torch.int32)
+        k, v, table = pool.group_cache.fetch(pool._dense(layer_id), slots)
+        return qsa_sparse_paged_attention(q, k, v, slots, table, torch.zeros_like(md.token_to_req), torch.empty_like(q))
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Per-token slab row and ring row for this forward; the other QSA layers reuse it

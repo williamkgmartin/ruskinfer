@@ -155,6 +155,7 @@ class Fixture:
         dtype: torch.dtype = torch.bfloat16,
         page_size: int = 64,
         num_speculative_tokens: int = 0,
+        host_slots: int = 0,
     ) -> None:
         from freetoken.attention.qsa_sparse import QSASparseAttnBackend
         from freetoken.kvcache import create_kvcache_pool
@@ -172,6 +173,7 @@ class Fixture:
             device=self.device,
             num_req_slots=self.num_req_slots,
             num_speculative_tokens=num_speculative_tokens,
+            host_slots=host_slots,
         )
         self.page_table = torch.zeros(
             (self.num_req_slots, num_pages * page_size), dtype=torch.int32, device=self.device
