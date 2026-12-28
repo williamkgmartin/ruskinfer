@@ -62,7 +62,8 @@ def chunk_local_cumsum_scalar_kernel(
         p_s = tl.make_block_ptr(s + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
         p_o = tl.make_block_ptr(o + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
     # [BT]
-    b_s = tl.load(p_s, boundary_check=(0,)).to(tl.float32)
+    acc_dtype = tl.float64 if o.dtype.element_ty == tl.float64 else tl.float32
+    b_s = tl.load(p_s, boundary_check=(0,)).to(acc_dtype)
     b_o = tl.cumsum(b_s, axis=0)
     if REVERSE:
         b_z = tl.sum(b_s, axis=0)
