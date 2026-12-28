@@ -51,6 +51,52 @@ def _pdl_supported() -> bool:
 
 
 @triton.jit
+def _mul_sigmoid(x, z):
+    """x * sigmoid(z), written with exp(-|z|): 1 + exp(-z) overflows fp32 for z < -88.7, which would round the
+    result to zero while it is still a normal number. exp(-|z|) goes subnormal at the same point, so it is applied as
+    two normal factors (the second is exactly 1 for |z| <= 80)."""
+    az = tl.abs(z)
+    b = tl.minimum(az, 80.0)
+    e1 = libdevice.exp(-b)
+    e2 = libdevice.exp(b - az)
+    return tl.div_rn(tl.where(z < 0, x * e1 * e2, x), 1.0 + e1 * e2)
+
+
+@triton.jit
+def _gelu_tanh(x):
+    """0.5 x (1 + tanh(y)) == x * sigmoid(z), z = 2 y = 2 sqrt(2 / pi) (x + 0.044715 x^3), which does not cancel for
+    x << 0. The sigmoid turns an absolute error in z into a relative one, so z is carried as an unevaluated fp32 pair
+    (z, zl) and zl is applied to first order: sigmoid(z + zl) = sigmoid(z) (1 + sigmoid(-z) zl)."""
+    q = x * x
+    ql = tl.fma(x, x, -q)
+    s = 1.0 + 0.044714998453855515 * q  # fp32(0.044715); the rest of the constant is 1.546e-09
+    bb = s - 1.0
+    # The rounding error of s: a TwoSum whose product goes through an explicit FMA. Naming the product (t) and using
+    # t - bb would let LLVM contract that into the same FMA, which then counts the error of t twice.
+    sl = (1.0 - (s - bb)) + tl.fma(0.044714998453855515, q, -bb)
+    sl = sl + (0.044714998453855515 * ql + 1.5461444832776117e-09 * q)
+    m = 1.5957691669464111 * x
+    ml = tl.fma(1.5957691669464111, x, -m) + -4.534068032135963e-08 * x
+    z = m * s
+    zl = tl.fma(m, s, -z) + m * sl + ml * s
+    act = _mul_sigmoid(x, z)
+    # beyond |z| = 128 sigmoid has saturated, and huge or infinite x would make the correction NaN
+    return act + tl.where(tl.abs(z) < 128.0, act * _mul_sigmoid(1.0, -z) * zl, 0.0)
+
+
+@triton.jit
+def _gelu(x):
+    """0.5 x (1 + erf(z)) == 0.5 x erfc(a), a = -x / sqrt(2), which does not cancel for x << 0. erfc amplifies the
+    rounding of ``a`` by about 2 a^2, so the rounding error r is recovered with an FMA and put back to first order:
+    erfc(a + r) = erfc(a) - 2 / sqrt(pi) exp(-a^2) r. Where nothing cancels, 1 + erf is the more accurate form."""
+    a = -x * 0.7071067690849304  # fp32(1 / sqrt(2)); the rest of the constant is 1.21e-8
+    r = tl.fma(-x, 0.7071067690849304, -a) - x * 1.2101617152815436e-08
+    r = tl.where(tl.abs(a) < 16.0, r, 0.0)  # erfc is 0 or 2 beyond; also keeps x = inf from becoming NaN
+    tail = libdevice.erfc(a) - 1.1283791670955126 * libdevice.exp(-a * a) * r
+    return 0.5 * x * tl.where(x > -0.5, 1.0 + libdevice.erf(-a), tail)
+
+
+@triton.jit
 def _act_and_mul_kernel(
     out_ptr,
     x_ptr,
@@ -82,28 +128,27 @@ def _act_and_mul_kernel(
     # Accurate exp and correctly rounded division throughout: ex2.approx / tanh.approx (and exp(x) as
     # ex2(x * log2 e), whose rounded argument costs |x| * eps relatively) were up to 10x less accurate than eager
     # PyTorch, and this kernel is memory-bound, so exactness is free.
-    if ACT == 0:  # SILU: x / (1 + exp(-x))
-        act = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+    if ACT == 0:  # SILU: x * sigmoid(x)
+        act = _mul_sigmoid(gate, gate)
         y = act * up
-    elif ACT == 2:  # GELU_TANH: 0.5 x (1 + tanh(z)) == x * sigmoid(2 z), which does not cancel for z << 0
-        inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
-        act = tl.div_rn(gate, 1.0 + libdevice.exp(-2.0 * inner))
+    elif ACT == 2:  # GELU_TANH
+        act = _gelu_tanh(gate)
         y = act * up
     elif ACT == 3:  # SWIGLUOAI: clamped gate/up, sigmoid(alpha*gate), (up + 1) bias
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
-        act = tl.div_rn(gate, 1.0 + libdevice.exp(-gate * alpha))
+        act = _mul_sigmoid(gate, gate * alpha)
         y = act * (up + 1.0)
     elif ACT == 4:  # SWIGLU_CLAMP (GLM-5.3): swigluoai without the (up + 1) bias
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
-        act = tl.div_rn(gate, 1.0 + libdevice.exp(-gate * alpha))
+        act = _mul_sigmoid(gate, gate * alpha)
         y = act * up
     elif ACT == 5:  # SOFTCAP_SWIGLU (Inkling 2): alpha / limit are the gate / up softcaps
-        act = alpha * libdevice.tanh(gate / alpha) / (1.0 + libdevice.exp(-gate))
+        act = _mul_sigmoid(alpha * libdevice.tanh(gate / alpha), gate)
         y = act * (limit * libdevice.tanh(up / limit))
     else:  # GELU (erf)
-        act = 0.5 * gate * (1.0 + libdevice.erf(gate * 0.7071067811865476))
+        act = _gelu(gate)
         y = act * up
     out_row = out_ptr + row * d
     tl.store(out_row + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
