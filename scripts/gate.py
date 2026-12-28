@@ -152,7 +152,7 @@ class Gate:
                 told = True
             time.sleep(5)
 
-    def pytest(self, step: str, args: list, timeout_min: float, compare: bool = True, **env: str):
+    def pytest(self, step: str, args: list, timeout_min: float, **env: str):
         code, text = self.run(step, [sys.executable, "-m", "pytest", "-q", "-rfEs", *args], timeout_min,
                               child_env(**env))
         tail = [ln for ln in text.splitlines() if re.search(r"\b\d+ (passed|failed|skipped|error)", ln)]
@@ -165,11 +165,11 @@ class Gate:
             return FAIL, f"no test passed ({detail})", failed
         if code == 0 and NARROWING.search(os.environ.get("PYTEST_ADDOPTS", "")):
             return SKIP, f"PYTEST_ADDOPTS left tests out: {detail}", [os.environ["PYTEST_ADDOPTS"]]
-        if code and failed and compare:
-            detail, failed = self.compare(step, args, detail, failed, env)
+        if code and failed:
+            detail, failed = self.compare(step, args, detail, failed, env, text)
         return (PASS if code == 0 else FAIL), detail, failed
 
-    def compare(self, step: str, args: list, detail: str, failed: list[str], env: dict) -> tuple[str, list[str]]:
+    def compare(self, step: str, args: list, detail: str, failed: list[str], env: dict, text: str):
         """Run the failed tests on the base commit as well and say which failures are new. This changes no verdict."""
         try:
             sha = git("merge-base", "HEAD", self.args.base)
@@ -181,36 +181,51 @@ class Gate:
         except subprocess.CalledProcessError:
             return detail, failed
         record = STORE / f"base-{NAME}-{sha[:12]}-{step}.json"
-        known = json.loads(record.read_text()) if record.exists() else {}
-        todo = [t for t in failed if t not in known]
-        if todo:
-            with tempfile.TemporaryDirectory(prefix="gate-base-", dir=OUT) as tmp:
-                archive = subprocess.run(["git", "-C", str(ROOT), "archive", sha], capture_output=True, check=True)
-                subprocess.run(["tar", "x", "-C", tmp], input=archive.stdout, check=True)
-                for so in SRC.rglob("*.so"):
-                    dest = Path(tmp) / so.relative_to(ROOT)
-                    if dest.parent.is_dir():
-                        shutil.copy2(so, dest)
-                options = [a for a in args if a.startswith("--hypothesis-seed")]
-                base_env = child_env(**env)
-                base_env["PYTHONPATH"] = str(Path(tmp) / SRC.relative_to(ROOT))
-                # pytest runs nothing at all when one of the names does not exist, so ask for the names first.
-                files = sorted({f for t in todo if (Path(tmp) / (f := t.split("::")[0])).is_file()})
-                pytest = [sys.executable, "-m", "pytest", "-q"]
-                _, text = self.run(f"{step}-base", [*pytest, "--collect-only", *files], 10, base_env, Path(tmp)) \
-                    if files else (0, "")
-                todo = sorted(set(todo) & set(text.splitlines()))
-                _, text = self.run(f"{step}-base", [*pytest, "-rA", *options, *todo], 30, base_env, Path(tmp)) \
-                    if todo else (0, "")
-            # A test that does not exist on the base, or did not get to run there, is not recorded and counts as new.
-            for word, result in (("PASSED ", True), ("FAILED ", False), ("ERROR ", False)):
-                known |= {t: result for ln in text.splitlines() if ln.startswith(word)
-                          for t in todo if ln[len(word):].split(" - ")[0].strip() == t}
+        known = load(record, {})  # test or fuzz case -> did it pass on the base
+        cases = replays(text)
+        with tempfile.TemporaryDirectory(prefix="gate-base-", dir=OUT) as tmp:
+            base = Path(tmp)
+            archive = subprocess.run(["git", "-C", str(ROOT), "archive", sha], capture_output=True, check=True)
+            subprocess.run(["tar", "x", "-C", tmp], input=archive.stdout, check=True)
+            for so in SRC.rglob("*.so"):
+                dest = base / so.relative_to(ROOT)
+                if OUT not in so.parents and dest.parent.is_dir():
+                    shutil.copy2(so, dest)
+
+            def pytest(tree: Path, *more: str, **extra: str) -> str:
+                tree_env = child_env(**env, **extra) | {"PYTHONPATH": str(tree / SRC.relative_to(ROOT))}
+                return self.run(f"{step}-base", [sys.executable, "-m", "pytest", "-q", "-rA", *more], 30, tree_env, tree)[1]
+
+            def replay_fails(tree: Path, case: str) -> bool:
+                return bool(re.search(r"^FAILED .*replay", pytest(tree, "tests/harness", "-k", "replay",
+                                                                  HARNESS_REPLAY=case), re.M))
+
+            old, by_name = [], []
+            for t in failed:
+                # The fuzzer draws other cases after any edit, and when fewer tests run, so the same test passing or
+                # failing on the base proves nothing. The failing case itself does.
+                case = cases.get(t)
+                if case and case not in known:
+                    known[case] = not replay_fails(base, case)
+                if case and not known[case]:
+                    old.append(t)
+                elif not case or not replay_fails(ROOT, case):  # some checks cannot be replayed from their case
+                    by_name.append(t)
+            todo = [t for t in by_name if t not in known]
+            # pytest runs nothing at all when one of the names does not exist, so ask for the names first.
+            files = sorted({f for t in todo if (base / (f := t.split("::")[0])).is_file()})
+            there = set(pytest(base, "--collect-only", *files).splitlines()) if files else set()
+            if todo := [t for t in todo if t in there]:
+                out = pytest(base, *[a for a in args if a.startswith("--hypothesis-seed")], *todo).splitlines()
+                # A test that does not exist on the base, or did not get to run there, is not recorded: it is new.
+                for word, result in (("PASSED ", True), ("FAILED ", False), ("ERROR ", False)):
+                    known |= {t: result for ln in out if ln.startswith(word)
+                              for t in todo if ln[len(word):].split(" - ")[0].strip() == t}
+            old += [t for t in by_name if known.get(t) is False]
             save(record, known)
-        old = [t for t in failed if known.get(t) is False]
         new = [t for t in failed if t not in old]
         return (f"{detail}; {len(new)} NEW, {len(old)} also fail on {self.args.base} {sha[:7]}",
-                [f"NEW  {t}" for t in new] + [f"old  {t}" for t in old])
+                [f"NEW  {t}" for t in new] + [f"old  {t}" for t in sorted(old)])
 
     # ---------------------------------------------------------------------------------------------- steps
 
@@ -455,6 +470,17 @@ def fetch(url: str, body: dict | None = None, timeout: float = 60) -> dict:
     req = urllib.request.Request(url, json.dumps(body).encode() if body else None, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def replays(text: str) -> dict[str, str]:
+    """The case that the kernel fuzzer printed for each failed test in a pytest log."""
+    cases, test = {}, ""
+    for ln in text.splitlines():
+        if m := re.match(r"_{3,} (\S+) _{3,}$", ln):
+            test = f"{HARNESS}::{m[1]}"
+        elif test and (m := re.search(r"reproduce: HARNESS_REPLAY='(\{.*?\})'", ln)):
+            cases[test] = m[1]
+    return cases
 
 
 def load(path: Path, default):

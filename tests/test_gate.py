@@ -137,6 +137,37 @@ def test_failures_are_split_into_new_and_old_and_still_fail(repo):
     assert items == ["NEW  tests/test_a.py::test_added", "NEW  tests/test_a.py::test_ok", "old  tests/test_a.py::test_old"]
 
 
+HARNESS_TEST = """import json, os, pytest
+from ruskin import BAD
+
+def check(case):
+    assert case["n"] not in BAD, f"bad\\n  reproduce: HARNESS_REPLAY='{json.dumps(case)}' pytest"
+
+@pytest.mark.parametrize("name", ["k"])
+def test_fuzz(name):
+    check({"n": BAD[-1]})
+
+def test_replay():
+    if not os.environ.get("HARNESS_REPLAY"):
+        pytest.skip("no case")
+    check(json.loads(os.environ["HARNESS_REPLAY"]))
+"""
+
+
+@pytest.mark.parametrize("bad, verdict", [("[1]", "0 NEW, 1 also"), ("[1, 2]", "1 NEW, 0 also")])
+def test_fuzz_failures_are_compared_by_case_not_by_test_name(repo, bad, verdict):
+    """The base fails test_fuzz with case 1. The same test failing with case 2 is a new bug."""
+    git = ["git", "-C", str(repo.root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    (repo.root / "tests/harness").mkdir()
+    (repo.root / repo.HARNESS).write_text(HARNESS_TEST)
+    (repo.root / "ruskin/__init__.py").write_text("BAD = [1]\n")
+    for cmd in (["add", "-A"], ["commit", "-qm", "harness"], ["branch", "-f", "main"]):
+        subprocess.run([*git, *cmd], check=True)
+    (repo.root / "ruskin/__init__.py").write_text(f"BAD = {bad}\nY = 1\n")
+    status, detail, _ = _gate(repo).pytest("fuzz", ["tests/harness"], 2)
+    assert status == "FAIL" and verdict in detail
+
+
 def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
     import fcntl
     import os
