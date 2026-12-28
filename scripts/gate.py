@@ -5,17 +5,25 @@
     python scripts/gate.py merge      before merging: everything on the GPU, default fuzz, a real model
     python scripts/gate.py release    before tagging: merge + install the built wheel in a clean environment
     python scripts/gate.py nightly    long fuzz with fresh random cases
+    python scripts/gate.py status     who holds the GPU lock, and about when it will be free
+
+merge takes about 6 minutes on a laptop RTX 4060; "status" and the first lines of a run show recent times.
+A step that passed before on the same code, packages, GPU and settings is not run again (--fresh runs it anyway;
+release always does). Editing only documentation therefore costs seconds. Failed tests are tried on the base commit
+too, so the report says which failures are new. They all fail the gate, new or not.
 
 This file is identical in the ruskin and ruskinfer repos; per-repo steps are in STEPS below.
 Hosted CI has no GPU, so this runs on a developer's machine. --post records the result on the commit in GitHub.
 
 The gate never hides a problem: a failed step fails the gate, and a step that could not run makes the result
-INCOMPLETE, which is not a pass. Do not add retries, allow-lists or looser tolerances to get a pass.
+INCOMPLETE, which is not a pass; so does leaving tests out through PYTEST_ADDOPTS. Do not add retries, allow-lists or looser tolerances to get a pass.
 """
 from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -39,6 +47,21 @@ SRC = ROOT / "python" if INFER else ROOT
 KERNEL_DIR = "python/freetoken/kernel/" if INFER else "ruskin/kernels/"
 HARNESS = "tests/harness/test_kernel_harness.py"
 PASS, FAIL, SKIP = "pass", "FAIL", "NOT RUN"
+STORE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ruskin-gate"  # shared by all checkouts
+LOCK = Path(tempfile.gettempdir()) / f"ruskin-gate-{os.getuid()}.lock"
+
+# (memory cap in GB, free RAM in GB to wait for) per step. Swap is off: a step over its cap dies at once instead of
+# paging for 20 minutes, which is how one oversized test once made a 6-minute gate take 45.
+RAM = {"real-model": (26, 24)}
+DEFAULT_RAM = (14, 10)
+WAIT_MIN = 30
+
+REUSABLE = {"cpu-tests", "all-tests", "fuzz-quick", "fuzz", "real-model"}
+REUSE_DAYS = 7
+DOCS = re.compile(r"(^|/)(docs|notebooks|branding)/|\.(md|ipynb|png|svg|jpg)$|(^|/)(LICENSE|NOTICE)$|^\.github/")
+# Options that make pytest run fewer tests.
+NARROWING = re.compile(r"(^|\s)(-k\S*|-m\S*|--ignore\S*|--deselect\S*|--lf|--last-failed|--sw|--stepwise|-x|--exitfirst|"
+                       r"--maxfail\S*|--co|--collect-only)(=|\s|$)")
 
 # The subset hosted CI runs for ruskinfer (keep in step with .github/workflows/ci.yml).
 INFER_CPU_TESTS = ["tests/test_ruskinfer.py", "tests/test_pypi_wsl_ux.py", "tests/kernels/test_kernel_cache_version.py",
@@ -81,6 +104,7 @@ class Gate:
     def __init__(self, args):
         self.args = args
         self.results: list[dict] = []
+        self.capped = args.max_ram_gb != 0 and bool(shutil.which("systemd-run"))
         self.logs = OUT / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
 
@@ -90,7 +114,7 @@ class Gate:
         """Run ``cmd`` with its output in the step's log. Returns (exit code, log text)."""
         log = self.logs / f"{step}.log"
         with open(log, "w") as f:
-            proc = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env or child_env(), stdout=f,
+            proc = subprocess.Popen(self.cap(step, cmd), cwd=cwd, env=env or child_env(), stdout=f,
                                     stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 code = proc.wait(timeout=timeout_min * 60)
@@ -102,16 +126,91 @@ class Gate:
                 f.write(f"\ngate: stopped after {timeout_min:g} minutes\n")
         return code, log.read_text(errors="replace")
 
-    def pytest(self, step: str, args: list, timeout_min: float, **env: str):
+    def ram(self, step: str) -> tuple[int, int]:
+        cap, need = RAM.get(step, DEFAULT_RAM)
+        return (self.args.max_ram_gb, min(need, self.args.max_ram_gb)) if self.args.max_ram_gb > 0 else (cap, need)
+
+    def cap(self, step: str, cmd: list) -> list[str]:
+        """``cmd`` in a unit of its own, so that a runaway test cannot take the desktop, or the gate, down with it."""
+        cmd = [str(c) for c in cmd]
+        if not self.capped:
+            return cmd
+        return ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={self.ram(step)[0]}G", "-p", "MemorySwapMax=0",
+                *cmd]
+
+    def wait_for_room(self, step: str) -> str:
+        """Wait until the machine has room for ``step``. Returns why not, or ''."""
+        need, deadline, told = self.ram(step)[1], time.time() + WAIT_MIN * 60, False
+        while True:
+            free, others = free_ram_gb(), gpu_jobs()
+            why = f"{free:.0f} GB RAM free, needs {need}" if free < need else \
+                  f"another program is using the GPU ({others[0]})" if others else ""
+            if not why or time.time() > deadline:
+                return why and f"{why}; gave up after {WAIT_MIN} minutes"
+            if not told:
+                print(f"waiting: {why}\n{'':17}", end="", flush=True)
+                told = True
+            time.sleep(5)
+
+    def pytest(self, step: str, args: list, timeout_min: float, compare: bool = True, **env: str):
         code, text = self.run(step, [sys.executable, "-m", "pytest", "-q", "-rfEs", *args], timeout_min,
                               child_env(**env))
         tail = [ln for ln in text.splitlines() if re.search(r"\b\d+ (passed|failed|skipped|error)", ln)]
         detail = re.sub(r"^=+ | =+$", "", tail[-1]) if tail else f"exit code {code}"
         failed = sorted({ln.split(" - ")[0].split(" ", 1)[1] for ln in text.splitlines()
                          if ln.startswith(("FAILED ", "ERROR "))})
+        if code in (137, -signal.SIGKILL):
+            return FAIL, f"killed: out of memory? (cap {self.ram(step)[0]} GB; see also memguard's log)", failed
         if code == 0 and not re.search(r"\b\d+ passed", detail):
             return FAIL, f"no test passed ({detail})", failed
+        if code == 0 and NARROWING.search(os.environ.get("PYTEST_ADDOPTS", "")):
+            return SKIP, f"PYTEST_ADDOPTS left tests out: {detail}", [os.environ["PYTEST_ADDOPTS"]]
+        if code and failed and compare:
+            detail, failed = self.compare(step, args, detail, failed, env)
         return (PASS if code == 0 else FAIL), detail, failed
+
+    def compare(self, step: str, args: list, detail: str, failed: list[str], env: dict) -> tuple[str, list[str]]:
+        """Run the failed tests on the base commit as well and say which failures are new. This changes no verdict."""
+        try:
+            sha = git("merge-base", "HEAD", self.args.base)
+            if git("rev-parse", "HEAD") == sha and not git("status", "--porcelain"):
+                return detail, failed
+            native = ["python/freetoken/kernel/csrc", "setup.py"]
+            if INFER and git("diff", "--name-only", sha, "--", *native):
+                return f"{detail}; not compared with {self.args.base}, whose compiled extensions differ", failed
+        except subprocess.CalledProcessError:
+            return detail, failed
+        record = STORE / f"base-{NAME}-{sha[:12]}-{step}.json"
+        known = json.loads(record.read_text()) if record.exists() else {}
+        todo = [t for t in failed if t not in known]
+        if todo:
+            with tempfile.TemporaryDirectory(prefix="gate-base-", dir=OUT) as tmp:
+                archive = subprocess.run(["git", "-C", str(ROOT), "archive", sha], capture_output=True, check=True)
+                subprocess.run(["tar", "x", "-C", tmp], input=archive.stdout, check=True)
+                for so in SRC.rglob("*.so"):
+                    dest = Path(tmp) / so.relative_to(ROOT)
+                    if dest.parent.is_dir():
+                        shutil.copy2(so, dest)
+                options = [a for a in args if a.startswith("--hypothesis-seed")]
+                base_env = child_env(**env)
+                base_env["PYTHONPATH"] = str(Path(tmp) / SRC.relative_to(ROOT))
+                # pytest runs nothing at all when one of the names does not exist, so ask for the names first.
+                files = sorted({f for t in todo if (Path(tmp) / (f := t.split("::")[0])).is_file()})
+                pytest = [sys.executable, "-m", "pytest", "-q"]
+                _, text = self.run(f"{step}-base", [*pytest, "--collect-only", *files], 10, base_env, Path(tmp)) \
+                    if files else (0, "")
+                todo = sorted(set(todo) & set(text.splitlines()))
+                _, text = self.run(f"{step}-base", [*pytest, "-rA", *options, *todo], 30, base_env, Path(tmp)) \
+                    if todo else (0, "")
+            # A test that does not exist on the base, or did not get to run there, is not recorded and counts as new.
+            for word, result in (("PASSED ", True), ("FAILED ", False), ("ERROR ", False)):
+                known |= {t: result for ln in text.splitlines() if ln.startswith(word)
+                          for t in todo if ln[len(word):].split(" - ")[0].strip() == t}
+            save(record, known)
+        old = [t for t in failed if known.get(t) is False]
+        new = [t for t in failed if t not in old]
+        return (f"{detail}; {len(new)} NEW, {len(old)} also fail on {self.args.base} {sha[:7]}",
+                [f"NEW  {t}" for t in new] + [f"old  {t}" for t in old])
 
     # ---------------------------------------------------------------------------------------------- steps
 
@@ -220,8 +319,9 @@ class Gate:
             port = s.getsockname()[1]
         log = self.logs / "real-model.log"
         with open(log, "w") as f:
-            proc = subprocess.Popen([sys.executable, "-m", "freetoken.ruskin_serve", model, "--host", "127.0.0.1",
-                                     "--port", str(port)], cwd=ROOT, env=child_env(), stdout=f,
+            proc = subprocess.Popen(self.cap("real-model", [sys.executable, "-m", "freetoken.ruskin_serve", model,
+                                                            "--host", "127.0.0.1", "--port", port]),
+                                    cwd=ROOT, env=child_env(), stdout=f,
                                     stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 base, deadline = f"http://127.0.0.1:{port}/v1", time.time() + 30 * 60
@@ -287,22 +387,34 @@ class Gate:
         level = self.args.level
         start = time.time()
         # Another commit's tests must not be credited to this one: note what the tree is now and check at the end.
-        state = tree_state()
+        state, code = tree_state(), fingerprint(self.args.model)
         for step in STEPS[level]:
             print(f"  {step:<15}", end="", flush=True)
             t = time.time()
+            saved = STORE / f"pass-{NAME}-{step}-{code}.json"
+            reuse = step in REUSABLE and level != "release" and not self.args.fresh and earlier_pass(saved)
             try:
-                status, detail, items = getattr(self, step.replace("-", "_"))()
+                if reuse:
+                    status, detail, items = PASS, f"reused, same code as {reuse['commit'][:10]}: {reuse['detail']}", []
+                elif step in REUSABLE | {"fuzz-nightly"} and (why := self.wait_for_room(step)):
+                    status, detail, items = SKIP, why, []
+                else:
+                    t = time.time()
+                    status, detail, items = getattr(self, step.replace("-", "_"))()
             except Exception as e:  # noqa: BLE001 - a crash in the gate is a failed gate
                 status, detail, items = FAIL, f"gate error: {e!r}", []
-            self.results.append(dict(step=step, status=status, detail=detail, items=items,
+            self.results.append(dict(step=step, status=status, detail=detail, items=items, reused=bool(reuse),
                                      seconds=round(time.time() - t, 1)))
             print(f"{status:<8} {(time.time() - t) / 60:5.1f} min  {detail}")
             for item in items:
                 print(f"{'':17}- {item}")
             if step == "imports" and status == FAIL:
                 break
-        moved = tree_state() != state
+        moved = tree_state() != state or fingerprint(self.args.model) != code
+        for r in self.results:
+            if r["step"] in REUSABLE and r["status"] == PASS and not r["reused"] and not moved:
+                save(STORE / f"pass-{NAME}-{r['step']}-{code}.json",
+                     dict(commit=state[0], detail=r["detail"], time=time.time()))
         statuses = {r["status"] for r in self.results}
         verdict = "FAIL" if FAIL in statuses else "INCOMPLETE" if SKIP in statuses or moved else "PASS"
         if moved:
@@ -313,6 +425,9 @@ class Gate:
                       finished=time.strftime("%Y-%m-%dT%H:%M:%S%z"), steps=self.results)
         path = OUT / f"{sha[:10]}{'-dirty' if dirty else ''}-{level}.json"
         path.write_text(json.dumps(report, indent=2) + "\n")
+        if not any(r["reused"] for r in self.results):
+            times = STORE / f"minutes-{NAME}-{level}.json"
+            save(times, (load(times, []) + [report["minutes"]])[-5:])
         print(f"\n{verdict}  {NAME} {level} gate on {sha[:10]}{' + uncommitted changes' if dirty else ''} "
               f"in {report['minutes']} min\n  report {path}\n  logs   {self.logs}")
         if self.args.post:
@@ -342,6 +457,80 @@ def fetch(url: str, body: dict | None = None, timeout: float = 60) -> dict:
         return json.load(r)
 
 
+def load(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def earlier_pass(path: Path) -> dict | None:
+    record = load(path, None)
+    return record if record and time.time() - record["time"] < REUSE_DAYS * 86400 else None
+
+
+def fingerprint(model: str) -> str:
+    """Everything a test result may depend on: all files but documentation, compiled extensions, packages, GPU,
+    settings and the model. When in doubt a file counts, so a wrong guess costs time and never hides a failure."""
+    files = set(git("ls-files", "--cached", "--others", "--exclude-standard").splitlines())
+    files = {f for f in files if not DOCS.search(f)} | {str(p.relative_to(ROOT)) for p in SRC.rglob("*.so")
+                                                        if OUT not in p.parents and "build" not in p.parts}
+    h = hashlib.sha256()
+    for f in sorted(files):
+        path = ROOT / f
+        h.update(f"{f}\0".encode())
+        h.update(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"missing")
+    gpu = subprocess.run(["nvidia-smi", "--query-gpu=uuid,driver_version", "--format=csv,noheader"], capture_output=True,
+                         text=True).stdout
+    packages = sorted(f"{d.name}=={d.version}" for d in importlib.metadata.distributions())
+    settings = sorted(f"{k}={v}" for k, v in os.environ.items() if not k.startswith(("RUSKIN_GATE", "GATE_")) and
+                      re.match(r"(FREETOKEN|RUSKIN|HARNESS|PYTEST|TRITON|TORCH|PYTORCH|CUDA|TVM|FLASHINFER|HF)_|LD_", k))
+    weights = Path(model)
+    stat = [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(weights.parent.glob("*.gguf"))] \
+        if model and weights.is_file() else []
+    h.update(json.dumps([sys.version, gpu, packages, settings, model, stat]).encode())
+    return h.hexdigest()[:24]
+
+
+def free_ram_gb() -> float:
+    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
+
+
+def gpu_jobs() -> list[str]:
+    """Programs computing on the GPU. The desktop's own (a browser, say) hold little memory and do not count."""
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,name,used_memory", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True).stdout
+    rows = [ln.split(", ") for ln in out.splitlines()]
+    return [f"pid {r[0]}, {Path(r[1]).name}" for r in rows if len(r) == 3 and r[2].isdigit() and int(r[2]) > 500]
+
+
+def lock_status() -> str:
+    """Who holds the GPU lock. '' when it is free."""
+    with open(LOCK, "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return ""
+        except BlockingIOError:
+            f.seek(0)
+            text = f.read()
+    try:
+        who = json.loads(text)
+        os.kill(who["pid"], 0)
+    except (ValueError, OSError):
+        return "a job other than the gate holds the GPU lock"
+    usual = load(STORE / f"minutes-{who['repo']}-{who['level']}.json", [])
+    ran = (time.time() - who["start"]) / 60
+    left = f"usually takes {sorted(usual)[len(usual) // 2]:.0f} min" if usual else "no earlier times"
+    return f"{who['repo']} {who['level']} gate in {who['path']} (pid {who['pid']}), {ran:.0f} min in, {left}"
+
+
 def tree_state() -> tuple[str, str, str]:
     return git("rev-parse", "HEAD"), git("status", "--porcelain"), git("diff", "HEAD")
 
@@ -366,31 +555,38 @@ def post(report: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("level", choices=list(STEPS))
+    ap.add_argument("level", choices=[*STEPS, "status"])
     ap.add_argument("--model", default=os.environ.get("GATE_MODEL", ""), help="local GGUF (shard 1) for the real-model step")
-    ap.add_argument("--base", default="origin/main", help="branch that fuzz-coverage compares with")
-    ap.add_argument("--max-ram-gb", type=int, default=int(os.environ.get("GATE_MAX_RAM_GB", "14")),
-                    help="memory cap for the whole gate (systemd-run); 0 = none")
+    ap.add_argument("--base", default="origin/main", help="branch that fuzz-coverage and failed tests are compared with")
+    ap.add_argument("--fresh", action="store_true", help="run every step, also those that passed on the same code")
+    ap.add_argument("--max-ram-gb", type=int, default=int(os.environ.get("GATE_MAX_RAM_GB", "-1")),
+                    help="memory cap for every step (systemd-run) in place of the built-in ones; 0 = none")
     ap.add_argument("--post", action="store_true", help="record the result on the commit in GitHub (needs gh)")
     args = ap.parse_args()
+    if args.level == "status":
+        print(lock_status() or "The GPU lock is free.")
+        return 0
 
     if not gpu_name():
         sys.exit("gate: no NVIDIA GPU here. Without one, run the CPU tests listed in CONTRIBUTING.md.")
-    if args.max_ram_gb and shutil.which("systemd-run") and "RUSKIN_GATE_CAPPED" not in os.environ:
-        # A runaway test must not take the desktop down with it.
-        os.environ["RUSKIN_GATE_CAPPED"] = "1"
-        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={args.max_ram_gb}G",
-                                  sys.executable, *sys.argv])
     OUT.mkdir(exist_ok=True)
     (OUT / ".gitignore").write_text("*\n")
-    lock = open(Path(tempfile.gettempdir()) / f"ruskin-gate-{os.getuid()}.lock", "w")
+    lock = open(LOCK, "a+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print("Another gate is using the GPU; waiting for it.", flush=True)
+        print(f"Waiting for the GPU: {lock_status()}", flush=True)
         fcntl.flock(lock, fcntl.LOCK_EX)
-    print(f"{NAME} {args.level} gate", flush=True)
-    return Gate(args).main()
+    lock.truncate(0)
+    lock.write(json.dumps(dict(repo=NAME, level=args.level, path=str(ROOT), pid=os.getpid(), start=time.time())))
+    lock.flush()
+    try:
+        usual = load(STORE / f"minutes-{NAME}-{args.level}.json", [])
+        print(f"{NAME} {args.level} gate" + (f" (recent full runs: {', '.join(map(str, usual))} min)" if usual else ""),
+              flush=True)
+        return Gate(args).main()
+    finally:
+        lock.truncate(0)
 
 
 if __name__ == "__main__":

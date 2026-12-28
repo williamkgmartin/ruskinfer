@@ -14,6 +14,8 @@ GATE_MODEL=/path/model.gguf python scripts/gate.py release   # before a tag
 
 Hosted CI has no GPU: it skips the kernels, engine and MoE tests entirely, so green CI alone proves little. `INCOMPLETE` means a step did not run; it is not a pass. Report the gate's verdict as printed, including failures that were there before your change.
 
+A `merge` gate takes about 6 minutes on a laptop RTX 4060, longer in the first run after kernels change. Do not reserve more time than `python scripts/gate.py status` shows. The gate waits for the GPU lock and for free RAM by itself, reuses steps that already passed on the same code (so documentation edits are cheap), and marks failures as `NEW` or `old` by trying them on the base commit. An `old` failure still fails the gate. Do not leave tests out with `PYTEST_ADDOPTS`: the result is then `INCOMPLETE`.
+
 A new checkout has no compiled extensions, and many tests need them. Build them first (needs `nvcc` and `ninja`):
 
 ```bash
