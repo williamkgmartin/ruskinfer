@@ -534,17 +534,20 @@ def plan_serve(
         steps = int(_extract_flag_arg(extra_args or (), "--speculative-num-steps") or mtp_steps) if use_mtp else 0
         cache_tokens = max(8192, requests * (1 + steps) * 2052)
         host_vram_gb = kv_gb / 10 + cache_tokens * _QWEN4_KV_BYTES_PER_TOKEN / GiB
-        if fits_resident:
-            on_gpu = kv_gb <= spare_vram - ms.expert_gb
-        else:
-            # Host K/V costs ~9% decode speed at equal expert slots, and slots beyond half the memory gain about as much
-            on_gpu = kv_gb <= spare_vram / 2
         host_ok = (
             explicit_storage in (None, "host") and kv_dtype == "auto" and moe_strategy in ("hybrid", "offload") and not mapped
             and not hw.is_wsl  # WSL2 caps pinned memory, which the experts need
             and host_vram_gb <= kv_gb / 2
-            and kv_gb <= hw.ram_avail_gb - ms.expert_gb - ms.lora_ram_gb - 4.0
+            # the server's processes take ~3 GB more, and ~3 GB must stay free for the rest of the machine
+            and kv_gb <= hw.ram_avail_gb - ms.expert_gb - ms.lora_ram_gb - 6.0
         )
+        # Reading K/V from host RAM costs ~10% decode speed at equal expert slots, so the slots it frees must be worth more.
+        # On a T4 with 10.5 GB free (K/V would take 48%) host RAM was 6% faster, with 12 GB (37%) the two tied, with 14 GB
+        # the GPU was 9% faster. Without host RAM, half is what the engine allows a default context (KV_TARGET_SHARE).
+        if fits_resident:
+            on_gpu = kv_gb <= spare_vram - ms.expert_gb
+        else:
+            on_gpu = kv_gb <= spare_vram * (0.4 if host_ok else 0.5)
         if ctx > 65536 and (host_ok or (on_gpu and not kv_on_host)):
             resolved_max_seq_len, kv_on_host = ctx, kv_on_host or not on_gpu
 

@@ -1044,8 +1044,12 @@ def test_ruskin_serve_puts_a_long_qwen4_context_in_host_ram(monkeypatch):
     assert "in host RAM" in plan_serve("/m/q4.gguf", hw8, q4).summary
     # room on the GPU: K/V stay there
     assert got(hw_l4) == got(hw80) == ("131072", None)
+    # measured on a T4: host RAM is faster with 10.5 GB of free VRAM, no better with 12 GB
+    assert got(dataclasses.replace(hw8, vram_total_gb=12.0, vram_free_gb=10.5)) == ("131072", "host")
+    assert got(dataclasses.replace(hw8, vram_total_gb=12.0, vram_free_gb=10.5, ram_avail_gb=25.0)) == ("131072", None)
+    assert got(dataclasses.replace(hw8, vram_total_gb=16.0, vram_free_gb=12.0)) == ("131072", None)
     # too little free RAM, pinned memory capped, or a format RAM does not hold: 64K on the GPU
-    assert got(dataclasses.replace(hw8, ram_avail_gb=22.0)) == ("65536", None)
+    assert got(dataclasses.replace(hw8, ram_avail_gb=25.0)) == ("65536", None)
     assert got(dataclasses.replace(hw8, is_wsl=True)) == ("65536", None)
     assert got(hw8, kv_dtype="int8_per_token_head") == ("65536", None)
     assert got(hw8, dataclasses.replace(q4, context_length=32768)) == ("32768", None)

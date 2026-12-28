@@ -203,12 +203,25 @@ in pinned host RAM (20 KB per token, 2.5 GiB for 131,072 tokens), and the GPU ke
   so it copies one layer at a time.
 
 The attention output is bit-identical to K and V on the GPU. The gain is expert
-slots: at 131,072 tokens K and V would take most of an 8 GB card's expert cache.
-At 65,536 tokens and below they are small enough that the GPU is the faster
-place, so `ruskin-serve` chooses host RAM only for longer contexts that do not
-fit on the GPU next to the experts.
+slots; the price is about 10% of decode speed at equal slots. So host RAM wins
+where K and V would take a large share of the memory they compete for with the
+experts. Qwen4-35B-A3B (`UD-IQ4_XS`) with a 131,072-token context on a T4, whose
+free memory a second process limits to the size in the first column (tok/s,
+mean of three 500-token prompts, then one 30,000-token prompt; 9, 10.5 and
+12 GB are means of two runs in mirrored order):
 
-RESULTS
+| Free GPU memory | Slots, GPU | Slots, host | Short, GPU | Short, host | 30K, GPU | 30K, host |
+|---|---|---|---|---|---|---|
+| 7.5 GB | 512 (context cut to 112,512) | 1577 | 29.7 | 36.4 | 25.1 | 29.1 |
+| 9 GB | 1110 | 2428 | 36.2 | 41.1 | 29.5 | 33.3 |
+| 10.5 GB | 1393 | 2564 | 38.6 | 40.9 | 30.2 | 31.8 |
+| 12 GB | 2339 | 3509 | 43.9 | 43.3 | 34.4 | 33.0 |
+| 14 GB | 3296 | 4466 | 47.8 | 43.6 | 37.5 | 35.9 |
+
+`ruskin-serve` therefore uses host RAM for contexts over 65,536 tokens when K and
+V would take more than 40% of that memory and enough RAM is free: about 25 GiB
+before the start for this model. The server then uses about 22 GiB. With less
+free RAM the default context is 65,536 tokens on the GPU.
 
 ## For developers: where to look
 
