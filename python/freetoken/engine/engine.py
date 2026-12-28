@@ -30,7 +30,7 @@ from freetoken.moe.host_banks import PinFailed
 from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_config, locked_pool_tags, settle_banks, staging_reserve
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
-from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
+from freetoken.utils import div_ceil, align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
@@ -599,6 +599,10 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
+        if host_kv := _host_kv_bytes(config):
+            from freetoken.kvcache.host_kv import claim_host_kv
+
+            claim_host_kv(host_kv)
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if hasattr(self.model, "prepare_for_runtime"):
@@ -2009,7 +2013,8 @@ def _host_kv_bytes(config) -> int:
     """Host RAM that --kv-storage host pins for K and V."""
     if getattr(config, "kv_storage", "gpu") != "host":
         return 0
-    tokens = config.num_page_override * config.page_size if config.num_page_override else config.kv_reserve_tokens
+    pages = config.num_page_override or div_ceil(config.kv_reserve_tokens, config.page_size)
+    tokens = (pages + 1) * config.page_size  # + 1 for the dummy page
     return tokens * resolve_pool_class(config.model_config).host_bytes_per_token(config)
 
 

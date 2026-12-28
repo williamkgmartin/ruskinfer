@@ -9,7 +9,22 @@ same split.
 
 from __future__ import annotations
 
+import math
+
 import torch
+
+
+_claimed: list[torch.Tensor] = []
+
+
+def claim_host_kv(nbytes: int) -> None:
+    """Pin ``nbytes`` now for the next ``alloc_host_kv``.
+
+    The engine calls this before it loads the experts, while RAM is free. Pinned after them, a 128K context's 2.5 GiB must
+    evict that much file cache at once, which stalled a 32 GB machine for seconds; the experts arrive at disk speed."""
+    from freetoken.kernel.pinned import alloc_pinned_tensor
+
+    _claimed[:] = [alloc_pinned_tensor(nbytes, dtype=torch.uint8)]
 
 
 def alloc_host_kv(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -18,7 +33,13 @@ def alloc_host_kv(shape: tuple[int, ...], dtype: torch.dtype, device: torch.devi
     torch's own pinned allocator rounds up to a power of two, 4 GB for the 2.6 GB of a 128K context."""
     from freetoken.kernel.pinned import alloc_pinned_tensor, device_ptr
 
-    host = alloc_pinned_tensor(*shape, dtype=dtype)
+    nbytes = math.prod(shape) * dtype.itemsize
+    claimed = _claimed.pop() if _claimed else None
+    if claimed is not None and nbytes <= claimed.numel():
+        host = claimed[:nbytes].view(dtype).view(shape)
+    else:
+        claimed = None  # too small: free it before allocating again
+        host = alloc_pinned_tensor(*shape, dtype=dtype)
     alias = torch.empty(0, dtype=dtype, device=device)  # its device has an index, which a storage needs
     storage = torch._C._construct_storage_from_data_pointer(device_ptr(host), alias.device, host.numel() * host.element_size())
     return host, alias.set_(storage, 0, shape)

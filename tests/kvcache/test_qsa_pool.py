@@ -335,8 +335,8 @@ def test_host_kv_counts_against_the_pin_budget(monkeypatch):
     monkeypatch.setattr(engine_module, "resolve_pool_class", lambda mc: QSAKVCache)
     per_token = QSAKVCache.host_bytes_per_token(_host_config())
     assert engine_module._host_kv_bytes(_host_config(kv_storage="gpu")) == 0
-    assert engine_module._host_kv_bytes(_host_config()) == 4096 * per_token
-    assert engine_module._host_kv_bytes(_host_config(num_page_override=10)) == 640 * per_token
+    assert engine_module._host_kv_bytes(_host_config()) == (4096 + 64) * per_token
+    assert engine_module._host_kv_bytes(_host_config(num_page_override=10)) == (640 + 64) * per_token
 
 
 def test_auto_cache_keeps_host_pages_at_the_reserve(monkeypatch):
@@ -403,3 +403,20 @@ def test_group_cache_serves_current_rows_under_random_rewrites_and_evictions(mon
             cached = table[0, slot // ratio].long()
             assert (cached >= 0).all(), f"seed {seed}: a group of this step is not resident"
             assert torch.equal(ck[cached, slot % ratio], k_rows[slot]) and torch.equal(cv[cached, slot % ratio], v_rows[slot])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_pool_uses_the_claimed_memory():
+    from freetoken.engine.engine import _host_kv_bytes
+    from freetoken.kvcache import create_kv_pool, host_kv
+
+    config = _host_config(kv_reserve_tokens=250)
+    mc = config.model_config
+    mc.num_kv_heads, mc.head_dim, mc.dsv4_args = 2, 64, None
+    for pages, reused in ((4, True), (5, False)):  # 250 tokens are 4 pages; a pool that needs more allocates its own
+        host_kv.claim_host_kv(_host_kv_bytes(config))
+        claimed = host_kv._claimed[0].data_ptr()
+        pool = create_kv_pool(config, pages, torch.device("cuda"), torch.bfloat16)
+        assert not reused or pool._host.data_ptr() == claimed
+        assert not host_kv._claimed and pool._host.is_pinned() and not pool._kv_buffer.any()
+        assert pool._host.shape[2] == pages + 1
