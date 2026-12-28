@@ -135,6 +135,9 @@ def _rmsnorm(input, weight, eps, out, gemma: bool):
         # input, so this path is out-of-place only.
         assert out is None, "rmsnorm on <2D/>3D input must be out-of-place"
         return _rmsnorm(input.reshape(-1, H), weight, eps, None, gemma).reshape(input.shape)
+    if input.numel() == 0:  # torch gives empty tensors strides that the checks below reject
+        assert out is None or out.shape == input.shape
+        return torch.empty_like(input) if out is None else out
     if input.stride(-1) != 1 and H != 1:  # the kernel reads the norm axis at unit stride (as flashinfer requires)
         input = input.contiguous()
     if out is not None and out.stride(-1) != 1 and H != 1:
@@ -174,6 +177,8 @@ def _fused_add_rmsnorm(input, residual, weight, eps, gemma: bool):
     assert input.shape == residual.shape
     H = input.shape[-1]
     assert 2 <= input.ndim <= 3
+    if input.numel() == 0:
+        return
     if H != 1 and (input.stride(-1) != 1 or residual.stride(-1) != 1):  # in place, so it cannot go through a copy
         raise ValueError("fused_add_rmsnorm: input and residual must have a unit-stride last dim")
     A, B, sxa, sxb = _leading(input)
