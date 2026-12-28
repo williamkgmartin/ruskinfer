@@ -1025,7 +1025,7 @@ def test_ruskin_serve_reserves_kv_for_the_context_it_announces(monkeypatch):
     assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "65536"
     hf = ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False, context_length=262144)
     p = plan_serve("/m/hf-moe", hw8, hf)
-    assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "32768"
+    assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "65536"
 
 
 def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeypatch):
@@ -1034,9 +1034,9 @@ def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeyp
     q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False, context_length=262144)
 
     p = plan_serve("/m/q4.gguf", hw8, q4)
-    assert _flag(p, "--kv-reserve-tokens") == "32768" and _flag(p, "--kv-reserve-min-tokens") == "16640"
-    assert "ctx=32768 (less if" in p.summary
-    for kw in (dict(max_seq_len=65536), dict(extra_args=["--max-seq-len-override", "65536"]), dict(extra_args=["--kv-reserve-tokens", "9000"])):
+    assert _flag(p, "--kv-reserve-tokens") == "65536" and _flag(p, "--kv-reserve-min-tokens") == "16640"
+    assert "ctx=65536 (less if" in p.summary
+    for kw in (dict(max_seq_len=32768), dict(extra_args=["--max-seq-len-override", "32768"]), dict(extra_args=["--kv-reserve-tokens", "9000"])):
         p = plan_serve("/m/q4.gguf", hw8, q4, **kw)
         assert _flag(p, "--kv-reserve-min-tokens") is None and "less if" not in p.summary
 
@@ -1045,7 +1045,10 @@ def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeyp
     p = plan_serve("/m/q4.gguf", hw8, q4)
     assert _flag(p, "--max-seq-len-override") == _flag(p, "--kv-reserve-tokens") == _flag(p, "--kv-reserve-min-tokens") == "8192"
     # unknown (a hub id): the engine refuses a context beyond the model's, so keep the smaller default
-    assert _flag(plan_serve("org/moe", hw8, ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False)), "--max-seq-len-override") == "16640"
+    unknown = ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    assert _flag(plan_serve("org/moe", hw8, unknown), "--max-seq-len-override") == "16640"
+    assert _flag(plan_serve("org/moe", hw_l4, unknown), "--max-seq-len-override") == "32768"
 
 
 def test_inspect_model_reads_the_trained_context(tmp_path):

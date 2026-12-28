@@ -881,7 +881,7 @@ def parse_args(
         type=int,
         default=ServerArgs.kv_reserve_min_tokens,
         help=(
-            "Make --kv-reserve-tokens a target: KV takes at most a quarter of the expert + KV memory, "
+            "Make --kv-reserve-tokens a target: KV takes at most half of the expert + KV memory, "
             "but at least this many tokens. Default: reserve --kv-reserve-tokens whatever it costs."
         ),
     )

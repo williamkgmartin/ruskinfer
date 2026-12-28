@@ -430,11 +430,12 @@ def plan_serve(
     else:
         max_extend = 8192
     if max_seq_len is None:
-        resolved_max_seq_len = 32768 if vram_avail <= 24.0 else 65536
+        resolved_max_seq_len = 65536  # coding agents need a long context
         if ms.context_length > 0:
             resolved_max_seq_len = min(resolved_max_seq_len, ms.context_length)
-        elif vram_avail <= 12.0:
-            resolved_max_seq_len = 16640  # the engine refuses a context beyond the model's, so do not guess high
+        elif vram_avail <= 24.0:
+            # the engine refuses a context beyond the model's, so do not guess high
+            resolved_max_seq_len = 16640 if vram_avail <= 12.0 else 32768
     else:
         resolved_max_seq_len = max_seq_len
     explicit_ctx = _extract_flag_arg(extra_args or (), "--max-seq-len-override")
@@ -697,7 +698,7 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-seq-len", type=int, default=None,
-                    help="Max context length (default: 32768 up to 24 GiB of available VRAM, 65536 above, up to the model's own limit; lowered towards 16640 where its KV cache would take over a quarter of the memory it shares with the expert cache)")
+                    help="Max context length (default: 65536, up to the model's own limit; lowered towards 16640 where its KV cache would take over half of the memory it shares with the expert cache)")
     ap.add_argument("--kv-cache-dtype", default="auto")
     ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable native MTP speculative decoding")
     ap.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Print resolved plan and exit without serving")

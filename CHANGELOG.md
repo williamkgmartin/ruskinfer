@@ -5,7 +5,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- `ruskin-serve` defaults to a 32,768-token context on GPUs with up to 12 GB of available VRAM (was 16,640). On all GPUs the default is lowered towards 16,640 where its KV cache would take more than a quarter of the memory it shares with the expert cache, and it stays within the model's own context length. `--max-seq-len` is not subject to that quarter. On prompts of 500 and 4,000 tokens, Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 3% slower at 32,768 than with the old 8,192-token reserve (about 8% at 65,536); other models were not measured.
+- `ruskin-serve` defaults to a 65,536-token context, a length coding agents can work in (was 16,640 on GPUs with up to 12 GB of available VRAM and 32,768 up to 24 GB). Where the model's own limit cannot be read the old defaults stay. The default is lowered towards 16,640 where its KV cache would take more than half of the memory it shares with the expert cache, and it stays within the model's own context length. `--max-seq-len` is not subject to that limit. On prompts of 500 and 4,000 tokens, Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 8% slower at 65,536 than with the old 8,192-token reserve (about 3% at 32,768); other models were not measured.
 - New engine flag `--kv-reserve-min-tokens`, which makes `--kv-reserve-tokens` such a target.
 
 ### Fixed

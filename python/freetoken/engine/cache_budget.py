@@ -110,7 +110,7 @@ def required_bytes(
 
 # Largest part of the expert + KV budget that a KV reserve with --kv-reserve-min-tokens takes. KV bytes per token differ
 # widely between models, so a token count alone cannot bound what a context costs in expert slots.
-KV_TARGET_SHARE = 0.25
+KV_TARGET_SHARE = 0.5
 
 
 def plan_cache_budget(
