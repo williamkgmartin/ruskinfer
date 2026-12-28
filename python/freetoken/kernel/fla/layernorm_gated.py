@@ -248,6 +248,8 @@ def rms_norm_gated(
     """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
 
     x_shape_og = x.shape
+    if x.numel() == 0:  # torch gives empty tensors strides that _layer_norm_fwd rejects
+        return torch.empty_like(x)
     # reshape input data into 2D tensor
     x = x.reshape(-1, x.shape[-1])
     if x.stride(-1) != 1 and x.shape[-1] != 1:
