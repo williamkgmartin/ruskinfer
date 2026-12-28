@@ -1119,13 +1119,14 @@ def _check_turing_launches_fit():
     keys, kv_heads, group = 64, 2, 4
     indices = torch.arange(keys, dtype=torch.int32, device="cuda")
     for head_dim in (128, 256, 512):
-        for fmt in (NONE, KV_FORMATS["int8_per_token_head"]):
-            cache = torch.zeros(keys, kv_heads, head_dim, device="cuda", dtype=fmt.elem_store_dtype or torch.bfloat16)
+        # --dtype auto serves float16 on Turing; quantized K/V needs bfloat16
+        for fmt, dtype in ((NONE, torch.bfloat16), (NONE, torch.float16), (KV_FORMATS["int8_per_token_head"], torch.bfloat16)):
+            cache = torch.zeros(keys, kv_heads, head_dim, device="cuda", dtype=fmt.elem_store_dtype or dtype)
             scale = torch.ones(keys, kv_heads, device="cuda") if fmt.quantized else None
             kv_args = dict(kv_format=fmt, k_scale=scale, v_scale=scale)
             for rows in (1, 8):
-                case = (head_dim, fmt.name, rows)
-                q = torch.zeros(rows, kv_heads * group, head_dim, device="cuda", dtype=torch.bfloat16)
+                case = (head_dim, fmt.name, dtype, rows)
+                q = torch.zeros(rows, kv_heads * group, head_dim, device="cuda", dtype=dtype)
                 mid = torch.empty(rows, kv_heads * group, 64, head_dim, device="cuda")
                 attention.decode_paged_attention(
                     q, cache, cache, ints(0, keys), indices, indices[-rows:], mid, mid[..., 0], 1.0,
@@ -1133,7 +1134,7 @@ def _check_turing_launches_fit():
                 )
             extend = q[:, :kv_heads].contiguous()
             for split in ({}, dict(k_extend=extend, v_extend=extend)):
-                case = (head_dim, fmt.name, bool(split))
+                case = (head_dim, fmt.name, dtype, bool(split))
                 attention.extend_paged_attention(
                     q, cache, cache, ints(0, rows), ints(0, keys), indices, ints(keys - rows), rows, 1.0, **split, **kv_args,
                 )

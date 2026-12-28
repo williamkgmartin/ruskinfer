@@ -393,7 +393,9 @@ class DiskRowTable:
             try:
                 yield
             except BaseException:
-                self._failed = True
+                # an eager forward has no WAIT pending; after a failed launch the flag may be set with none to consume it
+                if use_graph:
+                    self._failed = True
                 raise
             finally:
                 try:

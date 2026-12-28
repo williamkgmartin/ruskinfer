@@ -175,7 +175,8 @@ def _select_extend_tile(head_dim: int, block_d: int, smem_optin: int) -> tuple[i
 
 
 def _pre_ampere_split_extend_tile(block_d: int) -> tuple[int, int]:
-    """``(BLOCK_M, BLOCK_N)`` of the split kernel on Turing for every K/V format: the fastest on a T4 of the tiles that fit its 64 KB.
+    """``(BLOCK_M, BLOCK_N)`` of the split kernel on Turing: the fastest on a T4 of the tiles that fit its 64 KB. Quantized K/V fits with bfloat16 only,
+    the one dtype the engine accepts for it.
 
     The kernel holds two K and two V tiles there, and tl.dot is scalar code whose wider tiles spill registers.
     """

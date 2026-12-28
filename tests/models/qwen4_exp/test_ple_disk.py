@@ -345,6 +345,31 @@ def test_eager_fill_does_not_overwrite_an_in_flight_lookup(tmp_path):
 
 
 @requires_cuda
+def test_failed_prefill_leaves_the_table_usable_on_turing(tmp_path, monkeypatch):
+    """The scheduler recovers from an OOM in an eager forward; only a graph launch can leave the wait flag in doubt."""
+    from freetoken.kernel.row_store import probe_wait_sync
+
+    if not probe_wait_sync("auto", torch.device("cuda")):
+        pytest.skip("stream memops unavailable")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    disk, oracle, _ = _make_table(tmp_path)
+    assert disk._worker is not None
+    prompt = [3, 4, EOS, 5]
+    req = SimpleNamespace(input_ids=torch.tensor(prompt, dtype=torch.int32), device_len=4, cached_len=0)
+    batch = SimpleNamespace(is_decode=False, padded_reqs=[req])
+    with pytest.raises(torch.OutOfMemoryError), disk.forward_host_ctx(batch, use_graph=False):
+        raise torch.OutOfMemoryError("CUDA out of memory (injected)")
+    ids = _embedding().row_ids(_meta([prompt], [[EOS, EOS]])).cuda()
+    with disk.forward_host_ctx(batch, use_graph=False):
+        assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+    with pytest.raises(torch.OutOfMemoryError), disk.forward_host_ctx(batch, use_graph=True):
+        raise torch.OutOfMemoryError("CUDA out of memory (injected)")
+    with pytest.raises(RuntimeError, match="recreate the engine"), disk.forward_host_ctx(batch, use_graph=False):
+        pass
+
+
+@requires_cuda
 def test_graph_sync_protocol(tmp_path, monkeypatch):
     disk, oracle, args = _make_table(tmp_path)
     emb = _embedding()
