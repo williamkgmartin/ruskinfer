@@ -7,19 +7,8 @@ import triton.language as tl
 
 from freetoken.kernel.fla.index import prepare_chunk_indices
 from freetoken.kernel.fla.op import safe_exp
-from freetoken.kernel.fla.utils import (
-    autotune_cache_kwargs,
-    is_tf32_supported,
-)
+from freetoken.kernel.fla.utils import autotune_cache_kwargs
 from freetoken.kernel.fla.wy_fast import recompute_w_u_fwd
-
-# TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
-# The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
-if is_tf32_supported:
-    _MERGE_DOT_PRECISION = tl.constexpr("tf32")
-else:
-    _MERGE_DOT_PRECISION = tl.constexpr("ieee")
-
 
 @triton.heuristics(
     {
@@ -115,10 +104,10 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         p_g2 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,))
         p_g3 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,))
 
-        b_g0 = tl.load(p_g0, boundary_check=(0,)).to(tl.float32)
-        b_g1 = tl.load(p_g1, boundary_check=(0,)).to(tl.float32)
-        b_g2 = tl.load(p_g2, boundary_check=(0,)).to(tl.float32)
-        b_g3 = tl.load(p_g3, boundary_check=(0,)).to(tl.float32)
+        b_g0 = tl.load(p_g0, boundary_check=(0,))
+        b_g1 = tl.load(p_g1, boundary_check=(0,))
+        b_g2 = tl.load(p_g2, boundary_check=(0,))
+        b_g3 = tl.load(p_g3, boundary_check=(0,))
 
     ############################################################################
     # Step 1: compute all 10 lower-triangular [BC, BC] blocks of K @ K^T
@@ -142,42 +131,42 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         p_k0 = tl.make_block_ptr(
             k, (T, K), (Hg * K, 1), (i_tc0, i_k * BK), (BC, BK), (1, 0)
         )
-        b_k0 = tl.load(p_k0, boundary_check=(0, 1))
+        b_k0 = tl.load(p_k0, boundary_check=(0, 1)).to(tl.float32)
         # diagonal block 0
-        b_A00 += tl.dot(b_k0, tl.trans(b_k0))
+        b_A00 += tl.dot(b_k0, tl.trans(b_k0), input_precision="ieee")
 
         if i_tc1 < T:
             p_k1 = tl.make_block_ptr(
                 k, (T, K), (Hg * K, 1), (i_tc1, i_k * BK), (BC, BK), (1, 0)
             )
-            b_k1 = tl.load(p_k1, boundary_check=(0, 1))
+            b_k1 = tl.load(p_k1, boundary_check=(0, 1)).to(tl.float32)
             # diagonal block 1
-            b_A11 += tl.dot(b_k1, tl.trans(b_k1))
+            b_A11 += tl.dot(b_k1, tl.trans(b_k1), input_precision="ieee")
             # off-diagonal (1,0)
-            b_A10 += tl.dot(b_k1, tl.trans(b_k0))
+            b_A10 += tl.dot(b_k1, tl.trans(b_k0), input_precision="ieee")
 
             if i_tc2 < T:
                 p_k2 = tl.make_block_ptr(
                     k, (T, K), (Hg * K, 1), (i_tc2, i_k * BK), (BC, BK), (1, 0)
                 )
-                b_k2 = tl.load(p_k2, boundary_check=(0, 1))
+                b_k2 = tl.load(p_k2, boundary_check=(0, 1)).to(tl.float32)
                 # diagonal block 2
-                b_A22 += tl.dot(b_k2, tl.trans(b_k2))
+                b_A22 += tl.dot(b_k2, tl.trans(b_k2), input_precision="ieee")
                 # off-diagonal (2,0), (2,1)
-                b_A20 += tl.dot(b_k2, tl.trans(b_k0))
-                b_A21 += tl.dot(b_k2, tl.trans(b_k1))
+                b_A20 += tl.dot(b_k2, tl.trans(b_k0), input_precision="ieee")
+                b_A21 += tl.dot(b_k2, tl.trans(b_k1), input_precision="ieee")
 
                 if i_tc3 < T:
                     p_k3 = tl.make_block_ptr(
                         k, (T, K), (Hg * K, 1), (i_tc3, i_k * BK), (BC, BK), (1, 0)
                     )
-                    b_k3 = tl.load(p_k3, boundary_check=(0, 1))
+                    b_k3 = tl.load(p_k3, boundary_check=(0, 1)).to(tl.float32)
                     # diagonal block 3
-                    b_A33 += tl.dot(b_k3, tl.trans(b_k3))
+                    b_A33 += tl.dot(b_k3, tl.trans(b_k3), input_precision="ieee")
                     # off-diagonal (3,0), (3,1), (3,2)
-                    b_A30 += tl.dot(b_k3, tl.trans(b_k0))
-                    b_A31 += tl.dot(b_k3, tl.trans(b_k1))
-                    b_A32 += tl.dot(b_k3, tl.trans(b_k2))
+                    b_A30 += tl.dot(b_k3, tl.trans(b_k0), input_precision="ieee")
+                    b_A31 += tl.dot(b_k3, tl.trans(b_k1), input_precision="ieee")
+                    b_A32 += tl.dot(b_k3, tl.trans(b_k2), input_precision="ieee")
 
     ############################################################################
     # Step 2: apply gate and beta scaling
@@ -185,18 +174,18 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 
     if USE_G:
         # diagonal blocks: g_diff = g_i - g_j within sub-chunk
-        b_A00 *= safe_exp(b_g0[:, None] - b_g0[None, :])
-        b_A11 *= safe_exp(b_g1[:, None] - b_g1[None, :])
-        b_A22 *= safe_exp(b_g2[:, None] - b_g2[None, :])
-        b_A33 *= safe_exp(b_g3[:, None] - b_g3[None, :])
+        b_A00 *= safe_exp((b_g0[:, None] - b_g0[None, :]).to(tl.float32))
+        b_A11 *= safe_exp((b_g1[:, None] - b_g1[None, :]).to(tl.float32))
+        b_A22 *= safe_exp((b_g2[:, None] - b_g2[None, :]).to(tl.float32))
+        b_A33 *= safe_exp((b_g3[:, None] - b_g3[None, :]).to(tl.float32))
 
         # off-diagonal blocks: g_diff = g_row - g_col (cross sub-chunk)
-        b_A10 *= safe_exp(b_g1[:, None] - b_g0[None, :])
-        b_A20 *= safe_exp(b_g2[:, None] - b_g0[None, :])
-        b_A21 *= safe_exp(b_g2[:, None] - b_g1[None, :])
-        b_A30 *= safe_exp(b_g3[:, None] - b_g0[None, :])
-        b_A31 *= safe_exp(b_g3[:, None] - b_g1[None, :])
-        b_A32 *= safe_exp(b_g3[:, None] - b_g2[None, :])
+        b_A10 *= safe_exp((b_g1[:, None] - b_g0[None, :]).to(tl.float32))
+        b_A20 *= safe_exp((b_g2[:, None] - b_g0[None, :]).to(tl.float32))
+        b_A21 *= safe_exp((b_g2[:, None] - b_g1[None, :]).to(tl.float32))
+        b_A30 *= safe_exp((b_g3[:, None] - b_g0[None, :]).to(tl.float32))
+        b_A31 *= safe_exp((b_g3[:, None] - b_g1[None, :]).to(tl.float32))
+        b_A32 *= safe_exp((b_g3[:, None] - b_g2[None, :]).to(tl.float32))
 
     # apply beta to row dimension and mask
     m_d = o_i[:, None] > o_i[None, :]
@@ -268,39 +257,39 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     ############################################################################
 
     b_Ai10 = -tl.dot(
-        tl.dot(b_Ai11, b_A10, input_precision=_MERGE_DOT_PRECISION),
+        tl.dot(b_Ai11, b_A10, input_precision="ieee"),
         b_Ai00,
-        input_precision=_MERGE_DOT_PRECISION,
+        input_precision="ieee",
     )
     b_Ai21 = -tl.dot(
-        tl.dot(b_Ai22, b_A21, input_precision=_MERGE_DOT_PRECISION),
+        tl.dot(b_Ai22, b_A21, input_precision="ieee"),
         b_Ai11,
-        input_precision=_MERGE_DOT_PRECISION,
+        input_precision="ieee",
     )
     b_Ai32 = -tl.dot(
-        tl.dot(b_Ai33, b_A32, input_precision=_MERGE_DOT_PRECISION),
+        tl.dot(b_Ai33, b_A32, input_precision="ieee"),
         b_Ai22,
-        input_precision=_MERGE_DOT_PRECISION,
+        input_precision="ieee",
     )
 
     b_Ai20 = -tl.dot(
         b_Ai22,
-        tl.dot(b_A20, b_Ai00, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A21, b_Ai10, input_precision=_MERGE_DOT_PRECISION),
-        input_precision=_MERGE_DOT_PRECISION,
+        tl.dot(b_A20, b_Ai00, input_precision="ieee")
+        + tl.dot(b_A21, b_Ai10, input_precision="ieee"),
+        input_precision="ieee",
     )
     b_Ai31 = -tl.dot(
         b_Ai33,
-        tl.dot(b_A31, b_Ai11, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A32, b_Ai21, input_precision=_MERGE_DOT_PRECISION),
-        input_precision=_MERGE_DOT_PRECISION,
+        tl.dot(b_A31, b_Ai11, input_precision="ieee")
+        + tl.dot(b_A32, b_Ai21, input_precision="ieee"),
+        input_precision="ieee",
     )
     b_Ai30 = -tl.dot(
         b_Ai33,
-        tl.dot(b_A30, b_Ai00, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A31, b_Ai10, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A32, b_Ai20, input_precision=_MERGE_DOT_PRECISION),
-        input_precision=_MERGE_DOT_PRECISION,
+        tl.dot(b_A30, b_Ai00, input_precision="ieee")
+        + tl.dot(b_A31, b_Ai10, input_precision="ieee")
+        + tl.dot(b_A32, b_Ai20, input_precision="ieee"),
+        input_precision="ieee",
     )
 
     ############################################################################
@@ -387,7 +376,7 @@ def chunk_gated_delta_rule_fwd_intra(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     # Step 1: fused kkt + solve_tril
-    A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
+    A = torch.zeros(B, T, H, BT, device=k.device, dtype=torch.float32)
     chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * H)](
         k=k,
         g=g,

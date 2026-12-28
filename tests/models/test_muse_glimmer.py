@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Muse-Glimmer-30B config parsing and serving-mode resolution.
 
 Drives ``muse_glimmer.parse_config`` off a synthetic HF config shaped exactly like
@@ -376,6 +377,8 @@ def test_iter_weights_bf16_matches_model_state_dict(tmp_path, monkeypatch, inclu
     from freetoken.models.muse_glimmer.weight import iter_weights
 
     hf = _hf_config(num_layers=4, vision=True)
+    # Small matrices, all of different widths: at the checkpoint's own sizes each case wrote 9 GB and needed twice that in RAM.
+    hf.text_config.hidden_size, hf.text_config.intermediate_size, hf.text_config.vocab_size = 416, 1248, 512
     tensors = _bf16_checkpoint_tensors(hf)
     _write_shards(tmp_path, {"model-00001-of-00001.safetensors": tensors})
     import freetoken.models.muse_glimmer.weight as w
