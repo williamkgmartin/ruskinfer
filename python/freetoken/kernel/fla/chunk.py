@@ -16,7 +16,6 @@ from freetoken.kernel.fla.index import (
 )
 from freetoken.kernel.fla.l2norm import l2norm_fwd
 from freetoken.kernel.fla.utils import (
-    SUPPRESS_LEVEL,
     autocast_custom_fwd,
     input_guard,
 )
@@ -39,9 +38,12 @@ def chunk_gated_delta_rule_fwd(
     initial_state_indices: torch.Tensor,
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_indices: torch.LongTensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ):
+    # A, w, u, h and v_new are fp32 whatever the input dtype: the recurrence reuses them for the whole sequence
+    # fp64 sums: exp(g_i - g_j) cancels, so fp32 rounding in the sums would reach the state
     g = chunk_local_cumsum(
-        g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        g, chunk_size=CHUNK_SIZE, output_dtype=torch.float64, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
     )
 
     # fused kkt + solve_tril + recompute_w_u
@@ -54,6 +56,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_indices=chunk_indices,
     )
 
+    del A  # freed early: with fp32 storage these buffers set the prefill's peak memory
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -64,6 +67,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del w, u
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -72,11 +76,9 @@ def chunk_gated_delta_rule_fwd(
         g=g,
         scale=scale,
         cu_seqlens=cu_seqlens,
+        out_dtype=out_dtype,
     )
-    if SUPPRESS_LEVEL < 3:
-        return g, o, A, None, h, None
-    elif SUPPRESS_LEVEL >= 3:
-        return g, o, A, w, h, v_new
+    return o, h
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -97,19 +99,18 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cu_seqlens: Optional[torch.LongTensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
     ):
-        q_orig = q
-        k_orig = k
+        out_dtype = q.dtype
 
         if use_qk_l2norm_in_kernel:
-            q = l2norm_fwd(q)
-            k = l2norm_fwd(k)
+            q = l2norm_fwd(q, output_dtype=torch.float32)
+            k = l2norm_fwd(k, output_dtype=torch.float32)
 
         chunk_indices = (
             prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
             if cu_seqlens is not None
             else None
         )
-        g, o, A, w, h, v_new = chunk_gated_delta_rule_fwd(
+        return chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -120,8 +121,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state_indices=initial_state_indices,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            out_dtype=out_dtype,
         )
-        return o.to(q.dtype), h
 
 
 @torch.compiler.disable
