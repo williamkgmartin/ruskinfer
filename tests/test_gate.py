@@ -1,8 +1,12 @@
-"""scripts/gate.py must not report a pass it did not earn: reuse, left-out tests and comparison with the base commit."""
+"""scripts/gate.py must not report a pass it did not earn, nor call a new failure old."""
 import argparse
 import importlib.util
 import json
+import os
+import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -26,11 +30,12 @@ def repo(tmp_path, monkeypatch):
     for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "base"], ["checkout", "-qb", "work"]):
         subprocess.run([*git, *cmd], check=True)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     spec = importlib.util.spec_from_file_location("gate_under_test", root / "scripts" / "gate.py")
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     monkeypatch.setattr(gate, "gpu_jobs", lambda: [])
+    monkeypatch.setattr(gate, "MODEL_DIRS", [tmp_path / "models"])
+    monkeypatch.setattr(gate, "other_checkouts", lambda: [])
     monkeypatch.setattr(gate, "free_ram_gb", lambda: 64.0)
     gate.OUT.mkdir()
     gate.root = root
@@ -117,16 +122,100 @@ def test_a_step_without_room_is_not_a_pass(repo, monkeypatch):
     assert not runs
 
 
-@pytest.mark.parametrize("options, status", [("--deselect=tests/test_a.py::test_old", "NOT RUN"), ("-k ok", "NOT RUN"),
-                                             ("-kok", "NOT RUN"), ("--ignore=tests/none -k ok", "NOT RUN")])
-def test_left_out_tests_are_not_a_pass(repo, monkeypatch, options, status):
+@pytest.mark.parametrize("options", ["-k ok", "-vk ok", "'-k' ok", "@opts.txt", "-c alt.ini", "-o python_functions=test_ok"])
+def test_pytest_addopts_cannot_leave_tests_out(repo, monkeypatch, options):
+    (repo.root / "opts.txt").write_text("-k\nok\n")
+    (repo.root / "alt.ini").write_text("[pytest]\naddopts = -k ok\n")
     monkeypatch.setenv("PYTEST_ADDOPTS", options)
-    assert _gate(repo).pytest("all-tests", ["tests"], 2)[0] == status
+    status, detail, _ = _gate(repo).pytest("all-tests", ["tests"], 2)
+    assert status == "FAIL" and "1 failed, 1 passed" in detail
 
 
-def test_harmless_pytest_options_still_pass(repo, monkeypatch):
-    monkeypatch.setenv("PYTEST_ADDOPTS", "--color=no -p no:cacheprovider")
-    assert _gate(repo).pytest("all-tests", ["tests/test_a.py::test_ok"], 2)[0] == "pass"
+@pytest.mark.parametrize("name", ["RUSKINFER_X", "SGLANG_GDN_CHUNK_H_K", "OMP_NUM_THREADS", "ANYTHING_ELSE", "XDG_CACHE_HOME"])
+def test_every_setting_that_a_step_sees_is_in_the_fingerprint(repo, monkeypatch, name):
+    before = repo.fingerprint("")
+    monkeypatch.setenv(name, "1")
+    assert repo.fingerprint("") != before and repo.child_env()[name] == "1"
+
+
+def test_steps_do_not_get_the_variables_that_the_fingerprint_leaves_out(repo, monkeypatch):
+    before = repo.fingerprint("")
+    monkeypatch.setenv("CLAUDE_X", "1")
+    monkeypatch.setenv("SHLVL", "77")
+    assert repo.fingerprint("") == before
+    unseen = {k for k in repo.child_env() if k not in repo.settings()}
+    assert unseen <= {*repo.BUS_ENV, "PYTHONPATH", "PYTHONFAULTHANDLER", "TORCHINDUCTOR_CACHE_DIR", "PATH"}
+
+
+def test_fingerprint_covers_models_that_tests_look_for(repo, tmp_path):
+    before = repo.fingerprint("")
+    (tmp_path / "models/a").mkdir(parents=True)
+    (tmp_path / "models/a/m.gguf").write_bytes(b"1")
+    assert repo.fingerprint("") != before
+
+
+def test_fingerprint_covers_the_companion_checkout(repo, monkeypatch, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    monkeypatch.undo()
+
+    class Dist:
+        name, version = "companion", "1"
+
+        def read_text(self, _):
+            return json.dumps({"url": other.as_uri(), "dir_info": {"editable": True}})
+
+    monkeypatch.setattr(repo.importlib.metadata, "distributions", lambda: [Dist()])
+    before = repo.other_checkouts()
+    (other / "x.py").write_text("X = 1\n")
+    assert before and repo.other_checkouts() != before
+
+
+def test_fingerprint_reads_files_with_unusual_names(repo):
+    path = repo.root / "ruskin/tablé \n.json"
+    path.write_text("1")
+    before = repo.fingerprint("")
+    path.write_text("2")
+    assert repo.fingerprint("") != before
+
+
+def test_extensions_count_in_a_checkout_below_a_build_folder(repo, tmp_path):
+    root = tmp_path / "build" / "repo"
+    shutil.copytree(repo.root, root)
+    before = repo.files_digest(root, root)
+    (root / "ruskin/_ext.so").write_bytes(b"1")
+    assert repo.files_digest(root, root) != before
+
+
+def test_works_without_nvidia_smi_and_systemd_run(repo, monkeypatch, tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/git").symlink_to(shutil.which("git"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    assert repo.gpu_name() == "" and repo.smi() == "" and not repo.can_cap()
+    assert repo.fingerprint("")
+
+
+def test_a_killed_gate_stops_its_tests(repo, monkeypatch, tmp_path):
+    (tmp_path / "bin").mkdir()
+    smi = tmp_path / "bin/nvidia-smi"
+    smi.write_text('#!/bin/sh\ncase "$*" in *query-gpu*) echo GPU;; esac\n')
+    smi.chmod(0o755)
+    script = repo.root / "scripts/gate.py"
+    script.write_text(script.read_text().replace('Path("/tmp")', f"Path({str(tmp_path)!r})").replace(
+        "def free_ram_gb() -> float:\n", "def free_ram_gb() -> float:\n    return 64.0\n"))
+    (repo.root / "tests/test_a.py").write_text(
+        f"import os, time\n\n\ndef test_slow():\n    open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid()))\n    time.sleep(60)\n")
+    env = dict(os.environ, PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    gate = subprocess.Popen([sys.executable, str(script), "merge", "--max-ram-gb", "0"], env=env, stdout=subprocess.DEVNULL)
+    pid, deadline = tmp_path / "pid", time.time() + 60
+    while not (pid.is_file() and pid.read_text()) and gate.poll() is None and time.time() < deadline:
+        time.sleep(0.1)
+    child = int(pid.read_text())
+    gate.send_signal(signal.SIGTERM)
+    assert gate.wait(40) == 128 + signal.SIGTERM
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
 
 
 def test_failures_are_split_into_new_and_old_and_still_fail(repo):
@@ -138,10 +227,16 @@ def test_failures_are_split_into_new_and_old_and_still_fail(repo):
 
 
 HARNESS_TEST = """import json, os, pytest
-from ruskin import BAD
+from ruskin import BAD, KNOWN
+
+class HarnessFailure(AssertionError):
+    pass
 
 def check(case):
-    assert case["n"] not in BAD, f"bad\\n  reproduce: HARNESS_REPLAY='{json.dumps(case)}' pytest"
+    if case["n"] not in KNOWN:
+        raise KeyError(case["n"])
+    if case["n"] in BAD:
+        raise HarnessFailure(f"bad\\n  reproduce: HARNESS_REPLAY='{json.dumps(case)}' pytest")
 
 @pytest.mark.parametrize("name", ["k"])
 def test_fuzz(name):
@@ -154,18 +249,52 @@ def test_replay():
 """
 
 
-@pytest.mark.parametrize("bad, verdict", [("[1]", "0 NEW, 1 also"), ("[1, 2]", "1 NEW, 0 also")])
-def test_fuzz_failures_are_compared_by_case_not_by_test_name(repo, bad, verdict):
-    """The base fails test_fuzz with case 1. The same test failing with case 2 is a new bug."""
+def _harness(repo, base: str, work: str):
+    """The package on the base branch and in the working tree, next to a harness that fails for the cases in BAD."""
     git = ["git", "-C", str(repo.root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
     (repo.root / "tests/harness").mkdir()
     (repo.root / repo.HARNESS).write_text(HARNESS_TEST)
-    (repo.root / "ruskin/__init__.py").write_text("BAD = [1]\n")
+    (repo.root / "ruskin/__init__.py").write_text(base)
     for cmd in (["add", "-A"], ["commit", "-qm", "harness"], ["branch", "-f", "main"]):
         subprocess.run([*git, *cmd], check=True)
-    (repo.root / "ruskin/__init__.py").write_text(f"BAD = {bad}\nY = 1\n")
+    (repo.root / "ruskin/__init__.py").write_text(work)
+
+
+@pytest.mark.parametrize("known, bad, verdict", [
+    ("[1]", "[1]", "0 NEW, 1 also"),
+    ("[1, 2]", "[1, 2]", "1 NEW, 0 also"),  # the same test, failing for another case
+    ("[1, 3]", "[1, 3]", "1 NEW, 0 also"),  # a kernel that the base does not have and cannot replay
+])
+def test_fuzz_failures_are_compared_by_case_not_by_test_name(repo, known, bad, verdict):
+    base_known = "[1, 2]"
+    _harness(repo, f"KNOWN = {base_known}\nBAD = [1]\n", f"KNOWN = {known}\nBAD = {bad}\nY = 1\n")
     status, detail, _ = _gate(repo).pytest("fuzz", ["tests/harness"], 2)
     assert status == "FAIL" and verdict in detail
+
+
+def test_a_base_failure_is_not_remembered(repo, monkeypatch, tmp_path):
+    """A hiccup on the base must not make a later bug in the same test look old."""
+    flag = tmp_path / "hiccup"
+    flag.touch()
+    (repo.root / "tests/test_a.py").write_text(
+        f"import os\nimport ruskin\n\n\ndef test_ok():\n    assert ruskin.X == 1 and not os.path.exists({str(flag)!r})\n")
+    git = ["git", "-C", str(repo.root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "commit", "-qam", "t"], check=True)
+    subprocess.run([*git, "branch", "-f", "main"], check=True)
+    (repo.root / "ruskin/__init__.py").write_text("X = 2\n")
+    assert "0 NEW, 1 also" in _gate(repo).pytest("all-tests", ["tests"], 2)[1]
+    flag.unlink()
+    assert "1 NEW, 0 also" in _gate(repo).pytest("all-tests", ["tests"], 2)[1]
+
+
+def test_running_out_of_memory_on_the_base_does_not_make_a_failure_old(repo):
+    (repo.root / "tests/test_a.py").write_text("import ruskin\n\n\ndef test_ok():\n    ruskin.go()\n")
+    (repo.root / "ruskin/__init__.py").write_text("def go():\n    raise RuntimeError('CUDA out of memory')\n")
+    git = ["git", "-C", str(repo.root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "commit", "-qam", "t"], check=True)
+    subprocess.run([*git, "branch", "-f", "main"], check=True)
+    (repo.root / "ruskin/__init__.py").write_text("def go():\n    assert False\n")
+    assert "1 NEW, 0 also" in _gate(repo).pytest("all-tests", ["tests"], 2)[1]
 
 
 def test_compile_cache_outlives_a_reboot(repo, monkeypatch):
@@ -175,7 +304,6 @@ def test_compile_cache_outlives_a_reboot(repo, monkeypatch):
 
 def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
     import fcntl
-    import os
     monkeypatch.setattr(repo, "LOCK", tmp_path / "lock")
     assert repo.lock_status() == ""
     with open(repo.LOCK, "a+") as f:

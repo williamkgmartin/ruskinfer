@@ -7,7 +7,7 @@
     python scripts/gate.py nightly    long fuzz with fresh random cases
     python scripts/gate.py status     who holds the GPU lock, and about when it will be free
 
-merge takes about 6 minutes on a laptop RTX 4060; "status" and the first lines of a run show recent times.
+merge takes 4 to 8 minutes on a laptop RTX 4060, longer when kernels must be compiled; "status" and the first lines of a run show recent times.
 A step that passed before on the same code, packages, GPU and settings is not run again (--fresh runs it anyway;
 release always does). Editing only documentation therefore costs seconds. Failed tests are tried on the base commit
 too, so the report says which failures are new. They all fail the gate, new or not.
@@ -16,7 +16,8 @@ This file is identical in the ruskin and ruskinfer repos; per-repo steps are in 
 Hosted CI has no GPU, so this runs on a developer's machine. --post records the result on the commit in GitHub.
 
 The gate never hides a problem: a failed step fails the gate, and a step that could not run makes the result
-INCOMPLETE, which is not a pass; so does leaving tests out through PYTEST_ADDOPTS. Do not add retries, allow-lists or looser tolerances to get a pass.
+INCOMPLETE, which is not a pass. PYTEST_ADDOPTS is ignored, because it could leave tests out. Do not add retries, allow-lists or
+looser tolerances to get a pass.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -48,7 +50,7 @@ KERNEL_DIR = "python/freetoken/kernel/" if INFER else "ruskin/kernels/"
 HARNESS = "tests/harness/test_kernel_harness.py"
 PASS, FAIL, SKIP = "pass", "FAIL", "NOT RUN"
 STORE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ruskin-gate"  # shared by all checkouts
-LOCK = Path(tempfile.gettempdir()) / f"ruskin-gate-{os.getuid()}.lock"
+LOCK = Path("/tmp") / f"ruskin-gate-{os.getuid()}.lock"
 
 # (memory cap in GB, free RAM in GB to wait for) per step. Swap is off: a step over its cap dies at once instead of
 # paging for 20 minutes, which is how one oversized test once made a 6-minute gate take 45.
@@ -59,9 +61,18 @@ WAIT_MIN = 30
 REUSABLE = {"cpu-tests", "all-tests", "fuzz-quick", "fuzz", "real-model"}
 REUSE_DAYS = 7
 DOCS = re.compile(r"(^|/)(docs|notebooks|branding)/|\.(md|ipynb|png|svg|jpg)$|(^|/)(LICENSE|NOTICE)$|^\.github/")
-# Options that make pytest run fewer tests.
-NARROWING = re.compile(r"(^|\s)(-k\S*|-m\S*|--ignore\S*|--deselect\S*|--lf|--last-failed|--sw|--stepwise|-x|--exitfirst|"
-                       r"--maxfail\S*|--co|--collect-only)(=|\s|$)")
+# Variables of the desktop, terminal or agent session. The steps do not get them, so they cannot change a result; every
+# other variable is part of the fingerprint. PYTHONPATH is set for each step.
+SESSION_ENV = re.compile(
+    r"(CLAUDE|ANTHROPIC_|MCP_|GNOME_|GTK_|QT_|GDM|GJS_|GIO_|IM_CONFIG|SSH_|VTE_|TMUX|ELECTRON_|MEMORY_PRESSURE_|GATE_|"
+    r"XDG_(SESSION|CURRENT|MENU|SEAT|VTNR|CONFIG_DIRS|DATA_DIRS|ACTIVATION)).*|"
+    r"_|PWD|OLDPWD|SHLVL|TERM|TERM_PROGRAM.*|COLORTERM|COLUMNS|LINES|WINDOWID|LS_COLORS|LESSOPEN|LESSCLOSE|AI_AGENT|DISPLAY|"
+    r"WAYLAND_DISPLAY|XAUTHORITY|XMODIFIERS|SESSION_MANAGER|DESKTOP_SESSION|CHROME_DESKTOP|JOURNAL_STREAM|INVOCATION_ID|"
+    r"MANAGERPID|SYSTEMD_EXEC_PID|PYTHONPATH|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_CURRENT_TEST|PYTEST_VERSION")
+BUS_ENV = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")  # systemd-run needs these; they differ per login
+
+# Where tests look for models. A test skips when its model is absent, so what is there is part of the fingerprint.
+MODEL_DIRS = [Path.home() / "models", Path("/mnt/nvme/models"), Path.home() / ".cache/huggingface/hub"]
 
 # The subset hosted CI runs for ruskinfer (keep in step with .github/workflows/ci.yml).
 INFER_CPU_TESTS = ["tests/test_ruskinfer.py", "tests/test_pypi_wsl_ux.py", "tests/kernels/test_kernel_cache_version.py",
@@ -77,11 +88,16 @@ STEPS = {
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["git", "-C", str(ROOT), "-c", "core.quotePath=false", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def settings() -> dict[str, str]:
+    """The environment that a step may depend on."""
+    return {k: v for k, v in os.environ.items() if k not in BUS_ENV and not SESSION_ENV.fullmatch(k)}
 
 
 def child_env(**extra: str) -> dict:
-    env = dict(os.environ)
+    env = settings() | {k: os.environ[k] for k in BUS_ENV if k in os.environ}
     # The tree under test must win over any editable install of another checkout, also in subprocesses.
     env["PYTHONPATH"] = str(SRC)
     env.setdefault("PYTHONFAULTHANDLER", "1")
@@ -102,11 +118,15 @@ def child_env(**extra: str) -> dict:
     return env
 
 
+# A run that ended like this says nothing about the code.
+NO_VERDICT = re.compile(r"out of memory|OutOfMemoryError|MemoryError|No space left on device|Cannot allocate memory", re.I)
+
+
 class Gate:
     def __init__(self, args):
         self.args = args
         self.results: list[dict] = []
-        self.capped = args.max_ram_gb != 0 and bool(shutil.which("systemd-run"))
+        self.capped = args.max_ram_gb != 0 and can_cap()
         self.logs = OUT / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
 
@@ -165,8 +185,6 @@ class Gate:
             return FAIL, f"killed: out of memory? (cap {self.ram(step)[0]} GB; see also memguard's log)", failed
         if code == 0 and not re.search(r"\b\d+ passed", detail):
             return FAIL, f"no test passed ({detail})", failed
-        if code == 0 and NARROWING.search(os.environ.get("PYTEST_ADDOPTS", "")):
-            return SKIP, f"PYTEST_ADDOPTS left tests out: {detail}", [os.environ["PYTEST_ADDOPTS"]]
         if code and failed:
             detail, failed = self.compare(step, args, detail, failed, env, text)
         return (PASS if code == 0 else FAIL), detail, failed
@@ -182,8 +200,9 @@ class Gate:
                 return f"{detail}; not compared with {self.args.base}, whose compiled extensions differ", failed
         except subprocess.CalledProcessError:
             return detail, failed
-        record = STORE / f"base-{NAME}-{sha[:12]}-{step}.json"
-        known = load(record, {})  # test or fuzz case -> did it pass on the base
+        # What passed on the base. A failure there is never remembered: it may have been a hiccup, and "old" excuses bugs.
+        record = STORE / f"base-{NAME}-{sha[:12]}-{step}-{machine_digest()[:12]}.json"
+        passed = set(load(record, []))
         cases = replays(text)
         with tempfile.TemporaryDirectory(prefix="gate-base-", dir=OUT) as tmp:
             base = Path(tmp)
@@ -199,32 +218,37 @@ class Gate:
                 return self.run(f"{step}-base", [sys.executable, "-m", "pytest", "-q", "-rA", *more], 30, tree_env, tree)[1]
 
             def replay_fails(tree: Path, case: str) -> bool:
-                return bool(re.search(r"^FAILED .*replay", pytest(tree, "tests/harness", "-k", "replay",
-                                                                  HARNESS_REPLAY=case), re.M))
+                # Only the harness's own verdict counts: a base without this kernel fails to replay it, too.
+                out = pytest(tree, "tests/harness", "-k", "replay", HARNESS_REPLAY=case)
+                return bool(re.search(r"^FAILED .*replay", out, re.M) and re.search(r"^E\s+\S*HarnessFailure: ", out, re.M)
+                            and not NO_VERDICT.search(out))
 
             old, by_name = [], []
             for t in failed:
                 # The fuzzer draws other cases after any edit, and when fewer tests run, so the same test passing or
                 # failing on the base proves nothing. The failing case itself does.
                 case = cases.get(t)
-                if case and case not in known:
-                    known[case] = not replay_fails(base, case)
-                if case and not known[case]:
+                if case and case not in passed and replay_fails(base, case):
                     old.append(t)
-                elif not case or not replay_fails(ROOT, case):  # some checks cannot be replayed from their case
+                    continue
+                if case and replay_fails(ROOT, case):
+                    passed.add(case)
+                else:  # not a fuzz test, or a check that cannot be replayed from its case
                     by_name.append(t)
-            todo = [t for t in by_name if t not in known]
+            todo = [t for t in by_name if t not in passed]
             # pytest runs nothing at all when one of the names does not exist, so ask for the names first.
             files = sorted({f for t in todo if (base / (f := t.split("::")[0])).is_file()})
             there = set(pytest(base, "--collect-only", *files).splitlines()) if files else set()
             if todo := [t for t in todo if t in there]:
-                out = pytest(base, *[a for a in args if a.startswith("--hypothesis-seed")], *todo).splitlines()
-                # A test that does not exist on the base, or did not get to run there, is not recorded: it is new.
-                for word, result in (("PASSED ", True), ("FAILED ", False), ("ERROR ", False)):
-                    known |= {t: result for ln in out if ln.startswith(word)
-                              for t in todo if ln[len(word):].split(" - ")[0].strip() == t}
-            old += [t for t in by_name if known.get(t) is False]
-            save(record, known)
+                out = pytest(base, *[a for a in args if a.startswith("--hypothesis-seed")], *todo)
+                base_cases = replays(out)
+                result = {t: word for ln in out.splitlines() for word in ("PASSED", "FAILED", "ERROR")
+                          for t in todo if ln.startswith(word) and ln[len(word) + 1:].split(" - ")[0].strip() == t}
+                # Anything but a clear failure on the base, of the same case if there is one, leaves the test new.
+                if not NO_VERDICT.search(out):
+                    old += [t for t in todo if result.get(t) in ("FAILED", "ERROR") and base_cases.get(t) == cases.get(t)]
+                passed |= {t for t in todo if result.get(t) == "PASSED" and t not in cases}
+            save(record, sorted(passed))
         new = [t for t in failed if t not in old]
         return (f"{detail}; {len(new)} NEW, {len(old)} also fail on {self.args.base} {sha[:7]}",
                 [f"NEW  {t}" for t in new] + [f"old  {t}" for t in sorted(old)])
@@ -404,7 +428,7 @@ class Gate:
         level = self.args.level
         start = time.time()
         # Another commit's tests must not be credited to this one: note what the tree is now and check at the end.
-        state, code = tree_state(), fingerprint(self.args.model)
+        state, files, code = tree_state(), files_digest(ROOT, SRC), fingerprint(self.args.model)
         for step in STEPS[level]:
             print(f"  {step:<15}", end="", flush=True)
             t = time.time()
@@ -427,9 +451,11 @@ class Gate:
                 print(f"{'':17}- {item}")
             if step == "imports" and status == FAIL:
                 break
-        moved = tree_state() != state or fingerprint(self.args.model) != code
+        moved = tree_state() != state or files_digest(ROOT, SRC) != files
+        # Other things that count, such as a model that finished downloading, only rule out reusing this result.
+        same = not moved and fingerprint(self.args.model) == code
         for r in self.results:
-            if r["step"] in REUSABLE and r["status"] == PASS and not r["reused"] and not moved:
+            if r["step"] in REUSABLE and r["status"] == PASS and not r["reused"] and same:
                 save(STORE / f"pass-{NAME}-{r['step']}-{code}.json",
                      dict(commit=state[0], detail=r["detail"], time=time.time()))
         statuses = {r["status"] for r in self.results}
@@ -504,27 +530,86 @@ def earlier_pass(path: Path) -> dict | None:
     return record if record and time.time() - record["time"] < REUSE_DAYS * 86400 else None
 
 
-def fingerprint(model: str) -> str:
-    """Everything a test result may depend on: all files but documentation, compiled extensions, packages, GPU,
-    settings and the model. When in doubt a file counts, so a wrong guess costs time and never hides a failure."""
-    files = set(git("ls-files", "--cached", "--others", "--exclude-standard").splitlines())
-    files = {f for f in files if not DOCS.search(f)} | {str(p.relative_to(ROOT)) for p in SRC.rglob("*.so")
-                                                        if OUT not in p.parents and "build" not in p.parts}
+def files_digest(root: Path, src: Path) -> str:
+    """All files of a checkout but documentation, and its compiled extensions."""
+    listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                            capture_output=True, check=True).stdout
+    files = {f for f in os.fsdecode(listed).split("\0") if f and not DOCS.search(f)}
+    files |= {str(rel) for p in src.rglob("*.so") if not {".gate", "build"} & set((rel := p.relative_to(root)).parts)}
     h = hashlib.sha256()
     for f in sorted(files):
-        path = ROOT / f
-        h.update(f"{f}\0".encode())
+        path = root / f
+        h.update(os.fsencode(f) + b"\0")
         h.update(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"missing")
-    gpu = subprocess.run(["nvidia-smi", "--query-gpu=uuid,driver_version", "--format=csv,noheader"], capture_output=True,
-                         text=True).stdout
+    return h.hexdigest()
+
+
+def other_checkouts() -> list[str]:
+    """The state of the other packages that this environment imports from a source checkout (the companion repo)."""
+    out = []
+    for d in importlib.metadata.distributions():
+        info = json.loads(d.read_text("direct_url.json") or "{}")
+        if info.get("dir_info", {}).get("editable") and d.name != NAME:
+            root = Path(urllib.request.url2pathname(urllib.parse.urlparse(info["url"]).path))
+            try:
+                out.append(f"{d.name} {files_digest(root, root)}")
+            except (OSError, subprocess.CalledProcessError):
+                out.append(f"{d.name} unknown {time.time()}")  # cannot tell, so never the same
+    return sorted(out)
+
+
+def machine_digest() -> str:
+    """Python, packages, GPU, driver and settings."""
     packages = sorted(f"{d.name}=={d.version}" for d in importlib.metadata.distributions())
-    settings = sorted(f"{k}={v}" for k, v in os.environ.items() if not k.startswith(("RUSKIN_GATE", "GATE_")) and
-                      re.match(r"(FREETOKEN|RUSKIN|HARNESS|PYTEST|TRITON|TORCH|PYTORCH|CUDA|TVM|FLASHINFER|HF)_|LD_", k))
-    weights = Path(model)
-    stat = [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(weights.parent.glob("*.gguf"))] \
-        if model and weights.is_file() else []
-    h.update(json.dumps([sys.version, gpu, packages, settings, model, stat]).encode())
-    return h.hexdigest()[:24]
+    return hashlib.sha256(json.dumps([sys.version, smi("--query-gpu=uuid,driver_version", "--format=csv,noheader"), packages,
+                                      other_checkouts(), sorted(settings().items())]).encode()).hexdigest()
+
+
+def models_digest(model: str) -> str:
+    """Name, size and time of every file where tests look for models, or that a setting points to."""
+    values = [Path(v) for k, v in settings().items() if v.startswith(("/", "~")) and ":" not in v]
+    paths = [p.expanduser() for p in values if p.expanduser().is_file()]
+    dirs = MODEL_DIRS + [Path(v).expanduser() for k, v in settings().items() if k.startswith(("RUSKIN", "FREETOKEN_"))]
+    if model:
+        dirs.append(Path(model).parent)
+    for top in dirs:
+        if top.is_dir():
+            for where, subdirs, names in os.walk(top):
+                subdirs[:] = [d for d in subdirs if d not in (".locks", ".git")]
+                paths += [Path(where, n) for n in names + subdirs if n in names or Path(where, n).is_symlink()]
+    rows = set()
+    for p in paths:
+        try:
+            s = p.stat()
+            rows.add((str(p), s.st_size, s.st_mtime_ns))
+        except OSError:
+            rows.add((str(p), -1, -1))
+    return hashlib.sha256(json.dumps([model, sorted(rows)]).encode()).hexdigest()
+
+
+def fingerprint(model: str) -> str:
+    """Everything a test result may depend on. When in doubt something counts: that costs time, never hides a failure."""
+    parts = [files_digest(ROOT, SRC), machine_digest(), models_digest(model)]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
+
+
+def smi(*args: str) -> str:
+    """nvidia-smi's answer; '' without it or without a GPU."""
+    try:
+        return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def can_cap() -> bool:
+    """Containers and some SSH or WSL sessions have systemd-run but no user session for it to talk to."""
+    if not shutil.which("systemd-run"):
+        return False
+    probe = ["systemd-run", "--user", "--scope", "-q", "-p", "MemorySwapMax=0", "true"]
+    ok = subprocess.run(probe, capture_output=True, env=child_env()).returncode == 0
+    if not ok:
+        print("  note: systemd-run does not work here, so the steps run without a memory cap")
+    return ok
 
 
 def free_ram_gb() -> float:
@@ -533,8 +618,7 @@ def free_ram_gb() -> float:
 
 def gpu_jobs() -> list[str]:
     """Programs computing on the GPU. The desktop's own (a browser, say) hold little memory and do not count."""
-    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,name,used_memory", "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True).stdout
+    out = smi("--query-compute-apps=pid,name,used_memory", "--format=csv,noheader,nounits")
     rows = [ln.split(", ") for ln in out.splitlines()]
     return [f"pid {r[0]}, {Path(r[1]).name}" for r in rows if len(r) == 3 and r[2].isdigit() and int(r[2]) > 500]
 
@@ -564,17 +648,15 @@ def tree_state() -> tuple[str, str, str]:
 
 
 def gpu_name() -> str:
-    try:
-        return subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
-                              text=True, check=True).stdout.strip().replace("\n", ", ")
-    except (OSError, subprocess.CalledProcessError):
-        return ""
+    return smi("--query-gpu=name", "--format=csv,noheader").replace("\n", ", ")
 
 
 def post(report: dict) -> None:
     slug = re.search(r"github\.com[:/](.+?)(?:\.git)?$", git("remote", "get-url", "origin"))[1]
     bad = [r["step"] for r in report["steps"] if r["status"] != PASS]
     text = f"{report['verdict']} on {report['gpu']}" + (f": {', '.join(bad)}" if bad else "")
+    if reused := sum(r["reused"] for r in report["steps"]):
+        text += f" ({reused} steps reused from an earlier run on the same code)"
     subprocess.run(["gh", "api", f"repos/{slug}/statuses/{report['commit']}", "-f",
                     f"state={'success' if report['verdict'] == 'PASS' else 'failure'}", "-f",
                     f"context=gate/{report['level']}", "-f", f"description={text[:140]}", "--silent"], check=True)
@@ -608,6 +690,11 @@ def main() -> int:
     lock.truncate(0)
     lock.write(json.dumps(dict(repo=NAME, level=args.level, path=str(ROOT), pid=os.getpid(), start=time.time())))
     lock.flush()
+    # Without this, killing the gate would leave its tests running and the lock free.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _: sys.exit(128 + n))
+    if os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
+        print("note: the gate ignores PYTEST_ADDOPTS and PYTEST_PLUGINS")
     try:
         usual = load(STORE / f"minutes-{NAME}-{args.level}.json", [])
         print(f"{NAME} {args.level} gate" + (f" (recent full runs: {', '.join(map(str, usual))} min)" if usual else ""),
