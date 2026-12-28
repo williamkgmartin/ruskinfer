@@ -4,6 +4,9 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Source checkouts compile kernels from a copy of `csrc` in `~/.cache/freetoken/kernel-src`, named after its contents, so several git worktrees share one build instead of each compiling ggml for about 3.5 minutes. An edited source still gets a new build. `FREETOKEN_DISABLE_SHARED_KERNEL_SRC=1` compiles in place, which keeps rebuilds incremental while you work on a kernel. Installed packages are unaffected.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

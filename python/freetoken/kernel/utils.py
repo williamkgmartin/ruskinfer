@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import contextlib
@@ -17,6 +18,7 @@ KERNEL_CACHE_DIR_ENV = "FREETOKEN_KERNEL_CACHE_DIR"
 DISABLE_KERNEL_CACHE_ENV = "FREETOKEN_DISABLE_KERNEL_CACHE"
 DISABLE_KERNEL_CACHE_VERSION_CHECK_ENV = "FREETOKEN_DISABLE_KERNEL_CACHE_VERSION_CHECK"
 DISABLE_JIT_ENV = "FREETOKEN_DISABLE_JIT"
+DISABLE_SHARED_SRC_ENV = "FREETOKEN_DISABLE_SHARED_KERNEL_SRC"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 DEFAULT_INCLUDE = [str(KERNEL_PATH / "include")]
 DEFAULT_CFLAGS = ["-std=c++20", "-O3"]
@@ -407,6 +409,65 @@ def make_cpp_args(*args: CPP_TEMPLATE_TYPE) -> CppArgList:
     return CppArgList(_convert(arg) for arg in args)
 
 
+def _tree_digest(root: pathlib.Path, parts: Tuple[str, ...]) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for f in sorted(f for part in parts for f in (root / part).rglob("*") if f.is_file()):
+        data = f.read_bytes()
+        h.update(f"{f.relative_to(root).as_posix()}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.hexdigest()[:16]
+
+
+@cache
+def _shared_csrc(parts: Tuple[str, ...]) -> pathlib.Path:
+    """A copy of ``csrc/<parts>`` in a folder named after its contents, or ``csrc`` itself when that is not possible.
+
+    tvm-ffi keys its build cache on source *paths*, so each git worktree compiled its own copy of identical kernels
+    (3.5 minutes for ggml). Building from a path that depends only on the contents lets checkouts share the result,
+    and an edited source gets a new path, hence a new build. Installed packages already have one stable path.
+    """
+    if _env_enabled(DISABLE_SHARED_SRC_ENV) or not (KERNEL_PATH.parents[3] / "pyproject.toml").is_file():
+        return KERNEL_PATH
+    import shutil
+    import tempfile
+
+    base = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "freetoken" / "kernel-src"
+    try:
+        digest = _tree_digest(KERNEL_PATH, parts)
+        shared = base / digest
+        if not shared.is_dir():
+            base.mkdir(parents=True, exist_ok=True)
+            tmp = pathlib.Path(tempfile.mkdtemp(prefix=".tmp-", dir=base))
+            try:
+                for part in parts:
+                    shutil.copytree(KERNEL_PATH / part, tmp / part, copy_function=shutil.copyfile)
+                for f in tmp.rglob("*"):
+                    if f.is_file():
+                        f.chmod(0o444)
+                with contextlib.suppress(OSError):  # another process put the same contents there first
+                    tmp.rename(shared)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        # Never compile a copy that someone edited or that changed while it was being made.
+        return shared if _tree_digest(shared, parts) == digest else KERNEL_PATH
+    except OSError:
+        return KERNEL_PATH
+
+
+def _build_paths(paths: List[str], build_directory: str | None) -> List[str]:
+    """``paths`` with those under ``csrc`` moved to its shared copy; an explicit build directory shares nothing."""
+    inside = [pathlib.Path(p).is_relative_to(KERNEL_PATH.resolve()) for p in paths]
+    if build_directory is not None or not any(inside):
+        return paths
+    rel = [pathlib.Path(p).relative_to(KERNEL_PATH.resolve()) if i else None for p, i in zip(paths, inside)]
+    # ggml is large and rarely changes: keep it out of the other kernels' key, and them out of its key.
+    parts = ("ggml", "include") if any(r and r.parts[0] == "ggml" for r in rel) else ("include", "jit", "src")
+    root = _shared_csrc(parts).resolve()
+    return [p if r is None else str(root / r) for p, r in zip(paths, rel)]
+
+
 def _cudart_link_flags() -> List[str]:
     from freetoken.kernel._toolchain import cudart_link_flags
 
@@ -450,6 +511,10 @@ def load_aot(
 
     cpp_files = [str((KERNEL_PATH / "src" / f).resolve()) for f in cpp_files]
     cuda_files = [str((KERNEL_PATH / "src" / f).resolve()) for f in cuda_files]
+    include_paths = [str(pathlib.Path(p).resolve()) for p in DEFAULT_INCLUDE + extra_include_paths]
+    paths = _build_paths(cpp_files + cuda_files + include_paths, build_directory)
+    n_cpp, n_src = len(cpp_files), len(cpp_files) + len(cuda_files)
+    cpp_files, cuda_files, include_paths = paths[:n_cpp], paths[n_cpp:n_src], paths[n_src:]
 
     if is_rocm:
         cuda_cflags = _hip_cflags(extra_cuda_cflags, arch_list)
@@ -468,7 +533,7 @@ def load_aot(
             extra_cflags=DEFAULT_CFLAGS + extra_cflags,
             extra_cuda_cflags=cuda_cflags,
             extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
-            extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
+            extra_include_paths=include_paths,
             build_directory=build_directory,
         )
 
@@ -513,12 +578,16 @@ def load_jit(
     extra_include_paths = extra_include_paths or []
 
     # include cpp files
-    cpp_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cpp_files]
+    cpp_paths = [str((KERNEL_PATH / "jit" / f).resolve()) for f in cpp_files]
+    cuda_paths = [str((KERNEL_PATH / "jit" / f).resolve()) for f in cuda_files]
+    include_paths = [str(pathlib.Path(p).resolve()) for p in DEFAULT_INCLUDE + extra_include_paths]
+    paths = _build_paths(cpp_paths + cuda_paths + include_paths, build_directory)
+    n_cpp, n_src = len(cpp_paths), len(cpp_paths) + len(cuda_paths)
+    cpp_paths, cuda_paths, include_paths = paths[:n_cpp], paths[n_cpp:n_src], paths[n_src:]
     cpp_sources = [f'#include "{path}"' for path in cpp_paths]
     cpp_sources += [_make_wrapper(tup) for tup in cpp_wrappers]
 
     # include cuda files
-    cuda_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cuda_files]
     cuda_sources = [f'#include "{path}"' for path in cuda_paths]
     cuda_sources += [_make_wrapper(tup) for tup in cuda_wrappers]
 
@@ -539,6 +608,6 @@ def load_jit(
             extra_cflags=DEFAULT_CFLAGS + extra_cflags,
             extra_cuda_cflags=cuda_cflags,
             extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
-            extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
+            extra_include_paths=include_paths,
             build_directory=build_directory,
         )
