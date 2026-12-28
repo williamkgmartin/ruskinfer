@@ -87,23 +87,23 @@ def chunk_fwd_kernel_o(
             h, (V, K), (K, 1), (i_v * BV, i_k * BK), (BV, BK), (1, 0)
         )
         # [BT, BK]
-        b_q = tl.load(p_q, boundary_check=(0, 1))
+        b_q = tl.load(p_q, boundary_check=(0, 1)).to(tl.float32)
         # [BK, BT]
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_k = tl.load(p_k, boundary_check=(0, 1)).to(tl.float32)
         # [BV, BK]
         b_h = tl.load(p_h, boundary_check=(0, 1))
 
         # [BT, BK] @ [BK, BV] -> [BT, BV]
-        b_o += tl.dot(b_q, tl.trans(b_h))
+        b_o += tl.dot(b_q, tl.trans(b_h), input_precision="tf32x3")
         # [BT, BK] @ [BK, BT] -> [BT, BT]
-        b_A += tl.dot(b_q, b_k)
+        b_A += tl.dot(b_q, b_k, input_precision="tf32x3")
 
     if USE_G:
         g += bos * H + i_h
         p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
         b_g = tl.load(p_g, boundary_check=(0,))
-        b_o = b_o * exp(b_g)[:, None]
-        b_A = b_A * safe_exp(b_g[:, None] - b_g[None, :])
+        b_o = b_o * exp(b_g.to(tl.float32))[:, None]
+        b_A = b_A * safe_exp((b_g[:, None] - b_g[None, :]).to(tl.float32))
 
     o_i = tl.arange(0, BT)
     m_A = o_i[:, None] >= o_i[None, :]
@@ -119,7 +119,7 @@ def chunk_fwd_kernel_o(
 
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    b_o = b_o * scale + tl.dot(b_A, b_v, input_precision="tf32x3") * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
 
@@ -132,6 +132,7 @@ def chunk_fwd_o(
     scale: Optional[float] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_size: int = 64,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
@@ -143,7 +144,7 @@ def chunk_fwd_o(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    o = torch.zeros_like(v)
+    o = torch.zeros_like(v, dtype=out_dtype)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
@@ -164,11 +165,11 @@ def chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
-        BK=128,
+        BK=32,  # 64 columns make the tf32x3 dots spill registers: 18x slower
         BV=64,
         USE_G=g is not None,
         IS_VARLEN=cu_seqlens is not None,
         num_warps=4,
-        num_stages=2,
+        num_stages=1,
     )
     return o
