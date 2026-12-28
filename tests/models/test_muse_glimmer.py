@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Muse-Glimmer-30B config parsing and serving-mode resolution.
 
 Drives ``muse_glimmer.parse_config`` off a synthetic HF config shaped exactly like
