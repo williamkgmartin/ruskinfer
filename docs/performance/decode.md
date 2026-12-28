@@ -190,6 +190,39 @@ gain scale with free VRAM; the other rows do not:
   (an NVFP4 expert is 56% the size of an FP8 one), at the cost of a different
   checkpoint with more coarsely quantized experts.
 
+## KV in host RAM
+
+Qwen4's compressed sparse attention reads about 2,000 tokens per layer and
+query, whatever the context length. `--kv-storage host` uses that: K and V live
+in pinned host RAM (20 KB per token, 2.5 GiB for 131,072 tokens), and the GPU keeps
+
+- the compressed index, which every step scans in full,
+- a cache of 2,048 or more groups of 4 tokens per layer. A decode step copies
+  only the groups it misses, and evicts the least recently used ones,
+- a window for one layer's K and V. A prefill chunk reads all over the context,
+  so it copies one layer at a time.
+
+The attention output is bit-identical to K and V on the GPU. The gain is expert
+slots; the price is about 10% of decode speed at equal slots. So host RAM wins
+where K and V would take a large share of the memory they compete for with the
+experts. Qwen4-35B-A3B (`UD-IQ4_XS`) with a 131,072-token context on a T4, whose
+free memory a second process limits to the size in the first column (tok/s,
+mean of three 500-token prompts, then one 30,000-token prompt; 9, 10.5 and
+12 GB are means of two runs in mirrored order):
+
+| Free GPU memory | Slots, GPU | Slots, host | Short, GPU | Short, host | 30K, GPU | 30K, host |
+|---|---|---|---|---|---|---|
+| 7.5 GB | 512 (context cut to 112,512) | 1577 | 29.7 | 36.4 | 25.1 | 29.1 |
+| 9 GB | 1110 | 2428 | 36.2 | 41.1 | 29.5 | 33.3 |
+| 10.5 GB | 1393 | 2564 | 38.6 | 40.9 | 30.2 | 31.8 |
+| 12 GB | 2339 | 3509 | 43.9 | 43.3 | 34.4 | 33.0 |
+| 14 GB | 3296 | 4466 | 47.8 | 43.6 | 37.5 | 35.9 |
+
+`ruskin-serve` therefore uses host RAM for contexts over 65,536 tokens when K and
+V would take more than 40% of that memory and enough RAM is free: about 25 GiB
+before the start for this model. The server then uses about 22 GiB. With less
+free RAM the default context is 65,536 tokens on the GPU.
+
 ## For developers: where to look
 
 An Nsight Systems trace of one decode step (`nsys profile -t cuda,nvtx

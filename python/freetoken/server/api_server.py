@@ -764,6 +764,7 @@ def _cache_limits(geo: dict, unit_bytes: dict, pool_budget: int, floors: dict) -
               single-request floor / pinned window). Pools sized near their max on a model that
               carries those may still be rejected; the desktop's whole-config budget line is
               what catches that.
+              With --kv-storage host the KV max ignores host RAM, which the rebuild checks.
 
               MoE is additionally capped at the model's own routed-expert count: past that the
               budget could buy slots the model has nothing to put in.

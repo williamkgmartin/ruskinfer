@@ -1028,6 +1028,44 @@ def test_ruskin_serve_reserves_kv_for_the_context_it_announces(monkeypatch):
     assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "65536"
 
 
+def test_ruskin_serve_puts_a_long_qwen4_context_in_host_ram(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    monkeypatch.setattr("freetoken.ruskin_serve._has_mapped_split", lambda: True)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.8, 2.3, 10.7, has_nextn_mtp=True, has_expert_lora=False, context_length=262144)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.5, 30.6, 25.7)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    hw80 = ServeHardware("NVIDIA A100-SXM4-80GB", 80.0, 79.0, 128.0, 110.0)
+
+    def got(hw, ms=q4, **kw):
+        p = plan_serve("/m/q4.gguf", hw, ms, **kw)
+        return _flag(p, "--max-seq-len-override"), _flag(p, "--kv-storage")
+
+    assert got(hw8) == ("131072", "host")
+    assert "in host RAM" in plan_serve("/m/q4.gguf", hw8, q4).summary
+    # room on the GPU: K/V stay there
+    assert got(hw_l4) == got(hw80) == ("131072", None)
+    # measured on a T4: host RAM is faster with 10.5 GB of free VRAM, no better with 12 GB
+    assert got(dataclasses.replace(hw8, vram_total_gb=12.0, vram_free_gb=10.5)) == ("131072", "host")
+    assert got(dataclasses.replace(hw8, vram_total_gb=12.0, vram_free_gb=10.5, ram_avail_gb=25.0)) == ("131072", None)
+    assert got(dataclasses.replace(hw8, vram_total_gb=16.0, vram_free_gb=12.0)) == ("131072", None)
+    # too little free RAM, pinned memory capped, or a format RAM does not hold: 64K on the GPU
+    assert got(dataclasses.replace(hw8, ram_avail_gb=25.0)) == ("65536", None)
+    assert got(dataclasses.replace(hw8, is_wsl=True)) == ("65536", None)
+    assert got(hw8, kv_dtype="int8_per_token_head") == ("65536", None)
+    assert got(hw8, dataclasses.replace(q4, context_length=32768)) == ("32768", None)
+    assert got(hw8, dataclasses.replace(q4, arch="qwen35moe")) == ("65536", None)
+    # the user's choices win
+    assert got(hw8, max_seq_len=65536) == ("65536", None)
+    assert got(hw8, max_seq_len=131072) == ("131072", "host")
+    assert got(hw8, extra_args=["--kv-storage", "gpu"]) == ("65536", "gpu")
+    p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--kv-storage", "host"])
+    assert p.args.count("--kv-storage") == 1 and _flag(p, "--kv-storage") == "host"
+    assert _flag(p, "--max-seq-len-override") == "131072"  # no less than the default
+    assert got(dataclasses.replace(hw8, is_wsl=True), extra_args=["--kv-storage", "host"]) == ("65536", "host")
+    # many requests need so large a GPU cache that host RAM saves little
+    assert got(hw8, extra_args=["--max-running-requests", "16"]) == ("65536", None)
+
+
 def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeypatch):
     monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
     hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)

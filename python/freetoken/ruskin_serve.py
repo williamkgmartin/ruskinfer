@@ -21,6 +21,10 @@ from pathlib import Path
 
 GiB = 1 << 30
 
+# K + V of Qwen4-35B-A3B: 10 sparse-attention layers, 2 heads x 256, bf16 (its index keys are 3% more)
+_QWEN4_KV_BYTES_PER_TOKEN = 10 * 2 * 2 * 256 * 2
+_LONG_CONTEXT = 131072  # what coding agents want
+
 # Legacy names: --quality values, and `exact`, the name of `standard` up to 0.1.1
 _PRESET_ALIASES = {
     "lossless": "standard",
@@ -514,6 +518,39 @@ def plan_serve(
     else:
         moe_strategy = "hybrid" if _has_ggml_cpu() else "offload"
 
+    # Where K and V live, and the default context that allows: 128K where it costs few expert slots, else 64K.
+    # Qwen4's sparse attention reads a few thousand tokens per step, so its K/V can stay in host RAM; at 64K and below the
+    # GPU is still the faster place for them.
+    explicit_storage = _extract_flag_arg(extra_args or (), "--kv-storage")
+    explicit_pool = _extract_flag_arg(extra_args or (), "--num-tokens", "--num-pages", "--kv-reserve-tokens") is not None
+    kv_on_host = explicit_storage == "host"
+    if ms.arch == "qwen4exp" and not explicit_pool:
+        default_ctx = max_seq_len is None and explicit_ctx is None
+        ctx = min(_LONG_CONTEXT, ms.context_length) if default_ctx else resolved_max_seq_len
+        kv_gb = ctx * _QWEN4_KV_BYTES_PER_TOKEN / GiB
+        spare_vram = usable_vram - ms.dense_gb - extra_gb  # shared by the experts and KV
+        # GPU memory K/V in host RAM still takes: one layer's window, and a cache of ~2,050 tokens per decode row
+        requests = int(_extract_flag_arg(extra_args or (), "--max-running-requests") or (1 if vram_avail <= 10.0 else 4))
+        steps = int(_extract_flag_arg(extra_args or (), "--speculative-num-steps") or mtp_steps) if use_mtp else 0
+        cache_tokens = max(8192, requests * (1 + steps) * 2052)
+        host_vram_gb = kv_gb / 10 + cache_tokens * _QWEN4_KV_BYTES_PER_TOKEN / GiB
+        host_ok = (
+            explicit_storage in (None, "host") and kv_dtype == "auto" and moe_strategy in ("hybrid", "offload") and not mapped
+            and not hw.is_wsl  # WSL2 caps pinned memory, which the experts need
+            and host_vram_gb <= kv_gb / 2
+            # the server's processes take ~3 GB more, and ~3 GB must stay free for the rest of the machine
+            and kv_gb <= hw.ram_avail_gb - ms.expert_gb - ms.lora_ram_gb - 6.0
+        )
+        # Reading K/V from host RAM costs ~10% decode speed at equal expert slots, so the slots it frees must be worth more.
+        # On a T4 with 10.5 GB free (K/V would take 48%) host RAM was 6% faster, with 12 GB (37%) the two tied, with 14 GB
+        # the GPU was 9% faster. Without host RAM, half is what the engine allows a default context (KV_TARGET_SHARE).
+        if fits_resident:
+            on_gpu = kv_gb <= spare_vram - ms.expert_gb
+        else:
+            on_gpu = kv_gb <= spare_vram * (0.4 if host_ok else 0.5)
+        if ctx > 65536 and (host_ok or (on_gpu and not kv_on_host)):
+            resolved_max_seq_len, kv_on_host = ctx, kv_on_host or not on_gpu
+
     # 3. Build server CLI args
     args = [
         "--model-path", os.path.abspath(os.path.expanduser(model_path)),
@@ -538,6 +575,10 @@ def plan_serve(
         args += ["--kv-cache-dtype", resolved_kv]
     else:
         resolved_kv = "bf16"
+    if kv_on_host:
+        resolved_kv += " in host RAM"
+        if explicit_storage is None:
+            args += ["--kv-storage", "host"]
 
     if _extract_flag_arg(extra_args or (), "--num-tokens", "--num-pages") is None:
         # --moe-cache-auto gives the experts all VRAM but this reserve, so it bounds the longest request. All requests and
@@ -698,7 +739,7 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-seq-len", type=int, default=None,
-                    help="Max context length (default: 65536, up to the model's own limit; lowered towards 16640 where its KV cache would take over half of the memory it shares with the expert cache)")
+                    help="Max context length (default: 131072 for Qwen4 where the GPU, or host RAM for its KV cache, has room, else 65536; up to the model's own limit; lowered towards 16640 where its KV cache would take over half of the memory it shares with the expert cache)")
     ap.add_argument("--kv-cache-dtype", default="auto")
     ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable native MTP speculative decoding")
     ap.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Print resolved plan and exit without serving")

@@ -30,7 +30,7 @@ from freetoken.moe.host_banks import PinFailed
 from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_config, locked_pool_tags, settle_banks, staging_reserve
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
-from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
+from freetoken.utils import div_ceil, align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
@@ -253,6 +253,19 @@ def _validate_kv_format(config, model_config) -> None:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
     if config.tp_info.size != 1:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
+
+
+def _validate_kv_storage(config, model_config) -> None:
+    if getattr(config, "kv_storage", "gpu") != "host":
+        return
+    from freetoken.kernel.backend import is_rocm
+
+    if not hasattr(resolve_pool_class(model_config), "host_slots_for"):
+        raise ValueError("--kv-storage host needs compressed sparse attention (Qwen4): other models read their whole KV cache every step")
+    if getattr(config, "kv_format", NONE).quantized:
+        raise ValueError(f"--kv-storage host keeps K and V in the compute dtype, not --kv-cache-dtype {config.kv_cache_dtype}")
+    if config.tp_info.size != 1 or is_rocm():
+        raise ValueError("--kv-storage host supports one NVIDIA GPU")
 
 
 def _validate_attention_backend_choice(config, override, required: frozenset[AttnType]) -> None:
@@ -586,6 +599,10 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
+        if host_kv := _host_kv_bytes(config):
+            from freetoken.kvcache.host_kv import claim_host_kv
+
+            claim_host_kv(host_kv)
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if hasattr(self.model, "prepare_for_runtime"):
@@ -878,6 +895,7 @@ class Engine:
             page_size=page_tokens,
             max_slots=max_slots if max_slots is not None or method is None else method.slot_limit(),
         )
+        pages = getattr(self._pool_cls, "cap_host_pages", lambda _, n: n)(config, pages)
         if pages * page_tokens < reserve:
             logger.warning_rank0(
                 f"--moe-cache-auto lowered the KV reserve from {reserve} to {pages * page_tokens} tokens to keep GPU memory for the experts"
@@ -907,7 +925,12 @@ class Engine:
         check_locked_fetch_config(config)
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
-        probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
+        # K/V in host RAM is pinned after the banks, so the estimate path must leave room for it
+        probe = (
+            pin_probe_enabled(config, mixed_formats=layer_methods is not None)
+            and _cpu_moe_executor_viable(config.model_config)
+            and not _host_kv_bytes(config)
+        )
         mapped = _check_mapped_experts(config, method, layer_methods)
         import freetoken.lora as _ft_lora
         from freetoken.moe.host_banks import HostResidency, _wddm
@@ -939,7 +962,7 @@ class Engine:
             requested_residency = [HostResidency.DEFERRED.value] * num_moe_layers
             cpu_layer_ids, decode_target, split_residency = frozenset(), None, False
         else:
-            reserved = self._host_tables_bytes + staging_reserve(config, lambda: _bank_bytes(config, method, layer_methods))
+            reserved = self._host_tables_bytes + _host_kv_bytes(config) + staging_reserve(config, lambda: _bank_bytes(config, method, layer_methods))
             pin_limit_bytes = _pin_budget_bytes(reserved)
             cpu_layer_ids = _resolve_cpu_layers(config, num_moe_layers, reserved=reserved, method=method)
             if (
@@ -1164,7 +1187,7 @@ class Engine:
         )
         if config.moe_strategy == "cpu" and not split_residency:
             # cpu mode pins every bank for the prefill double buffer; over the pin cap that dies in cudaHostRegister, so lock everything instead
-            budget = _pin_budget_bytes(self._host_tables_bytes)
+            budget = _pin_budget_bytes(self._host_tables_bytes + _host_kv_bytes(config))
             bank_bytes = None
             if budget is not None:
                 bank_bytes = _bank_bytes(config, method, layer_methods)
@@ -1986,6 +2009,15 @@ def _cpu_moe_executor_viable(model_config) -> bool:
     return fmt == "mxfp4" or fmt in _cpu_moe.weight_formats()
 
 
+def _host_kv_bytes(config) -> int:
+    """Host RAM that --kv-storage host pins for K and V."""
+    if getattr(config, "kv_storage", "gpu") != "host":
+        return 0
+    pages = config.num_page_override or div_ceil(config.kv_reserve_tokens, config.page_size)
+    tokens = (pages + 1) * config.page_size  # + 1 for the dummy page
+    return tokens * resolve_pool_class(config.model_config).host_bytes_per_token(config)
+
+
 def _pin_budget_bytes(reserved: int = 0) -> int | None:
     """Bytes this process can still safely cudaHostRegister, or None when explicitly unlimited.
 
@@ -2306,6 +2338,7 @@ def _adjust_config(config: EngineConfig):
         # GGUF NVFP4 results are stored in the activation dtype before weight_scale_2 (~1e-4) multiplies them, which overflows fp16.
         raise ValueError("--dtype float16 with NVFP4 GGUF weight scales is unsupported (the unscaled results overflow float16); use bfloat16.")
     _validate_kv_format(config, model_config)
+    _validate_kv_storage(config, model_config)
     if config.attention_backend == "auto":
         override(
             "attention_backend",

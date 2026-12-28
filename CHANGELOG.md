@@ -4,12 +4,17 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `--kv-storage host` keeps the K/V of compressed sparse attention (Qwen4) in pinned host RAM. Each step copies the token groups it attends to into a small GPU cache, so a long context no longer displaces experts from GPU memory. The attention output is bit-identical to K/V on the GPU.
+
 ### Changed
 - `ruskin-serve` defaults to a 65,536-token context, a length coding agents can work in (was 16,640 on GPUs with up to 12 GB of available VRAM and 32,768 up to 24 GB). Where the model's own limit cannot be read the old defaults stay. The default is lowered towards 16,640 where its KV cache would take more than half of the memory it shares with the expert cache, and it stays within the model's own context length. `--max-seq-len` is not subject to that limit. On prompts of 500 and 4,000 tokens, Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 8% slower at 65,536 than with the old 8,192-token reserve (about 3% at 32,768); other models were not measured.
+- `ruskin-serve` serves Qwen4 with a 131,072-token context by default where the GPU has room for its KV cache, or host RAM does (`--kv-storage host`, about 2.5 GiB); otherwise the default above applies. On an RTX 4060 Laptop (8 GB) short prompts decode at 62 to 72 tok/s, and at 53 tok/s after a 100,000-token prompt.
 - New engine flag `--kv-reserve-min-tokens`, which makes `--kv-reserve-tokens` such a target.
 - Source checkouts compile kernels from a copy of `csrc` in `~/.cache/freetoken/kernel-src`, named after its contents, so several git worktrees share one build instead of each compiling ggml for about 3.5 minutes. An edited source still gets a new build. `FREETOKEN_DISABLE_SHARED_KERNEL_SRC=1` compiles in place, which keeps rebuilds incremental while you work on a kernel. Installed packages are unaffected.
 
 ### Fixed
+- Reading a GGUF file no longer creates an object per vocabulary entry and merge. For Qwen4 that saves about 790 MB of RAM and several seconds of start-up in each server process.
 - `ruskin-serve` now reserves KV cache for the whole context it announces. It announced 16,640 tokens or more but kept room for 8,192, so longer prompts were refused with `prompt is too long`. The reserve takes expert-cache slots; `--kv-reserve-tokens 8192` gives the old split.
 - A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning, instead of stopping the start-up.
 - `/v1/models` and `/v1/stats` report the longest request (prompt + output) the engine accepts, also after a cache rebuild, instead of the configured ceiling.
