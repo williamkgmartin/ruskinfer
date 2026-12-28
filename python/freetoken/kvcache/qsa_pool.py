@@ -220,7 +220,7 @@ class QSAKVCache(MHAKVCache):
         graph_bs = getattr(config, "cuda_graph_bs", None) or [getattr(config, "cuda_graph_max_bs", None) or 0]
         rows = max(config.max_running_req, *graph_bs) * getattr(config, "decode_rows_per_req", 1)
         need = GroupCache.groups_per_step(rows, budget + spec.index_ratio - 1, spec.index_ratio)
-        return max(2048, 1 << (need - 1).bit_length())
+        return max(2048, div_ceil(need, 1024) * 1024)
 
     @classmethod
     def kv_cost(cls, config) -> tuple[int, int, int, int]:

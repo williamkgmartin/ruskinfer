@@ -921,7 +921,12 @@ class Engine:
         check_locked_fetch_config(config)
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
-        probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
+        # K/V in host RAM is pinned after the banks, so the estimate path must leave room for it
+        probe = (
+            pin_probe_enabled(config, mixed_formats=layer_methods is not None)
+            and _cpu_moe_executor_viable(config.model_config)
+            and not _host_kv_bytes(config)
+        )
         mapped = _check_mapped_experts(config, method, layer_methods)
         import freetoken.lora as _ft_lora
         from freetoken.moe.host_banks import HostResidency, _wddm
@@ -1178,7 +1183,7 @@ class Engine:
         )
         if config.moe_strategy == "cpu" and not split_residency:
             # cpu mode pins every bank for the prefill double buffer; over the pin cap that dies in cudaHostRegister, so lock everything instead
-            budget = _pin_budget_bytes(self._host_tables_bytes)
+            budget = _pin_budget_bytes(self._host_tables_bytes + _host_kv_bytes(config))
             bank_bytes = None
             if budget is not None:
                 bank_bytes = _bank_bytes(config, method, layer_methods)

@@ -136,11 +136,19 @@ def _compact_reader(model_path: str):
     kinds = gguf.GGUFValueType
 
     class CompactReader(gguf.GGUFReader):
+        _nested = False  # inside an array of arrays, which stays with gguf-py's parser
+
         def _get_field_parts(self, orig_offs, raw_type):
-            if raw_type != kinds.ARRAY or self.byte_order != "I" or sys.byteorder != "little":
+            if self._nested or raw_type != kinds.ARRAY or self.byte_order != "I" or sys.byteorder != "little":
                 return super()._get_field_parts(orig_offs, raw_type)
             item, count = self._get(orig_offs, np.uint32), self._get(orig_offs + 4, np.uint64)
             n, start = int(count[0]), orig_offs + 12
+            if item[0] == kinds.ARRAY:
+                self._nested = True
+                try:
+                    return super()._get_field_parts(orig_offs, raw_type)
+                finally:
+                    self._nested = False
             dtype = self.gguf_scalar_to_np.get(kinds(item[0]))
             if n == 0 or n > base.GGUF_MAX_ARRAY_ELEMENTS or (dtype is None and item[0] != kinds.STRING):
                 return super()._get_field_parts(orig_offs, raw_type)

@@ -38,18 +38,19 @@ def _sample(path):
         (b"scores", T.ARRAY, _array(T.FLOAT32, 2, struct.pack("<2f", 0.5, -1.0))),
         (b"flags", T.ARRAY, _array(T.BOOL, 2, b"\1\0")),
         (b"nested", T.ARRAY, _array(T.ARRAY, 2, _array(T.INT32, 1, struct.pack("<i", 7)) + _array(T.INT32, 1, struct.pack("<i", 8)))),
+        (b"nested words", T.ARRAY, _array(T.ARRAY, 2, _array(T.STRING, 2, _text(b"ab") + _text(b"c")) + _array(T.STRING, 1, _text(b"d")))),
         (b"count", T.UINT32, struct.pack("<I", 9)),
     )
 
 
 def test_same_contents_as_gguf_py(tmp_path):
     path = _sample(tmp_path / "m.gguf")
-    want = {k: (f.offset, f.contents()) for k, f in GGUFReader(path).fields.items() if k != "nested"}
+    want = {k: (f.offset, f.contents()) for k, f in GGUFReader(path).fields.items()}
     reader = _compact_reader(path)
-    got = {k: (f.offset, f.contents()) for k, f in reader.fields.items() if k != "nested"}
+    got = {k: (f.offset, f.contents()) for k, f in reader.fields.items()}
     assert got == want and list(got) == list(want)
     assert got["words"][1] == [w.decode() for w in WORDS] and got["one"][1] == ["only"]
-    assert "nested" in reader.fields
+    assert got["nested words"][1] == ["ab", "c", "d"]
 
 
 def test_no_object_per_entry(tmp_path):

@@ -340,7 +340,8 @@ def test_host_kv_attends_bit_for_bit_like_gpu_kv(rows_per_req):
 
 
 @requires_cuda
-def test_host_kv_graph_replay_matches_eager():
+@pytest.mark.parametrize("rows_per_req", [1, 2], ids=["decode", "verify"])
+def test_host_kv_graph_replay_matches_eager(rows_per_req):
     config = parsed_config()
-    fixture = Fixture(config, num_pages=256, host_slots=2048)
-    _check_graph_replay(fixture, config, 1)
+    fixture = Fixture(config, num_pages=256, num_speculative_tokens=rows_per_req - 1, host_slots=8 * rows_per_req * 513)
+    _check_graph_replay(fixture, config, rows_per_req)

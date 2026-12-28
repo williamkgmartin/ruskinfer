@@ -524,22 +524,29 @@ def plan_serve(
     explicit_storage = _extract_flag_arg(extra_args or (), "--kv-storage")
     explicit_pool = _extract_flag_arg(extra_args or (), "--num-tokens", "--num-pages", "--kv-reserve-tokens") is not None
     kv_on_host = explicit_storage == "host"
-    if ms.arch == "qwen4exp" and not kv_on_host and not explicit_pool:
+    if ms.arch == "qwen4exp" and not explicit_pool:
         default_ctx = max_seq_len is None and explicit_ctx is None
         ctx = min(_LONG_CONTEXT, ms.context_length) if default_ctx else resolved_max_seq_len
         kv_gb = ctx * _QWEN4_KV_BYTES_PER_TOKEN / GiB
         spare_vram = usable_vram - ms.dense_gb - extra_gb  # shared by the experts and KV
+        # GPU memory K/V in host RAM still takes: one layer's window, and a cache of ~2,050 tokens per decode row
+        requests = int(_extract_flag_arg(extra_args or (), "--max-running-requests") or (1 if vram_avail <= 10.0 else 4))
+        steps = int(_extract_flag_arg(extra_args or (), "--speculative-num-steps") or mtp_steps) if use_mtp else 0
+        cache_tokens = max(8192, requests * (1 + steps) * 2052)
+        host_vram_gb = kv_gb / 10 + cache_tokens * _QWEN4_KV_BYTES_PER_TOKEN / GiB
         if fits_resident:
             on_gpu = kv_gb <= spare_vram - ms.expert_gb
         else:
+            # Host K/V costs ~9% decode speed at equal expert slots, and slots beyond half the memory gain about as much
             on_gpu = kv_gb <= spare_vram / 2
         host_ok = (
-            explicit_storage is None and kv_dtype == "auto" and moe_strategy in ("hybrid", "offload") and not mapped
+            explicit_storage in (None, "host") and kv_dtype == "auto" and moe_strategy in ("hybrid", "offload") and not mapped
             and not hw.is_wsl  # WSL2 caps pinned memory, which the experts need
+            and host_vram_gb <= kv_gb / 2
             and kv_gb <= hw.ram_avail_gb - ms.expert_gb - ms.lora_ram_gb - 4.0
         )
-        if ctx > 65536 and (on_gpu or host_ok):
-            resolved_max_seq_len, kv_on_host = ctx, not on_gpu
+        if ctx > 65536 and (host_ok or (on_gpu and not kv_on_host)):
+            resolved_max_seq_len, kv_on_host = ctx, kv_on_host or not on_gpu
 
     # 3. Build server CLI args
     args = [

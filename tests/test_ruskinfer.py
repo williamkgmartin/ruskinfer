@@ -1056,6 +1056,10 @@ def test_ruskin_serve_puts_a_long_qwen4_context_in_host_ram(monkeypatch):
     assert got(hw8, extra_args=["--kv-storage", "gpu"]) == ("65536", "gpu")
     p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--kv-storage", "host"])
     assert p.args.count("--kv-storage") == 1 and _flag(p, "--kv-storage") == "host"
+    assert _flag(p, "--max-seq-len-override") == "131072"  # no less than the default
+    assert got(dataclasses.replace(hw8, is_wsl=True), extra_args=["--kv-storage", "host"]) == ("65536", "host")
+    # many requests need so large a GPU cache that host RAM saves little
+    assert got(hw8, extra_args=["--max-running-requests", "16"]) == ("65536", None)
 
 
 def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeypatch):
