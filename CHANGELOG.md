@@ -4,6 +4,9 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Source checkouts compile kernels from a copy of `csrc` in `~/.cache/freetoken/kernel-src`, named after its contents, so several git worktrees share one build instead of each compiling ggml for about 3.5 minutes. An edited source still gets a new build. `FREETOKEN_DISABLE_SHARED_KERNEL_SRC=1` compiles in place, which keeps rebuilds incremental while you work on a kernel. Installed packages are unaffected.
+
 ### Fixed
 - Gated delta rule prefill (Qwen3.5, Qwen4) keeps its intermediates in fp32 and sums the gates in fp64, instead of rounding them to the model's 16-bit dtype. The relative error of the recurrent state goes from 4e-3 to 2e-7 (bf16, 4096 tokens). Outputs change slightly. The kernel takes 2.9x as long and a third more scratch memory; Qwen4-35B-A3B on an 8 GB GPU gets its first token under 1% later.
 

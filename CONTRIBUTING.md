@@ -18,3 +18,9 @@ RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation -e ".[dev,accel]"
 ```bash
 pytest -v tests/test_ruskinfer.py
 ```
+
+**The gate** runs everything hosted CI cannot (it has no GPU): GPU tests, the kernel fuzzer and a real model. Run `quick` while working and `merge` before asking for a merge:
+```bash
+python scripts/gate.py quick
+GATE_MODEL=/path/to/model.gguf python scripts/gate.py merge
+```
