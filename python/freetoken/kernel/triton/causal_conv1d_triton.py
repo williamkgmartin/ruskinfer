@@ -73,12 +73,19 @@ def _tap(hi, lo, w, x):
 
 @triton.jit
 def _silu(x, EXACT: tl.constexpr):
-    """silu(x) = x / (1 + exp(-x)). For an fp32 output: an accurate exp and a correctly rounded division (ex2.approx
-    of the rounded x * log2 e costs up to 1.5x eager PyTorch's fp32 error). For bf16/fp16 outputs the native ex2.approx
-    SFU op is far below the output rounding and faster."""
+    """silu(x) = x * sigmoid(x), written with exp(-|x|) because 1 + exp(-x) overflows fp32 for x < -88.7.
+    For an fp32 output: an accurate exp and a correctly rounded division (ex2.approx of the rounded x * log2 e costs
+    up to 1.5x eager PyTorch's fp32 error). For bf16/fp16 outputs the native ex2.approx SFU op is far below the output
+    rounding and faster."""
     if EXACT:
-        return tl.div_rn(x, 1.0 + libdevice.exp(-x))
-    return x / (1.0 + tl.exp2(-x * 1.4426950408889634))
+        az = tl.abs(x)
+        b = tl.minimum(az, 80.0)
+        e1 = libdevice.exp(-b)
+        e2 = libdevice.exp(b - az)
+        return tl.div_rn(tl.where(x < 0, x * e1 * e2, x), 1.0 + e1 * e2)
+    # ex2.approx flushes subnormals, and exp(-|x|) is subnormal before x * exp(-|x|) is: use two half-exponent factors
+    h = tl.exp2(-tl.abs(x) * 0.7213475204444817)
+    return tl.where(x < 0, x * h * h, x) / (1.0 + h * h)
 
 
 PAD_SLOT_ID = -1
