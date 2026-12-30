@@ -11,7 +11,10 @@ Three layers of guarantee:
    part of triton's cache key, so flipping it requires a fresh process + cache).
    Sole exception: the fp8-MMA -> bf16-MMA GEMMs may differ by fp32 reduction
    order inside the MMA (same e4m3 grid values), compared at the repo's 5e-2
-   kernel tolerance.
+   kernel tolerance. The block-fp8 prefill MoE runs two such GEMMs with a second
+   activation quantization between them, which turns a last-bit difference into
+   a whole e4m3 step. So each of its GEMMs is checked against fp64 on fixed
+   inputs, and the full MoE by its error against an fp64 reference.
 3. A cross-arch compile gate: with the driver target AND the host-visible device
    capability patched to sm_80/86/89/120 and every triton launch forced into
    warmup (compile-only), the full wrapper->kernel paths -- uint8 views, PDL
@@ -31,10 +34,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 FP8 = torch.float8_e4m3fn
 # fp8-MMA vs bf16-MMA GEMMs: identical grid values, but the MMA-internal fp32
-# reduction order may differ (dsv4_gemm / moe_prefill_fp8 happen to be bit-exact
-# on H100 -- that is lowering luck, not a guarantee).
-_MMA_TOL_KEYS = {"blk_gemm", "dsv4_gemm", "moe_prefill_fp8"}
+# reduction order may differ (dsv4_gemm happens to be bit-exact on H100 --
+# that is lowering luck, not a guarantee).
+_MMA_TOL_KEYS = {"blk_gemm", "dsv4_gemm"}
 _MMA_TOL = dict(rtol=5e-2, atol=0.5)
+# One grouped GEMM on fixed inputs with fp32 output, against fp64: the largest error allowed, relative to the
+# largest output. The bf16 MMA is accurate to fp32 (1e-7 measured); the fp8 MMA of an AD107 only to 3.4e-4.
+_STAGE_KEYS = ("moe_prefill_fp8_up", "moe_prefill_fp8_down")
+_STAGE_RTOL = {"emu": 1e-6, "native": 1e-3}
 
 
 def _native_cc() -> bool:
@@ -142,6 +149,19 @@ class TestPrimitives:
 # ======================================================================================
 # Shared emit path: every affected wrapper, deterministic inputs.
 # ======================================================================================
+def _block_fp8_fp64(w, s):
+    return w.to(torch.float32).double() * s.double().repeat_interleave(128, 1).repeat_interleave(128, 2)
+
+
+def _moe_fp64(hidden, gu, gus, dn, dns, tw, tids):
+    """The block-fp8 SiLU-gated MoE in fp64, without activation quantization."""
+    ids = tids.long()
+    up = torch.einsum("mkni,mi->mkn", _block_fp8_fp64(gu, gus)[ids], hidden.double())
+    gate, val = up.chunk(2, dim=-1)
+    act = torch.nn.functional.silu(gate) * val
+    return torch.einsum("mkni,mki,mk->mn", _block_fp8_fp64(dn, dns)[ids], act, tw.double())
+
+
 def _emit_all(path: str) -> None:
     from freetoken.kernel.triton.e4m3_compat import e4m3_native
     from freetoken.kernel.triton.dsv4.fp8_linear import (
@@ -153,8 +173,9 @@ def _emit_all(path: str) -> None:
         block_fp8_linear, per_token_group_quant_fp8,
     )
     from freetoken.kernel.triton.fp8_blockscale_moe import (
-        fused_experts_decode_fp8_blockscale, fused_experts_fp8_blockscale,
+        _prefill_gemm, fused_experts_decode_fp8_blockscale, fused_experts_fp8_blockscale,
     )
+    from freetoken.moe.fused import moe_align_block_size
     from freetoken.kernel.triton.mxfp8_moe import fused_experts_decode_mxfp8, fused_experts_mxfp8
     from freetoken.kernel.triton.nvfp4_linear import (
         nvfp4_dense_linear, nvfp4_dense_linear_t, nvfp4_transpose_resident,
@@ -216,6 +237,21 @@ def _emit_all(path: str) -> None:
         fused_experts_decode_fp8_blockscale(hidden, gu, gus, dn, dns, tw, tids))
     out["moe_prefill_fp8"] = f32(
         fused_experts_fp8_blockscale(hidden, gu, gus, dn, dns, tw, tids, E))
+    out["ref_moe_prefill_fp8"] = _moe_fp64(hidden, gu, gus, dn, dns, tw, tids).cpu()
+    # its two GEMMs, each on an activation that is the same in both runs
+    rng = torch.Generator(dev).manual_seed(11)  # leaves the inputs of the wrappers below unchanged
+    act2 = torch.randn(4, inter, dtype=torch.bfloat16, device=dev, generator=rng) * 8
+    for key, act, w8, sc8, routed in (("up", hidden, gu, gus, False), ("down", act2, dn, dns, True)):
+        a8, a8s = per_token_group_quant_fp8(act)
+        ids, experts, ntpp = moe_align_block_size(tids, 16, E)
+        o = torch.empty((2, 2, w8.shape[1]), dtype=torch.float32, device=dev)
+        _prefill_gemm(a8, a8s, w8, sc8, o, tw.reshape(-1), ids, experts, ntpp, tids.numel(), 1 if routed else 2, routed,
+                      dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128, GROUP_SIZE_M=8, num_warps=4, num_stages=3))
+        out[f"moe_prefill_fp8_{key}"] = o.cpu()
+        a64 = a8.to(torch.float32).double() * a8s.double().repeat_interleave(128, 1)
+        rows = a64.view(2, 2, -1) if routed else a64[:, None].expand(-1, 2, -1)
+        ref = torch.einsum("mkni,mki->mkn", _block_fp8_fp64(w8, sc8)[tids.long()], rows)
+        out[f"ref_moe_prefill_fp8_{key}"] = (ref * tw.double()[..., None] if routed else ref).cpu()
 
     # mxfp8 offload experts: the same e4m3 rows with an e8m0 code per 32 inputs
     gus8 = torch.randint(124, 129, (E, 2 * inter, H // 32), dtype=torch.uint8, device=dev)
@@ -293,7 +329,16 @@ def test_forced_emu_matches_native(tmp_path):
     assert r.returncode == 0, f"EMU emit failed:\n{r.stdout}\n{r.stderr}"
     a, b = torch.load(native_pt), torch.load(emu_pt)
     assert a["native"] and not b["native"]
-    for k in [k for k in a if k != "native"]:
+    runs = {"native": a, "emu": b}
+    for name, r in runs.items():
+        for k in _STAGE_KEYS:
+            ref = r[f"ref_{k}"]
+            worst = float((r[k].double() - ref).abs().max() / ref.abs().max())
+            assert worst <= _STAGE_RTOL[name], f"{k}: {name} error against fp64 is {worst:.1e} of the largest output"
+    ref = a["ref_moe_prefill_fp8"]
+    err = {name: float((r["moe_prefill_fp8"].double() - ref).norm() / ref.norm()) for name, r in runs.items()}
+    assert err["native"] < 0.1 and err["emu"] < 1.1 * err["native"], f"moe_prefill_fp8: error against fp64 {err}"
+    for k in [k for k in a if k not in ("native", "moe_prefill_fp8", *_STAGE_KEYS)]:
         if k in _MMA_TOL_KEYS:
             torch.testing.assert_close(a[k], b[k], **_MMA_TOL)
         else:
