@@ -45,6 +45,7 @@ struct block_q8_1_mmq {
     // The scales multiplied with the quantized data are equal to the unquantized values.
     // The partial sums are obtained by summing up a subgroup of the contained values (prior to quantization)
     //     and are only needed for performance reasons.
+    // FreeToken: they are stored divided by GGML_CUDA_Q8_1_SUM_SCALE, see vecdotq.cuh.
     //
     // The exact data stored depends on the x data type.
     union {

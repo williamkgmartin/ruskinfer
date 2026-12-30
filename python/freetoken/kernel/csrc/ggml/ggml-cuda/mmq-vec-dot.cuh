@@ -346,7 +346,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
-            const float2 dsB = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+            const float2 dsB = ggml_cuda_unpack_ds(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
@@ -401,7 +401,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
                 const int k0 = k00 + k01;
 
+                // FreeToken: the minima take the partial sums' scale here, once per tile, because rescaling dsB costs 3%
                 dmA[n][l][k01/QI8_1] = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
+                dmA[n][l][k01/QI8_1].y *= GGML_CUDA_Q8_1_SUM_SCALE;
             }
         }
     }
@@ -710,8 +712,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int j = j0 + tile_C::get_j(0);
             const float dB = (k01 < MMQ_TILE_NE_K/2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K]).x : __half22float2(y_ds[j*MMQ_TILE_Y_K]).y;
             const float sB = (k01 >= MMQ_TILE_NE_K * 3/4) ? 0
-                                              : (((k01/4)%2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).y
-                                                             : __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).x);
+                                              : (((k01/4)%2) ? ggml_cuda_unpack_ss(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).y
+                                                             : ggml_cuda_unpack_ss(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).x);
 
             tile_C Cm;
             if (k01 >= MMQ_TILE_NE_K * 3/4) {
@@ -789,7 +791,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const float2 dm = __half22float2(x_dm[i*sram_stride + k0/(QI8_1/2)]);
 
                 dA[n][l][k01/(QI8_1/2)] = dm.x;
-                mA[n][l][k01/(QI8_1/2)] = dm.y;
+                // FreeToken: the first 3/4 only multiply partial sums and take their scale here, the rest multiply exact sums
+                mA[n][l][k01/(QI8_1/2)] = k01 < MMQ_TILE_NE_K * 3/4 ? dm.y * GGML_CUDA_Q8_1_SUM_SCALE : dm.y;
             }
         }
     }

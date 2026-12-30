@@ -9,11 +9,11 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 F64 = torch.float64
 
 
-def _run(kind, x):
+def _run(kind, x, up=1.0):
     from freetoken.kernel.triton import activation as A
     f = {"silu": A.silu_and_mul, "gelu": A.gelu_and_mul, "gelu_tanh": A.gelu_tanh_and_mul}[kind]
     x = x.cuda().reshape(1, -1)
-    return f(torch.cat([x, torch.ones_like(x)], 1))[0].cpu()  # up = 1
+    return f(torch.cat([x, torch.full_like(x, up)], 1))[0].cpu()
 
 
 def _exact(kind, x):
@@ -39,4 +39,14 @@ def test_relative_error(kind, lo, hi):
     x = torch.linspace(lo, hi, 400001, dtype=torch.float32)
     e = _exact(kind, x)
     ulp = ((_run(kind, x).to(F64) - e).abs() / e.abs()).max().item() / torch.finfo(torch.float32).eps
+    assert ulp <= 8, f"{kind}: {ulp:.1f} eps"
+
+
+@pytest.mark.parametrize("kind,lo", [("silu", -120.0), ("gelu", -15.0), ("gelu_tanh", -11.3)])
+def test_relative_error_with_large_up(kind, lo):
+    """act(gate) alone is subnormal at the low end, act(gate) * up is not."""
+    x, up = torch.linspace(lo, -1.0, 400001, dtype=torch.float32), 2.0 ** 60
+    e = _exact(kind, x) * up
+    assert e.abs().min() > torch.finfo(torch.float32).tiny
+    ulp = ((_run(kind, x, up).to(F64) - e).abs() / e.abs()).max().item() / torch.finfo(torch.float32).eps
     assert ulp <= 8, f"{kind}: {ulp:.1f} eps"

@@ -144,7 +144,8 @@ def test_steps_do_not_get_the_variables_that_the_fingerprint_leaves_out(repo, mo
     monkeypatch.setenv("SHLVL", "77")
     assert repo.fingerprint("") == before
     unseen = {k for k in repo.child_env() if k not in repo.settings()}
-    assert unseen <= {*repo.BUS_ENV, "PYTHONPATH", "PYTHONFAULTHANDLER", "TORCHINDUCTOR_CACHE_DIR", "PATH"}
+    assert unseen <= {*repo.BUS_ENV, "PYTHONPATH", "PYTHONFAULTHANDLER", "TORCHINDUCTOR_CACHE_DIR", "PATH",
+                      "FREETOKEN_OFFLINE", "FREETOKEN_DISABLE_KERNEL_CACHE"}
 
 
 def test_fingerprint_covers_models_that_tests_look_for(repo, tmp_path):
@@ -302,6 +303,13 @@ def test_compile_cache_outlives_a_reboot(repo, monkeypatch):
     assert Path(repo.child_env()["TORCHINDUCTOR_CACHE_DIR"]).is_relative_to(repo.STORE)
 
 
+@pytest.mark.parametrize("infer", [True, False])
+def test_released_kernels_do_not_stand_in_for_the_source(repo, monkeypatch, infer):
+    monkeypatch.delenv("FREETOKEN_DISABLE_KERNEL_CACHE", raising=False)
+    monkeypatch.setattr(repo, "INFER", infer)
+    assert repo.child_env().get("FREETOKEN_DISABLE_KERNEL_CACHE") == ("1" if infer else None)
+
+
 def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
     import fcntl
     monkeypatch.setattr(repo, "LOCK", tmp_path / "lock")
@@ -313,3 +321,15 @@ def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
         f.flush()
         repo.save(repo.STORE / "minutes-ruskin-merge.json", [6.0, 45.0, 6.3])
         assert "ruskin merge gate in /x" in repo.lock_status() and "2 min in, usually takes 6 min" in repo.lock_status()
+
+
+def test_an_empty_or_root_setting_does_not_walk_the_disk(repo, monkeypatch):
+    walked = []
+    monkeypatch.setattr(repo.os, "walk", lambda top: walked.append(str(top)) or iter(()))
+    repo.models_digest("")
+    usual = list(walked)
+    for value in ("", "/", "1"):
+        monkeypatch.setenv("RUSKIN_X", value)
+        walked.clear()
+        repo.models_digest("")
+        assert walked == usual, value

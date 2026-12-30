@@ -74,6 +74,8 @@ def l2norm_fwd(
     x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
 ):
     x_shape_og = x.shape
+    if x.numel() == 0:  # torch gives empty tensors strides that the checks below reject
+        return torch.empty_like(x, dtype=output_dtype)
     # the kernels address x as row * D: view() would keep a last-dim stride and read the wrong elements
     x = x.reshape(-1, x.shape[-1]).contiguous()
     # allocate output
