@@ -50,3 +50,18 @@ def test_router_select_breaks_ties_toward_the_lowest_expert():
     bias = torch.zeros(384, device="cuda")
     _, ids = router_select(scores, bias, 6, score_func="sigmoid", normalize=True, route_scale=1.0)
     assert ids.tolist() == [[0, 1, 2, 3, 4, 5]]
+
+
+@pytest.mark.parametrize("score_func", ["sqrtsoftplus", "sigmoid", "softmax"])
+@pytest.mark.parametrize("shift", [-60.0, -150.0, -400.0])
+def test_normalized_weights_sum_to_one_for_very_negative_logits(score_func, shift):
+    from freetoken.kernel.triton.dsv4.router import router_select
+
+    scores = torch.randn(50, 384, generator=torch.Generator().manual_seed(0)) * 3 + shift
+    bias = torch.zeros(384)
+    if score_func == "softmax":  # tiny only if the bias picks experts that the softmax does not
+        scores[:, 0], bias[0] = 0.0, -10.0
+    w, ids = router_select(scores.cuda(), bias.cuda(), 6, score_func=score_func, normalize=True, route_scale=1.0)
+    picked = scores.double().gather(1, ids.cpu().long())
+    want = (picked * (0.5 if score_func == "sqrtsoftplus" else 1.0)).softmax(-1)
+    torch.testing.assert_close(w.cpu().double(), want, atol=1e-5, rtol=0)

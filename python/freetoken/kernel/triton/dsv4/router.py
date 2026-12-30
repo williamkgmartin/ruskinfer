@@ -30,6 +30,7 @@ def _router_select_kernel(
     offs = tl.arange(0, BLOCK_E)
     mask = offs < E
     s = tl.load(scores_ptr + t * stride_s + offs, mask=mask, other=float("-inf")).to(tl.float32)
+    raw = s
     if SCORE == 0:
         s = tl.exp(s - tl.max(s))
         s = s / tl.sum(tl.where(mask, s, 0.0))
@@ -43,16 +44,23 @@ def _router_select_kernel(
     key = tl.where(mask, s + bias, float("-inf"))
     slots = tl.arange(0, BLOCK_K)
     picked_w = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    picked_raw = tl.full((BLOCK_K,), float("-inf"), dtype=tl.float32)
     picked_id = tl.zeros((BLOCK_K,), dtype=tl.int32)
     for k in tl.static_range(TOPK):
         best = tl.max(key)
         idx = tl.min(tl.where(key == best, offs, BLOCK_E))  # lowest id among ties
         w = tl.sum(tl.where(offs == idx, s, 0.0))
         picked_w = tl.where(slots == k, w, picked_w)
+        picked_raw = tl.where(slots == k, tl.sum(tl.where(offs == idx, raw, 0.0)), picked_raw)
         picked_id = tl.where(slots == k, idx.to(tl.int32), picked_id)
         key = tl.where(offs == idx, float("-inf"), key)
     if NORMALIZE:
-        picked_w = picked_w / (tl.sum(picked_w) + 1e-20)
+        # Below 1e-12 the 1e-20 no longer rounds away: it shrinks the weights, down to 0 once every selected score
+        # underflows. There a score is exp(logit) up to a common factor (sqrt(softplus): exp(logit / 2)).
+        total = tl.sum(picked_w)
+        lw = picked_raw * (0.5 if SCORE == 2 else 1.0)
+        tiny = tl.exp(lw - tl.max(lw))
+        picked_w = tl.where(total >= 1e-12, picked_w / (total + 1e-20), tiny / tl.sum(tiny))
     picked_w = picked_w * route_scale
     tl.store(w_ptr + t * stride_w + slots, picked_w, mask=slots < TOPK)
     tl.store(id_ptr + t * stride_id + slots, picked_id, mask=slots < TOPK)

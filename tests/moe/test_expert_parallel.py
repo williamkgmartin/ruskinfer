@@ -103,7 +103,7 @@ def _run(path, banks, owned, xs, weights, ids, monkeypatch, adapters=None):
     monkeypatch.setattr(moe, "_SPARSE_PREFILL_MAX_TOKENS", 1024 if path == "prefill_sparse" else 0)
     monkeypatch.setattr(moe, "get_global_ctx", lambda: SimpleNamespace(batch=SimpleNamespace(is_prefill=prefill)))
     cache = OffloadMoeCache(
-        num_layers=L, num_experts=E, cache_size=(5 if path == "prefill_hit_d2d" else 2) * E, device=device, quant_format=banks.quant_format, decode_target=target,
+        num_layers=L, num_experts=E, cache_size=max((5 if path == "prefill_hit_d2d" else 2) * E, xs[0].shape[0] * TOPK if path == "prefill_sparse" else 0), device=device, quant_format=banks.quant_format, decode_target=target,
         hybrid_max_fetch=1, prefill_overlap=path in ("prefill_overlap", "prefill_hit_d2d"),
         prefill_hit_d2d=path == "prefill_hit_d2d", expert_range=owned,
     )
@@ -194,12 +194,22 @@ def test_unequal_shares_add_up(tmp_path, monkeypatch, path):
     _check_partial_outputs(tmp_path, monkeypatch, path, 2, split=(3, 5))
 
 
-def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None, split=()):
+@pytest.mark.parametrize("rows", [65, 200, 384])
+def test_sparse_prefill_of_a_longer_prompt_adds_up(tmp_path, monkeypatch, rows):
+    """Up to 384 tokens take the slot cache, not whole layers."""
+    calls = []
+    real = OffloadMoeCache.ensure_active_experts
+    monkeypatch.setattr(OffloadMoeCache, "ensure_active_experts", lambda self, *a: calls.append(a[1].shape[0]) or real(self, *a))
+    _check_partial_outputs(tmp_path, monkeypatch, "prefill_sparse", 2, rows=rows)
+    assert calls == [rows] * (2 * 4 * L)  # both ranks, four inputs
+
+
+def _check_partial_outputs(tmp_path, monkeypatch, path, size, adapters=None, split=(), rows=None):
     _ensure_tp1()
     _make_gguf(tmp_path / "m.gguf", num_layers=L, H=H, I=I, E=E, seed=3)
     device = torch.device("cuda") if path.startswith("resident") else None
     banks = _load_banks(tmp_path / "m.gguf", L, mapped=path == "prefill_mapped") if device is None else load_gguf_expert_banks(str(tmp_path / "m.gguf"), L, device=device)
-    rows = 200 if path in ("resident_prefill", "prefill_overlap", "prefill_hit_d2d", "prefill_materialize", "prefill_mapped") else 4
+    rows = rows or (200 if path in ("resident_prefill", "prefill_overlap", "prefill_hit_d2d", "prefill_materialize", "prefill_mapped") else 4)
     gen = torch.Generator(device="cuda").manual_seed(1)
     xs, weights, ids = [], [], []
     for _ in range(4):

@@ -571,8 +571,9 @@ def models_digest(model: str) -> str:
     """Name, size and time of every file where tests look for models, or that a setting points to."""
     values = [Path(v) for k, v in settings().items() if v.startswith(("/", "~")) and ":" not in v]
     paths = [p.expanduser() for p in values if p.expanduser().is_file()]
-    dirs = MODEL_DIRS + [Path(v).expanduser() for k, v in settings().items()
-                         if k.startswith(("RUSKIN", "FREETOKEN_")) and v.startswith(("/", "~")) and len(v) > 1]
+    whole_disk = {Path("/"), Path.home().resolve(), *Path.home().resolve().parents}  # too much to walk
+    named = [Path(v).expanduser().resolve() for k, v in settings().items() if k.startswith(("RUSKIN", "FREETOKEN_")) and v]
+    dirs = MODEL_DIRS + [p for p in named if p not in whole_disk]
     if model:
         dirs.append(Path(model).parent)
     for top in dirs:

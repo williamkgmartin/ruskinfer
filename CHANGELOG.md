@@ -32,10 +32,10 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 - A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning, instead of stopping the start-up.
 - `/v1/models` and `/v1/stats` report the longest request (prompt + output) the engine accepts, also after a cache rebuild, instead of the configured ceiling.
 - Gated delta rule prefill (Qwen3.5, Qwen4) keeps its intermediates in fp32 and sums the gates in fp64, instead of rounding them to the model's 16-bit dtype. The relative error of the recurrent state goes from 4e-3 to 2e-7 (bf16, 4096 tokens). Outputs change slightly. The kernel takes 2.9x as long and a third more scratch memory; Qwen4-35B-A3B on an 8 GB GPU gets its first token under 1% later.
-- ggml quantized matmuls no longer return inf when the sum of 32 neighbouring activations exceeds 65504 (Q4_0, Q4_1, Q5_0, Q5_1; Q2_K, Q4_K and Q5_K at larger batches). Results for ordinary activations do not change.
+- ggml quantized matmuls no longer return inf when the sum of 32 neighbouring activations exceeds 65504 (Q4_0, Q4_1, Q5_0, Q5_1; Q2_K, Q4_K and Q5_K at larger batches). Results for ordinary activations change by rounding at most.
 - RMS norm, L2 norm, gated RMS norm and the shared-expert gate accept an empty batch.
-- Swish and GELU no longer return 0 for very negative gates (GELU below about -13) where the product with the other half is still a normal number.
-- Sigmoid MoE routers with renormalised weights no longer shrink them when all selected scores are tiny (sum below about 1e-12).
+- Swish and GELU no longer return 0 for very negative gates (GELU below about -13) where the product with the other half is still a normal number, nor NaN where that product overflows.
+- MoE routers with renormalised weights no longer shrink them when all selected scores are tiny (sum below about 1e-12).
 - A short prompt no longer waits for the expert-cache kernel to compile: prefill makes the same caching decisions without it (DeepSeek-V4's own short-prompt path still uses the kernel). With an empty kernel cache, the first prompt (34 tokens) took 2.6 instead of 27.2 s on the same laptop, one run each; other kernels still compile on first use.
 - Sparse attention of Qwen4 failed on Turing GPUs with more shared memory requested than they have.
 - With `--expert-parallel-size` or `--pipeline-parallel-size`, a GPU that runs out of memory stops the server with an error. Recovering alone would leave the GPUs out of step.

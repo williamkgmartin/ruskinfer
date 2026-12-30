@@ -197,7 +197,8 @@ def test_works_without_nvidia_smi_and_systemd_run(repo, monkeypatch, tmp_path):
     assert repo.fingerprint("")
 
 
-def test_a_killed_gate_stops_its_tests(repo, monkeypatch, tmp_path):
+@pytest.mark.parametrize("nohup", [False, True])
+def test_a_killed_gate_stops_its_tests(repo, monkeypatch, tmp_path, nohup):
     (tmp_path / "bin").mkdir()
     smi = tmp_path / "bin/nvidia-smi"
     smi.write_text('#!/bin/sh\ncase "$*" in *query-gpu*) echo GPU;; esac\n')
@@ -208,13 +209,18 @@ def test_a_killed_gate_stops_its_tests(repo, monkeypatch, tmp_path):
     (repo.root / "tests/test_a.py").write_text(
         f"import os, time\n\n\ndef test_slow():\n    open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid()))\n    time.sleep(60)\n")
     env = dict(os.environ, PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}")
-    gate = subprocess.Popen([sys.executable, str(script), "merge", "--max-ram-gb", "0"], env=env, stdout=subprocess.DEVNULL)
+    gate = subprocess.Popen([sys.executable, str(script), "merge", "--max-ram-gb", "0"], env=env, stdout=subprocess.DEVNULL,
+                            preexec_fn=(lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)) if nohup else None)
     pid, deadline = tmp_path / "pid", time.time() + 60
     while not (pid.is_file() and pid.read_text()) and gate.poll() is None and time.time() < deadline:
         time.sleep(0.1)
     child = int(pid.read_text())
-    gate.send_signal(signal.SIGTERM)
-    assert gate.wait(40) == 128 + signal.SIGTERM
+    gate.send_signal(signal.SIGHUP)
+    if nohup:  # closing the terminal must not stop it
+        time.sleep(1)
+        assert gate.poll() is None
+        gate.send_signal(signal.SIGTERM)
+    assert gate.wait(40) == 128 + (signal.SIGTERM if nohup else signal.SIGHUP)
     with pytest.raises(ProcessLookupError):
         os.kill(child, 0)
 
@@ -323,12 +329,21 @@ def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
         assert "ruskin merge gate in /x" in repo.lock_status() and "2 min in, usually takes 6 min" in repo.lock_status()
 
 
+def test_a_relative_model_setting_counts(repo, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "relmodels").mkdir()
+    monkeypatch.setenv("FREETOKEN_X_MODEL", "relmodels")
+    before = repo.models_digest("")
+    (tmp_path / "relmodels/m.gguf").write_bytes(b"1")
+    assert repo.models_digest("") != before
+
+
 def test_an_empty_or_root_setting_does_not_walk_the_disk(repo, monkeypatch):
     walked = []
     monkeypatch.setattr(repo.os, "walk", lambda top: walked.append(str(top)) or iter(()))
     repo.models_digest("")
     usual = list(walked)
-    for value in ("", "/", "1"):
+    for value in ("", "/", "//", "/.", "~", "~/", "1"):
         monkeypatch.setenv("RUSKIN_X", value)
         walked.clear()
         repo.models_digest("")
