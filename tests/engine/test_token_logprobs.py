@@ -138,7 +138,8 @@ def test_a_decode_step_reports_its_own_rows(cpu_events):
     logits, args = _mixed_batch(1)
     batch = SimpleNamespace(reqs=[SimpleNamespace(complete_one=lambda: None)] * 2, size=2, is_prefill=False, mm_gather_plan=None)
     padded = torch.cat([logits, torch.randn(2, VOCAB)])  # a captured graph's logits can have more rows than the batch
-    engine = SimpleNamespace(stream=None, spec=None, sampler=_sampler(), forward_logits=lambda b: padded)
+    engine = SimpleNamespace(stream=None, spec=None, sampler=_sampler(), forward_logits=lambda b: padded, stage_link=None,
+                             agree_tokens=lambda t: t)
     out = Engine.forward_batch(engine, batch, args)
     (token, lp, _), = out.logprobs.entries(1, out.next_tokens_cpu[1:2].tolist())
     assert token == int(logits[1].argmax())
@@ -151,7 +152,7 @@ def test_a_verify_step_reports_its_own_rows(cpu_events):
     ids = torch.cat([torch.zeros(2, 1, dtype=torch.int64), best[:, :2]], dim=1)  # every draft is right
     runner = SimpleNamespace(
         k=2, _host=torch.zeros(3, 4, dtype=torch.int64), feature_sink=lambda b: None,
-        engine=SimpleNamespace(stream=None, sampler=_sampler(), forward_logits=lambda b: logits),
+        engine=SimpleNamespace(stream=None, sampler=_sampler(), forward_logits=lambda b: logits, agree_tokens=lambda t: t),
         proposer=SimpleNamespace(post_verify=lambda *a: None), _proposal=SimpleNamespace(draft_support_probs=None),
     )
     out = SpecRunner.verify_step(runner, SimpleNamespace(size=2, input_ids=ids.flatten()), args)
