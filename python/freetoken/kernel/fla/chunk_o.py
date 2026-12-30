@@ -10,7 +10,7 @@ import triton.language as tl
 
 from freetoken.kernel.fla.index import prepare_chunk_indices
 from freetoken.kernel.fla.op import exp, safe_exp
-from freetoken.kernel.fla.utils import check_shared_mem, is_nvidia_hopper, is_pre_ampere
+from freetoken.kernel.fla.utils import check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
