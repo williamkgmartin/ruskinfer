@@ -229,6 +229,7 @@ class DiskRowTable:
             cache_mb=cache_mb,
             page_cache=page_cache,
         )
+        self._page_cache = page_cache
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
         # allocated up front: pinned alloc inside stream capture is illegal; one replay consumes it at a time
@@ -378,6 +379,12 @@ class DiskRowTable:
         if batch.is_decode or rows > 1:
             reqs = list(batch.reqs)
             histories = [self._ple_context(r.input_ids, r.device_len - rows) for r in reqs]
+            if self._page_cache and rows > 1:
+                # the drafts after it are still being computed: read the pending token's rows meanwhile, which also wakes a
+                # drive that dozed off during the last step
+                for r, history in zip(reqs, histories):
+                    run = torch.tensor([*history, int(r.input_ids[r.device_len - rows])], dtype=torch.int64)
+                    self._store.start_reads(run.data_ptr(), 1)
             if use_graph and self._wait_sync:
                 bs = batch.padded_size
                 self._token_readback[: bs * rows].copy_(batch.input_ids, non_blocking=True)

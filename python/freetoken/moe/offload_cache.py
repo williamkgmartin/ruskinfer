@@ -194,6 +194,8 @@ class OffloadMoeCache:
         self._prefill_step = 0
         self._sparse_prefill_position = 0
         self.prefill_prefetch: PrefillPrefetch | None = None
+        # speculative decoding: [rows of a verify batch] bool, False for the rows whose output is not used
+        self.live_rows: torch.Tensor | None = None
         policy_ids = {"lru": 0}
         assert self.cache_policy in policy_ids
         assert self.decode_target in ("gpu", "cpu", "hybrid"), self.decode_target

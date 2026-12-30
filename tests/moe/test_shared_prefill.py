@@ -125,7 +125,8 @@ def test_only_kernels_that_skip_the_cpus_routes_share_between_formats():
     assert not can_share_prefill(layers, cache)
 
 
-def test_a_prompt_that_fails_waits_for_the_cpu(monkeypatch):
+@pytest.mark.parametrize("where", ["copy_missing", "end_sparse_prefill", "output"])
+def test_a_prompt_that_fails_waits_for_the_cpu(monkeypatch, where):
     """Otherwise the CPU's late end would pass for the end of the next step's work."""
     source = _banks("bf16")
     layers, cache = _layers("bf16", *source, True)
@@ -133,7 +134,14 @@ def test_a_prompt_that_fails_waits_for_the_cpu(monkeypatch):
     x, w, ids = _inputs(1500, 0)
     for step in range(5):
         with monkeypatch.context() as m, pytest.raises(torch.OutOfMemoryError):
-            m.setattr(cache, "copy_missing", lambda: (_ for _ in ()).throw(torch.OutOfMemoryError("injected")))
+            def fail(*a, **kw):
+                raise torch.OutOfMemoryError("injected")
+
+            if where == "output":
+                make = torch.empty_like
+                m.setattr(torch, "empty_like", lambda t, **kw: fail() if t.shape == x.shape else make(t, **kw))
+            else:
+                m.setattr(cache, where, fail)
             # every miss on the CPU: long enough to outlast the start of the next step
             m.setattr(cache, "prefill_cpu_cost", [(1e-3, 0.0)] * L)
             cache.reset()

@@ -370,6 +370,13 @@ class OffloadMoELayer(MoELayer):
         assert cache is not None
         topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
+        dead = None
+        if cache.live_rows is not None and (batch := get_global_ctx().batch).phase == "verify":
+            # rows behind an unlikely draft: weight 0, and the experts of the request's first row, which it needs anyway
+            dead = ~cache.live_rows[: topk_ids.shape[0], None]
+            first = topk_ids.view(-1, batch.rows_per_req, self.top_k)[:, :1].expand(-1, batch.rows_per_req, -1)
+            topk_ids = torch.where(dead, first.reshape(topk_ids.shape), topk_ids)
+            topk_weights = topk_weights.masked_fill(dead, 0.0)
         if cache.is_cpu_layer(self.layer_id):
             if has_el:
                 raise NotImplementedError(
@@ -377,9 +384,11 @@ class OffloadMoELayer(MoELayer):
                 )
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
+            if dead is not None:
+                topk_ids = topk_ids.masked_fill(dead, -1)  # which the CPU skips
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         if cache.decode_target == "hybrid" and not has_el:
-            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids, dead)
         orig_ids = topk_ids.clone() if has_el else None
         if _MOE_MISS_PRUNE_W > 0.0:
             # flashlib.lru_ensure requires non-negative expert ids; map pruned routes (-1, weight=0)
@@ -418,6 +427,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        dead: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Hybrid decode: GPU computes cache hits + <=K freshly-fetched experts, the CPU
         computes the overflow misses, overlapped, then the partials merge.
@@ -437,6 +447,8 @@ class OffloadMoELayer(MoELayer):
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
         gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+        if dead is not None:
+            cpu_ids = cpu_ids.masked_fill(dead, -1)
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
@@ -518,6 +530,7 @@ class OffloadMoELayer(MoELayer):
                     is_prefill=True,
                     partial=pending is not None,
                 )
+                cache.end_sparse_prefill(self.layer_id)
             except BaseException:
                 if pending is not None:
                     executor.decode_sync(pending)  # or its late end would release the next step's wait
@@ -525,7 +538,6 @@ class OffloadMoELayer(MoELayer):
             finally:
                 if has_el:
                     self._cur_expert_ids = None
-            cache.end_sparse_prefill(self.layer_id)
             return out if pending is None else executor.decode_sync(pending, add_to=out)
         step = cache.prefill_step(self.layer_id)
         if cache.prefill_overlap:

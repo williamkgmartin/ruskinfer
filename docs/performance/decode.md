@@ -270,6 +270,19 @@ included, and yields 3.9 tokens.
   dominate (35B-A3B at a 20% cache: 2.3 misses per layer-step without MTP,
   10.5 at `k = 4`).
 
+**Unlikely drafts are not verified.** With `offload`, `hybrid` and `cpu`, the step looks
+only at the drafts that are all right with a probability of at least 0.3, by the draft
+model's own estimate. The rows behind them load and compute no experts. The output
+distribution stays the target's; a right draft that was not verified costs the step a
+token. `FREETOKEN_SPEC_MIN_CONFIDENCE` sets the limit, and 0 verifies every draft. The
+acceptance rate the server reports still counts all `k`.
+
+**A smaller draft head.** Each draft reads the draft's whole LM head.
+`--speculative-token-map` keeps the rows of likely tokens only. A map of the 49,152 tokens
+most frequent in text like yours (`scripts/make_token_map.py MODEL --strategy topk --text
+FILE... --size 49152`) reads less than half of what the default 106,496 lowest ids do. Do not
+build it from the text you benchmark with.
+
 ![MTP speedup, dense vs MoE](../assets/performance/decode/mtp.png)
 
 Tokens per step is the regular token plus the accepted drafts, at most `k + 1`

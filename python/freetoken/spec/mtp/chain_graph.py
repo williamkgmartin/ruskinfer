@@ -100,6 +100,7 @@ class ChainGraphs:
         # rows: table row, entry position, mrope delta
         self.inputs = torch.zeros(3, max_bs, dtype=torch.int64, device=device)
         self.drafts = torch.zeros(max_bs, proposer.k, dtype=torch.int64, device=device)
+        self.confidence = torch.zeros(max_bs, proposer.k, dtype=torch.float32, device=device)
         self.positions = torch.zeros(steps, max_bs, dtype=torch.int32, device=device)
         self.mrope = torch.zeros(steps, 3, max_bs, dtype=torch.int32, device=device) if proposer.mrope else None
         self.out_loc = torch.zeros(steps, max_bs, dtype=torch.int32, device=device)
@@ -143,13 +144,14 @@ class ChainGraphs:
         self.backend_steps.stage(bs, rows, entry)
         token, hidden = p.relay.d1[rows], p.relay.hidden[rows]
         self.drafts[:bs, 0] = token
+        self.confidence[:bs, 0] = p.relay.p1[rows]
         for step, batch in enumerate(batches):
             hidden = p._forward(batch, p.chain_backend, p.draft.embed_tokens.forward(token), hidden)
-            token = p._draft_token(hidden)
+            token, self.confidence[:bs, step + 1] = p._draft_token(hidden)
             self.drafts[:bs, step + 1] = token
 
-    def replay(self, reqs: List[Req], cs: List[int]) -> torch.Tensor | None:
-        """The drafts [bs, k], or None when no captured batch size fits."""
+    def replay(self, reqs: List[Req], cs: List[int]) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The drafts and their probabilities, [bs, k] each, or None when no captured batch size fits."""
         bs = len(reqs)
         padded = next((b for b in sorted(self.graphs) if b >= bs), None)
         if padded is None:
@@ -163,7 +165,7 @@ class ChainGraphs:
         )
         self.inputs[:, :padded].copy_(host, non_blocking=True)
         self.graphs[padded].replay()
-        return self.drafts[:bs].clone()
+        return self.drafts[:bs].clone(), self.confidence[:bs].clone()
 
 
 class SharedDraftGraphs:

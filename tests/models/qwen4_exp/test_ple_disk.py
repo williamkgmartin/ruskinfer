@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -97,6 +98,65 @@ def test_page_cache_reads_and_shared_heads(tmp_path):
     assert torch.equal(sum(parts).view(-1), want)
     with pytest.raises(RuntimeError, match="PLE share"):
         cached.share(3, 3)
+
+
+def test_start_reads_brings_a_tokens_rows_into_the_page_cache(tmp_path):
+    want_store, _, args = _make_store(tmp_path)
+    store, *_ = _make_store(tmp_path, write=False, page_cache=True)
+    fd = os.open(tmp_path / "ple-table.bin", os.O_RDONLY)
+    os.fsync(fd)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)  # no read-ahead of this descriptor's own
+    emb = _embedding()
+    rows = emb.row_ids(_meta([[7]], [[3, 5]], decode=True)).flatten().tolist()
+    width = args.ngram_head_dim
+
+    def cached():
+        n = 0
+        for row in rows:
+            try:
+                n += os.preadv(fd, [bytearray(width)], row * width, os.RWF_NOWAIT) == width
+            except BlockingIOError:
+                pass
+        return n
+
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        if cached():
+            pytest.skip("this file system keeps the file in memory")
+        run = torch.tensor([3, 5, 7], dtype=torch.int64)
+        store.start_reads(run.data_ptr(), 1)
+        end = time.monotonic() + 10
+        while cached() < len(rows) and time.monotonic() < end:
+            time.sleep(0.01)
+        assert cached() == len(rows)
+    finally:
+        os.close(fd)
+    assert torch.equal(_fill(store, args, (3, 5), [7]), _fill(want_store, args, (3, 5), [7]))
+
+
+@requires_cuda
+def test_a_verify_starts_reading_its_pending_token_before_the_drafts_are_known(tmp_path):
+    disk, _, args = _make_table(tmp_path)
+    started = []
+
+    class Store:
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+        def start_reads(self, addr, n):
+            started.append(ctypes.cast(addr, ctypes.POINTER(ctypes.c_int64))[: n + 2])
+
+    store, disk._store = disk._store, Store()
+    req = SimpleNamespace(input_ids=torch.tensor([3, 4, 7], dtype=torch.int32), device_len=6, cached_len=2)
+    batch = SimpleNamespace(
+        is_decode=False, rows_per_req=4, input_ids=torch.tensor([7, 8, 9, 10], dtype=torch.int32, device="cuda"), reqs=[req], size=1, padded_size=1)
+    disk.host_fill_batch(batch, use_graph=False)
+    assert started == []  # --ple-backend disk reads around the page cache
+    disk._page_cache = True
+    disk.host_fill_batch(batch, use_graph=False)
+    assert started == [[3, 4, 7]]
+    disk.host_fill_batch(_decode_batch([3, 4], 7), use_graph=False)
+    assert len(started) == 1  # a plain decode waits for no drafts
 
 
 def _write_checkpoint(tmp_path, table, n_shards):
