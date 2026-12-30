@@ -4,7 +4,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-30
+## [0.2.1] - 2026-12-30
 
 ### Added
 - `--kv-storage host` keeps the K/V of compressed sparse attention (Qwen4) in pinned host RAM. Each step copies the token groups it attends to into a small GPU cache, so a long context no longer displaces experts from GPU memory. The attention output is bit-identical to K/V on the GPU.
