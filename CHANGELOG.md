@@ -12,6 +12,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 - `ruskin-serve` serves Qwen4 with a 131,072-token context by default where the GPU has room for its KV cache, or host RAM does (`--kv-storage host`, about 2.5 GiB); otherwise the default above applies. On an RTX 4060 Laptop (8 GB) short prompts decode at 62 to 72 tok/s, and at 53 tok/s after a 100,000-token prompt.
 - New engine flag `--kv-reserve-min-tokens`, which makes `--kv-reserve-tokens` such a target.
 - Source checkouts compile kernels from a copy of `csrc` in `~/.cache/freetoken/kernel-src`, named after its contents, so several git worktrees share one build instead of each compiling ggml for about 3.5 minutes. An edited source still gets a new build. `FREETOKEN_DISABLE_SHARED_KERNEL_SRC=1` compiles in place, which keeps rebuilds incremental while you work on a kernel. Installed packages are unaffected.
+- Prompts of up to 384 tokens (was 64) load only the experts they route to with `hybrid` and `offload`, instead of streaming every expert over PCIe. With `hybrid` on an RTX 4060 Laptop and Qwen4-35B-A3B IQ4_XS, time to first token went from 1.19 to 0.68 s at 77 tokens and from 1.25 to 1.10 s at 366; decode speed is unchanged. `FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` still sets the limit, and `ruskin-serve` no longer overrides the default.
 
 ### Fixed
 - Reading a GGUF file no longer creates an object per vocabulary entry and merge. For Qwen4 that saves about 790 MB of RAM and several seconds of start-up in each server process.
@@ -23,6 +24,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 - RMS norm, L2 norm, gated RMS norm and the shared-expert gate accept an empty batch.
 - Swish and GELU no longer return 0 for very negative gates (GELU below about -13) where the product with the other half is still a normal number.
 - Sigmoid MoE routers with renormalised weights no longer shrink them when all selected scores are tiny (sum below about 1e-12).
+- A short prompt no longer waits for the expert-cache kernel to compile: prefill makes the same caching decisions without it (DeepSeek-V4's own short-prompt path still uses the kernel). With an empty kernel cache, the first prompt (34 tokens) took 2.6 instead of 27.2 s on the same laptop, one run each; other kernels still compile on first use.
 
 ## [0.2.0] - 2026-12-23
 
