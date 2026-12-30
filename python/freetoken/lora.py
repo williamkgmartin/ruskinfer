@@ -212,8 +212,11 @@ def _plan(model_config, op_names: dict[str, object]):
     cfg = model_config
     g = cfg.linear_attention_group() if hasattr(cfg, "linear_attention_group") and cfg.linear_attention_group is not None else None
     is_inkling2 = getattr(cfg, "inkling2_args", None) is not None
+    stage = getattr(cfg, "stage", None)
+    first = 0 if stage is None else stage.first_layer
 
-    for i in range(cfg.num_layers):
+    for local in range(cfg.num_layers):
+        i = local + first  # a pipeline stage's config counts its layers from 0; module prefixes and GGUF names do not
         pre = f"model.layers.{i}"
 
         def op(*names):
@@ -245,7 +248,7 @@ def _plan(model_config, op_names: dict[str, object]):
                 plan[f"blk.{i}.attn_output"] = (o_proj, 0, cfg.hidden_size, None)
             continue
 
-        if g is not None and cfg.is_linear_layer(i):
+        if g is not None and cfg.is_linear_layer(local):
             nk, dk, dv = g.num_key_heads, g.key_head_dim, g.value_head_dim
             nv = g.num_value_heads
             conv_dim = 2 * nk * dk + nv * dv
@@ -376,8 +379,11 @@ def _attach_expert_adapters(
     ref_ranks: list[int],
     device: torch.device,
     dtype: torch.dtype,
+    expert_range: tuple[int, int] | None = None,
 ) -> tuple[int, int]:
-    """Stream ``_ExpertLora`` layer-by-layer directly into ``dtype`` on ``device``. Returns ``(n_layers, nbytes)``."""
+    """Stream ``_ExpertLora`` layer-by-layer directly into ``dtype`` on ``device``. Returns ``(n_layers, nbytes)``.
+
+    ``expert_range``: load only these experts' adapters; the others' routes belong to other GPUs."""
     from freetoken.layers.base import iter_ops
     from freetoken.layers.moe import MoELayer
 
@@ -462,6 +468,8 @@ def _attach_expert_adapters(
             per_ad_gu.append(gu_map)
             per_ad_d.append(d_map)
 
+        if expert_range is not None:
+            active_experts = {e for e in active_experts if expert_range[0] <= e < expert_range[1]}
         if not active_experts:
             continue
         sorted_e = sorted(active_experts)
@@ -554,6 +562,7 @@ def load_adapters(
     device: torch.device,
     max_rows: int,
     dtype: torch.dtype = torch.bfloat16,
+    expert_range: tuple[int, int] | None = None,
 ) -> LoraState:
     """Stream GGUF LoRA adapters one module/layer at a time directly into ``dtype`` on ``device``, and initialize ``STATE``."""
     global STATE
@@ -563,6 +572,7 @@ def load_adapters(
 
     op_names = {op.prefix: op for op in iter_ops(model) if isinstance(op, _LinearTPImpl)}
     plan = _plan(model_config, op_names)
+    stage = getattr(model_config, "stage", None)
     adapters_dense_infos: list[tuple[dict[str, dict[str, object]], object]] = []
     adapters_exp_infos: list[dict[tuple[int, str], dict[str, object]]] = []
     rank = 0
@@ -582,9 +592,14 @@ def load_adapters(
             if m is None:
                 continue
             base, kind = m.group(1), m.group(2)
+            if stage is not None and (bm := re.match(r"blk\.(\d+)\.", base)) is not None:
+                layer = int(bm.group(1))
+                if layer < stage.total_layers and not stage.first_layer <= layer < stage.end_layer:
+                    continue  # another pipeline stage's layer
             em = _EXP_RE.match(base)
             if em is not None:
-                exp_pairs.setdefault((int(em.group(1)), em.group(2)), {})[kind] = info
+                layer = int(em.group(1)) - (0 if stage is None else stage.first_layer)  # MoELayer.layer_id counts from 0 per stage
+                exp_pairs.setdefault((layer, em.group(2)), {})[kind] = info
                 continue
             if kind == "map":
                 continue
@@ -653,13 +668,15 @@ def load_adapters(
         op._lora = segs
 
     # Pass 3: stream routed-expert adapters one layer at a time directly into target dtype on device
-    exp_layers, exp_bytes = _attach_expert_adapters(model, adapters_exp_infos, ref_ranks, device, dtype)
+    exp_layers, exp_bytes = _attach_expert_adapters(model, adapters_exp_infos, ref_ranks, device, dtype, expert_range)
     nbytes += exp_bytes
 
     for p in paths:
         _drop_gguf_mmap_cache(p)
 
-    STATE = LoraState(n, max(rank, exp_rank), base_scales, max_rows, device, has_expert_lora=exp_layers > 0)
+    # every GPU that shares the experts must plan alike, even one whose own experts have no adapter
+    has_expert_lora = exp_layers > 0 or (expert_range is not None and any(adapters_exp_infos))
+    STATE = LoraState(n, max(rank, exp_rank), base_scales, max_rows, device, has_expert_lora=has_expert_lora)
     logger.info_rank0(
         f"LoRA: {n} adapter(s), rank {rank or exp_rank}, scales {['%.3g' % s for s in base_scales]}, "
         f"{len(bases)} dense tensors on {len(by_op)} linears + {exp_layers} MoE expert layers, "

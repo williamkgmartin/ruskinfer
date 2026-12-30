@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """SpecRunner: the target side of speculative decoding and the order of one step; the Proposer it holds is the draft side."""
 
 from __future__ import annotations
@@ -104,7 +105,8 @@ class SpecRunner:
         """Draft k tokens per request into token_pool after its pending token at cached_len."""
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
-        self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        self._proposal = proposal._replace(draft_token_ids=self.engine.agree_tokens(proposal.draft_token_ids))
         cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
         token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
 
@@ -122,13 +124,16 @@ class SpecRunner:
             )
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+        verdict = engine.agree_tokens(torch.cat([out, emitted.unsqueeze(1)], dim=1))
+        out, emitted = verdict[:, :width], verdict[:, width]
         host = self._host[:bs]
-        host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
+        host.copy_(verdict, non_blocking=True)
+        logprobs = engine.sampler.token_logprobs(logits, sample_args, out.flatten(), width)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
-        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
+        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width], logprobs)
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)

@@ -180,6 +180,7 @@ def test_pool_family_and_kv_cost():
         model_config = cfg
         dtype = torch.bfloat16
         page_size = 128
+        shard_size = 1
 
         class tp_info:
             size = 1

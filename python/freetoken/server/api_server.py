@@ -188,6 +188,8 @@ class FrontendManager:
     # "num_mamba_slots"}, from the same ack. Seeds geometry before the first generation reply
     # (the running snapshot channel) has anything. None until meta arrives.
     cache_pools: Dict[str, int] | None = None
+    # Longest prompt + output the engine accepts, from the ready ack and then each rebuild reply. 0 until known.
+    engine_max_seq_len: int = 0
     # one {index, name, uuid, total_bytes} per TP rank, from the same ack; /v1/stats gpus
     gpus: List[Dict[str, Any]] = field(default_factory=list)
     # Backend worker Process handles (TP schedulers + tokenizer/detokenizer), captured from the
@@ -245,6 +247,23 @@ class FrontendManager:
 
         threading.Thread(target=_warm, daemon=True, name="frontend-tokenizer-warm").start()
 
+    def settle_gguf_metadata(self) -> None:
+        """Off-thread: build the frontend tokenizer while the GGUF header is still parsed, then free the header. The
+        first streaming chat needs that tokenizer, and parsing the header again takes several seconds."""
+        from freetoken.models.gguf.reader import gguf_config_source, release_gguf_metadata
+
+        if gguf_config_source(self.config.model_path) is None:
+            return
+
+        def _settle() -> None:
+            try:
+                self.frontend_tokenizer()
+            except Exception:  # noqa: BLE001 -- warmup only; real faults surface on use
+                pass
+            release_gguf_metadata()
+
+        threading.Thread(target=_settle, daemon=True, name="frontend-tokenizer-settle").start()
+
     def new_user(self) -> int:
         if self.maintenance_state != "serving":
             raise AdmissionClosedError(
@@ -301,6 +320,8 @@ class FrontendManager:
             "num_swa_pages": msg.num_swa_pages,
             "error": msg.error,
         }
+        if msg.max_seq_len > 0:
+            self.engine_max_seq_len = msg.max_seq_len
         fut = self.rebuild_futures.pop(msg.request_id, None)
         if fut is not None and not fut.done():
             fut.set_result(self.last_rebuild)
@@ -760,6 +781,7 @@ def _cache_limits(geo: dict, unit_bytes: dict, pool_budget: int, floors: dict) -
               single-request floor / pinned window). Pools sized near their max on a model that
               carries those may still be rejected; the desktop's whole-config budget line is
               what catches that.
+              With --kv-storage host the KV max ignores host RAM, which the rebuild checks.
 
               MoE is additionally capped at the model's own routed-expert count: past that the
               budget could buy slots the model has nothing to put in.
@@ -1041,6 +1063,22 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
         _reap_backend_workers(_GLOBAL_STATE.backend_processes)
 
 
+def _apply_ready_meta(state: FrontendManager, meta: dict) -> None:
+    # Per-unit cache VRAM costs + the free-VRAM seed + per-pool floors + the actual pool
+    # sizes allocated at load, delivered once on the ack path; surfaced by cache_geometry
+    # (unit_bytes + the limits block + the pre-first-chat pool seed). Unpack the extras
+    # aside so unit_bytes keeps its original three-key shape; unknown keys, if any, are inert.
+    meta = dict(meta or {})
+    state.free_vram_bytes = int(meta.pop("free_vram_bytes", 0) or 0)
+    state.cache_floors = meta.pop("floors", None)
+    state.cache_pools = meta.pop("pools", None)
+    state.engine_max_seq_len = int(meta.pop("max_seq_len", 0) or 0)
+    state.swa_full_tokens_ratio = float(meta.pop("swa_full_tokens_ratio", 0.0) or 0.0)
+    state.cache_budget_bytes = int(meta.pop("cache_budget_bytes", 0) or 0)
+    state.gpus = list(meta.pop("gpus", None) or [])
+    state.unit_bytes = meta
+
+
 def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_shell: bool) -> None:
     """
     Run the frontend API server (FastAPI + uvicorn) and wire it to the tokenizer process via ZMQ.
@@ -1128,18 +1166,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
             _exit_after_backend_death(BACKEND_DEATH_EXIT_GRACE_S)
 
     def _on_meta(meta: dict) -> None:
-        # Per-unit cache VRAM costs + the free-VRAM seed + per-pool floors + the actual pool
-        # sizes allocated at load, delivered once on the ack path; surfaced by cache_geometry
-        # (unit_bytes + the limits block + the pre-first-chat pool seed). Unpack the extras
-        # aside so unit_bytes keeps its original three-key shape; unknown keys, if any, are inert.
-        meta = dict(meta or {})
-        _GLOBAL_STATE.free_vram_bytes = int(meta.pop("free_vram_bytes", 0) or 0)
-        _GLOBAL_STATE.cache_floors = meta.pop("floors", None)
-        _GLOBAL_STATE.cache_pools = meta.pop("pools", None)
-        _GLOBAL_STATE.swa_full_tokens_ratio = float(meta.pop("swa_full_tokens_ratio", 0.0) or 0.0)
-        _GLOBAL_STATE.cache_budget_bytes = int(meta.pop("cache_budget_bytes", 0) or 0)
-        _GLOBAL_STATE.gpus = list(meta.pop("gpus", None) or [])
-        _GLOBAL_STATE.unit_bytes = meta
+        _apply_ready_meta(_GLOBAL_STATE, meta)
 
     # Early-bind: supervise the backend on a daemon thread so uvicorn can bind
     # immediately and /health can report loading progress. Shell mode wants exactly the same
@@ -1163,6 +1190,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         _serve_and_run_shell(host, port, config.api_key)
         return
     # uvicorn stays on the main thread (signal handling unchanged); ^C reaches the worker group.
+    _GLOBAL_STATE.settle_gguf_metadata()
     uvicorn.run(app, host=host, port=port)
     if _BACKEND_DIED.is_set():
         raise SystemExit(BACKEND_DEATH_EXIT_CODE)

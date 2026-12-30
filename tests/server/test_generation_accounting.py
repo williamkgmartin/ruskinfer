@@ -119,6 +119,9 @@ def test_stats_reports_backend_page_size(pools, expected):
     state = SimpleNamespace(stats=tracker, config=config, cache_pools=pools)
     doc = build_stats(state, 0, 0)
     assert doc["kv"] == {"used_pages": 0, "total_pages": 130, "page_size": expected}
+    assert doc["model"]["ctx"] == 262144  # the ceiling until the engine reports what it accepts
+    state.engine_max_seq_len = 8191
+    assert build_stats(state, 0, 0)["model"]["ctx"] == 8191
 
 
 def test_non_stream_records_the_request_with_real_token_totals():

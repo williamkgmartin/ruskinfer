@@ -4,15 +4,44 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `--kv-storage host` keeps the K/V of compressed sparse attention (Qwen4) in pinned host RAM. Each step copies the token groups it attends to into a small GPU cache, so a long context no longer displaces experts from GPU memory. The attention output is bit-identical to K/V on the GPU.
+- `logprobs` on `/v1/completions` (0 to 20 alternatives) and `logprobs` / `top_logprobs` on `/v1/chat/completions`, streamed or not, also with speculative decoding. The values come from the model's raw logits, before temperature, penalties, top-k and top-p. Chat requests used to ignore the fields silently.
+- Experimental multi-GPU serving for Qwen3.5 and Qwen4 GGUFs, text only, with LoRA adapters. Tested on two Tesla T4s with Qwen4-35B, and with several processes sharing one GPU.
+  - `--expert-parallel-size N` splits every layer's experts over N GPUs, which compute their shares at the same time. Works with speculative decoding.
+  - `--pipeline-parallel-size N` splits the layers over N GPUs, and `--pipeline-split` sets the layers per GPU. The GPUs take turns within a step. No speculative decoding yet.
+  - A share of the experts that fits stays in VRAM (`--moe-strategy fused` with `--expert-parallel-size`), and the GPUs split the output head too.
+  - GPUs of different sizes: `ruskin-serve` gives each experts or layers in proportion to what it can hold when that keeps every expert in VRAM. `--expert-split` sets the expert shares by hand.
+- `--ple-backend cached`: the n-gram table of Qwen4 is read through the page cache and loaded into it in the background, so the kernel can take the memory back. `ruskin-serve` picks it when at least half the table fits in the RAM that the experts leave.
+- `scripts/bench_multi_gpu.py` compares one GPU, split experts and split layers; `--vram-gb` holds the GPUs to a smaller card's memory, all alike or each to its own (`8,16`). `FREETOKEN_STEP_TRACE` records a kernel-level trace of decode or prefill steps.
+
 ### Changed
+- `ruskin-serve` defaults to a 65,536-token context, a length coding agents can work in (was 16,640 on GPUs with up to 12 GB of available VRAM and 32,768 up to 24 GB). Where the model's own limit cannot be read the old defaults stay. The default is lowered towards 16,640 where its KV cache would take more than half of the memory it shares with the expert cache, and it stays within the model's own context length. `--max-seq-len` is not subject to that limit. On prompts of 500 and 4,000 tokens, Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 8% slower at 65,536 than with the old 8,192-token reserve (about 3% at 32,768); other models were not measured.
+- `ruskin-serve` serves Qwen4 with a 131,072-token context by default where the GPU has room for its KV cache, or host RAM does (`--kv-storage host`, about 2.5 GiB); otherwise the default above applies. On an RTX 4060 Laptop (8 GB) short prompts decode at 62 to 72 tok/s, and at 53 tok/s after a 100,000-token prompt.
+- New engine flag `--kv-reserve-min-tokens`, which makes `--kv-reserve-tokens` such a target.
 - Source checkouts compile kernels from a copy of `csrc` in `~/.cache/freetoken/kernel-src`, named after its contents, so several git worktrees share one build instead of each compiling ggml for about 3.5 minutes. An edited source still gets a new build. `FREETOKEN_DISABLE_SHARED_KERNEL_SRC=1` compiles in place, which keeps rebuilds incremental while you work on a kernel. Installed packages are unaffected.
+- Prompts of up to 384 tokens (was 64) load only the experts they route to with `hybrid` and `offload`, instead of streaming every expert over PCIe. With `hybrid` on an RTX 4060 Laptop and Qwen4-35B-A3B IQ4_XS, time to first token went from 1.19 to 0.68 s at 77 tokens and from 1.25 to 1.10 s at 366; decode speed is unchanged. `FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` still sets the limit, and `ruskin-serve` no longer overrides the default.
+- Turing GPUs (RTX 20 series, T4): faster prefill of Qwen3.5 and Qwen4. The linear-attention state kernel uses 8 warps there, and sparse attention over short contexts runs as dense fp32 products with a mask. A T4 reads a 1,659-token prompt at about 980 tok/s with Qwen4-35B-A3B IQ4_XS. Newer GPUs run the same code as before.
+- `ruskin-serve` fetches missing experts instead of computing them on the CPU (`--moe-strategy offload`) when several GPUs cache a fifth of them or more, and when there are fewer than 6 CPU threads per GPU.
+- Each server process releases the parsed GGUF header after start-up, about 0.8 GiB of RAM per process for Qwen4-35B.
 
 ### Fixed
+- Reading a GGUF file no longer creates an object per vocabulary entry and merge. For Qwen4 that saves about 790 MB of RAM and several seconds of start-up in each server process.
+- `ruskin-serve` now reserves KV cache for the whole context it announces. It announced 16,640 tokens or more but kept room for 8,192, so longer prompts were refused with `prompt is too long`. The reserve takes expert-cache slots; `--kv-reserve-tokens 8192` gives the old split.
+- The VRAM kept free for prefill counts Qwen4's four residual streams and fp16's extra buffers. Turing GPUs with 10 to 12 GB of VRAM free ran out on prompts of several thousand tokens, failed that request and continued with a smaller cache.
+- A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning, instead of stopping the start-up.
+- `/v1/models` and `/v1/stats` report the longest request (prompt + output) the engine accepts, also after a cache rebuild, instead of the configured ceiling.
 - Gated delta rule prefill (Qwen3.5, Qwen4) keeps its intermediates in fp32 and sums the gates in fp64, instead of rounding them to the model's 16-bit dtype. The relative error of the recurrent state goes from 4e-3 to 2e-7 (bf16, 4096 tokens). Outputs change slightly. The kernel takes 2.9x as long and a third more scratch memory; Qwen4-35B-A3B on an 8 GB GPU gets its first token under 1% later.
-- ggml quantized matmuls no longer return inf when the sum of 32 neighbouring activations exceeds 65504 (Q4_0, Q4_1, Q5_0, Q5_1; Q2_K, Q4_K and Q5_K at larger batches). Results for ordinary activations do not change.
+- ggml quantized matmuls no longer return inf when the sum of 32 neighbouring activations exceeds 65504 (Q4_0, Q4_1, Q5_0, Q5_1; Q2_K, Q4_K and Q5_K at larger batches). Results for ordinary activations change by rounding at most.
 - RMS norm, L2 norm, gated RMS norm and the shared-expert gate accept an empty batch.
-- Swish and GELU no longer return 0 for very negative gates (GELU below about -13) where the product with the other half is still a normal number.
-- Sigmoid MoE routers with renormalised weights no longer shrink them when all selected scores are tiny (sum below about 1e-12).
+- Swish and GELU no longer return 0 for very negative gates (GELU below about -13) where the product with the other half is still a normal number, nor NaN where that product overflows.
+- MoE routers with renormalised weights no longer shrink them when all selected scores are tiny (sum below about 1e-12).
+- A short prompt no longer waits for the expert-cache kernel to compile: prefill makes the same caching decisions without it (DeepSeek-V4's own short-prompt path still uses the kernel). With an empty kernel cache, the first prompt (34 tokens) took 2.6 instead of 27.2 s on the same laptop, one run each; other kernels still compile on first use.
+- Sparse attention of Qwen4 failed on Turing GPUs with more shared memory requested than they have.
+- With `--expert-parallel-size` or `--pipeline-parallel-size`, a GPU that runs out of memory stops the server with an error. Recovering alone would leave the GPUs out of step.
+- The general attention kernels asked for up to 128 KB of shared memory on Turing GPUs, which have 64 KB: prefill failed at head sizes of 128 and more (e.g. Gemma), and so did speculative decoding with a quantized KV cache at 384 and more.
+- `--ple-backend disk` and `cached` hung on Turing GPUs when a captured graph held more than about 6000 kernels. Qwen4-35B, with about 2800, was not affected.
+- In a container, `ruskin-serve` counted reclaimable page cache as used memory and planned for too little RAM.
 
 ## [0.2.0] - 2026-12-23
 

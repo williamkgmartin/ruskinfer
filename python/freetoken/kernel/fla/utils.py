@@ -280,6 +280,8 @@ use_cuda_graph = is_nvidia and os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
 
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 is_tf32_supported = is_nvidia and torch.cuda.get_device_capability()[0] >= 8
+# Triton has no tensor-core products for Turing: tl.dot is scalar code there, and tiles tuned for the later cards spill registers
+is_pre_ampere = is_nvidia and torch.cuda.get_device_capability()[0] < 8
 is_gather_supported = hasattr(triton.language, "gather")
 
 # Shared chunk length of the fla chunked kernels (KDA vendor reads it from here).

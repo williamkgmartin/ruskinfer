@@ -14,6 +14,7 @@ from .base import BaseOP
 from .quantization import ExpertView, LayerKind, QuantConfig, quant_method_for
 
 if TYPE_CHECKING:
+    from freetoken.distributed.peer import PeerSum
     from freetoken.models.config import ModelConfig
 
 # Router decision (topk_weights[float32], topk_ids[int32]) for models whose router
@@ -29,7 +30,7 @@ _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 # Sparse short-prompt prefill: for prompts with at most this many tokens, load only the
 # missing active experts into the LRU slot cache instead of streaming all num_experts over
 # PCIe and invalidating the 2*num_experts prefill staging slots. Set to 0 to disable.
-_SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "64"))
+_SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "384"))
 # unpinned (locked / mapped) layers' prefill copies only the routed experts; 0 copies whole layers (A/B switch)
 _UNPINNED_SPARSE_PREFILL = os.getenv("FREETOKEN_UNPINNED_SPARSE_PREFILL", "1") != "0"
 
@@ -99,6 +100,10 @@ class MoELayer(BaseOP):
         self.strategy = strategy
         self.decode_target = decode_target
         self.prefix = prefix
+        # --expert-parallel-size: the ids this GPU computes, and the sum over the GPUs' partial outputs
+        self.expert_range: tuple[int, int] | None = None
+        self.peer_sum: PeerSum | None = None
+        self.out_dtype: torch.dtype | None = None
         self.quant_method = quant_method_for(quant_config, self, prefix)
         if allocate_experts:
             self.quant_method.create_weights(self)
@@ -106,7 +111,17 @@ class MoELayer(BaseOP):
     def finalize(self) -> None:
         self.quant_method.finalize(self)
 
+    def _own_routes(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The routing with every expert another GPU owns made inactive: id -1, weight 0."""
+        if self.expert_range is None:
+            return topk_weights, topk_ids
+        lo, hi = self.expert_range
+        own = (topk_ids >= lo) & (topk_ids < hi)
+        return torch.where(own, topk_weights, 0), torch.where(own, topk_ids, -1)
+
     def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.peer_sum is not None:
+            return self.peer_sum.sum(hidden_states.float()).to(self.out_dtype)
         if self.tp_size > 1:
             return self._comm.all_reduce(hidden_states)
         return hidden_states
@@ -117,9 +132,12 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
+        topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         if has_el:
             self._cur_expert_ids = topk_ids
+        if self.expert_range is not None:
+            topk_ids = (topk_ids - self.expert_range[0]).clamp_min(-1)  # the banks hold the owned rows only
         try:
             return self.quant_method.apply(
                 hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self),
@@ -328,6 +346,7 @@ class OffloadMoELayer(MoELayer):
         ids), so no ``ensure_experts``/``copy_missing`` here."""
         cache = self.offload_cache
         assert cache is not None
+        topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         if cache.is_cpu_layer(self.layer_id):
             if has_el:
@@ -345,7 +364,7 @@ class OffloadMoELayer(MoELayer):
             # onto an already-active route from the same row so no extra misses/copies are triggered.
             fallback = topk_ids[:, :1].clamp_min(0)
             topk_ids.copy_(torch.where(topk_ids >= 0, topk_ids, fallback))
-        cache.ensure_experts(self.layer_id, topk_ids)
+        self._ensure_routed(cache, topk_weights, topk_ids)
         cache.copy_missing()
         if has_el:
             self._cur_expert_ids = orig_ids
@@ -363,6 +382,13 @@ class OffloadMoELayer(MoELayer):
         finally:
             if has_el:
                 self._cur_expert_ids = None
+
+    def _ensure_routed(self, cache: OffloadMoeCache, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> None:
+        """Every active route's expert into the slot cache, its id rewritten to the slot."""
+        if self.expert_range is None:
+            cache.ensure_experts(self.layer_id, topk_ids)
+        else:
+            cache.ensure_active_experts(self.layer_id, topk_ids, topk_weights)
 
     def _decode_hybrid(
         self,
@@ -424,6 +450,7 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         if (
             _SPARSE_PREFILL_MAX_TOKENS > 0
@@ -433,14 +460,17 @@ class OffloadMoELayer(MoELayer):
             and cache.decode_target in ("gpu", "hybrid")
             and not cache._unpinned_layers
             and min(cache.pool_sizes) >= self.num_experts
-            and topk_ids.numel() <= cache.evict_slots.numel()
+            and (self.expert_range is None or topk_ids.numel() <= cache.evict_slots.numel())  # the kernel's limit
         ):
             orig_ids = topk_ids.clone() if has_el else None
-            cache.ensure_experts(self.layer_id, topk_ids)
+            if self.expert_range is None:
+                cache.ensure_experts_prefill(self.layer_id, topk_ids)
+            else:
+                cache.ensure_active_experts(self.layer_id, topk_ids, topk_weights)
             cache.copy_missing()
             if has_el:
                 self._cur_expert_ids = orig_ids
-            # ensure_experts rewrote topk_ids to slot ids of this layer's pool, so the
+            # ensure_experts_prefill rewrote topk_ids to slot ids of this layer's pool, so the
             # prefill kernels' id range is the pool's slot count, not num_experts
             views = cache.pool_bank_views(self.layer_id)
             try:

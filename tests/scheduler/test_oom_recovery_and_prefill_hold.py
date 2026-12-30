@@ -87,6 +87,23 @@ def test_prefill_activation_reserve_scales_with_prefill_and_graphs():
     assert prefill_activation_reserve_bytes(cfg_24gb, int(23.5 * (1 << 30)), 0.92) == 0
 
 
+@pytest.mark.parametrize("dtype,tokens,peak_mib", [
+    (torch.bfloat16, 2048, 346), (torch.bfloat16, 4096, 692), (torch.float16, 2048, 427), (torch.float16, 4096, 855),
+])
+@pytest.mark.parametrize("free_gib,ratio", [(7.6, 0.90), (10.28, 0.92), (11.8, 0.92)])
+def test_headroom_covers_the_measured_prefill_peak(dtype, tokens, peak_mib, free_gib, ratio):
+    """Peaks of 12-13K-token prompts on Qwen4-35B-A3B with MTP. A 4096-token chunk in fp16 ran out of VRAM on a T4 limited to
+    10.5 and 12 GB: after three CUDA graphs (140 MiB) and 50 MiB of untracked buffers, 780 MiB were left."""
+    mc = SimpleNamespace(hidden_size=2048, moe_intermediate_size=512, num_experts=256, num_experts_per_tok=8, is_moe=True,
+                         qwen4_args=SimpleNamespace(hc_count=4))
+    cfg = SimpleNamespace(max_extend_tokens=tokens, cuda_graph_max_bs=4, cuda_graph_bs=None, max_running_req=4,
+                          dtype=dtype, model_config=mc)
+    baseline = int(free_gib * (1 << 30))
+    headroom = prefill_activation_reserve_bytes(cfg, baseline, ratio) + (1 - ratio) * baseline
+    allocator_slack = 70  # MiB the caching allocator held above the peak
+    assert headroom >= (peak_mib + allocator_slack + 190) * (1 << 20)
+
+
 def test_oom_error_response_returns_503():
     resp = _reply_error_response("CUDA out of memory", OUT_OF_MEMORY)
     assert resp.status_code == 503
@@ -128,6 +145,7 @@ def _make_oom_scheduler():
     sched.config = SimpleNamespace(
         page_size=page_size,
         tp_info=SimpleNamespace(size=1, rank=0),
+        lockstep=False,
     )
     moe = SimpleNamespace(cache_size=1000, num_experts=256, reset=lambda: None)
     sched.engine = SimpleNamespace(
@@ -239,6 +257,34 @@ def test_oom_after_complete_one_frees_only_allocated_pages():
     assert len(sched.cache_manager.free_slots) == 64  # was 65 before the fix
     assert len(set(sched.cache_manager.free_slots.tolist())) == 64
     sched.cache_manager.check_integrity()
+
+
+@pytest.mark.parametrize("where", ["prepare", "forward"])
+def test_oom_on_one_of_several_gpu_processes_stops_the_server(where):
+    """The other processes are inside the same step: one that dropped it alone would read their next exchange as this one's."""
+    sched, sent, _ = _make_oom_scheduler()
+    sched.config.tp_info, sched.config.lockstep = SimpleNamespace(size=2, rank=1), True
+    sched.tp_cpu_group = SimpleNamespace(broadcast=lambda t, root: SimpleNamespace(wait=lambda: None))
+    sched.prefill_manager.add_one_req(
+        UserMsg(uid=45, input_ids=torch.arange(1, 21, dtype=torch.int32), sampling_params=SamplingParams(max_tokens=8))
+    )
+    sched.receive_msg = lambda blocking=False, timeout_ms=None: []
+    sched._restore_linear_states = lambda batch: None
+    sched._process_last_data = lambda data: None
+    sched._report_prompt_admissions = lambda batch: None
+
+    def oom(_):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 128.00 MiB")
+
+    def prepare(batch):
+        sched.cache_manager.allocate_paged(batch.reqs)
+        return ForwardInput(batch=batch, sample_args=None, input_tuple=None, write_tuple=None)
+
+    sched._prepare_batch = oom if where == "prepare" else prepare
+    sched._forward = oom
+    with pytest.raises(RuntimeError, match="GPU process 1 ran out of VRAM"):
+        sched.normal_loop()
+    assert not sent and sched.prefill_budget == 4096
 
 
 def test_prefill_hold_batches_by_reqs_tokens_and_timeout():

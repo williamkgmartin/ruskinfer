@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import threading
 from types import SimpleNamespace
 
@@ -38,7 +39,7 @@ def _bitwise_equal(got: torch.Tensor, want: torch.Tensor) -> bool:
     return torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
-def _make_store(tmp_path, *, write=True, use_io_uring=True):
+def _make_store(tmp_path, *, write=True, use_io_uring=True, page_cache=False):
     args = parse_config(toy_hf_config()).qwen4_args
     multipliers, sizes, offsets = hash_constants(args)
     total_rows = int(offsets[-1] + sizes[-1])
@@ -60,6 +61,7 @@ def _make_store(tmp_path, *, write=True, use_io_uring=True):
         head_offsets=offsets.tolist(),
         eos_token_id=EOS,
         use_io_uring=use_io_uring,
+        page_cache=page_cache,
     )
     return store, table, args
 
@@ -70,6 +72,31 @@ def _fill(store, args, window, tokens):
     store.stage(ctx.data_ptr(), len(tokens), staging.data_ptr())
     store.flush(0)
     return staging
+
+
+def test_page_cache_reads_and_shared_heads(tmp_path):
+    store, table, args = _make_store(tmp_path)
+    want = _fill(store, args, (3, 5), range(7, 47))
+    path = tmp_path / "ple-table.bin"
+    for cold in (True, False):
+        cached, *_ = _make_store(tmp_path, write=False, page_cache=True)
+        assert "buffered" in cached.io_backend()
+        if cold:  # rows the page cache does not hold come from the disk
+            fd = os.open(path, os.O_RDONLY)
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(fd)
+        assert torch.equal(_fill(cached, args, (3, 5), range(7, 47)), want)
+
+    parts = []
+    for rank in range(3):
+        cached.share(rank, 3)
+        parts.append(_fill(cached, args, (3, 5), range(7, 47)).view(40, args.num_ngram_heads, -1))
+        others = [h for h in range(args.num_ngram_heads) if h % 3 != rank]
+        assert not parts[-1][:, others].any()
+    assert torch.equal(sum(parts).view(-1), want)
+    with pytest.raises(RuntimeError, match="PLE share"):
+        cached.share(3, 3)
 
 
 def _write_checkpoint(tmp_path, table, n_shards):
@@ -318,6 +345,31 @@ def test_eager_fill_does_not_overwrite_an_in_flight_lookup(tmp_path):
 
 
 @requires_cuda
+def test_failed_prefill_leaves_the_table_usable_on_turing(tmp_path, monkeypatch):
+    """The scheduler recovers from an OOM in an eager forward; only a graph launch can leave the wait flag in doubt."""
+    from freetoken.kernel.row_store import probe_wait_sync
+
+    if not probe_wait_sync("auto", torch.device("cuda")):
+        pytest.skip("stream memops unavailable")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    disk, oracle, _ = _make_table(tmp_path)
+    assert disk._worker is not None
+    prompt = [3, 4, EOS, 5]
+    req = SimpleNamespace(input_ids=torch.tensor(prompt, dtype=torch.int32), device_len=4, cached_len=0)
+    batch = SimpleNamespace(is_decode=False, padded_reqs=[req])
+    with pytest.raises(torch.OutOfMemoryError), disk.forward_host_ctx(batch, use_graph=False):
+        raise torch.OutOfMemoryError("CUDA out of memory (injected)")
+    ids = _embedding().row_ids(_meta([prompt], [[EOS, EOS]])).cuda()
+    with disk.forward_host_ctx(batch, use_graph=False):
+        assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+    with pytest.raises(torch.OutOfMemoryError), disk.forward_host_ctx(batch, use_graph=True):
+        raise torch.OutOfMemoryError("CUDA out of memory (injected)")
+    with pytest.raises(RuntimeError, match="recreate the engine"), disk.forward_host_ctx(batch, use_graph=False):
+        pass
+
+
+@requires_cuda
 def test_graph_sync_protocol(tmp_path, monkeypatch):
     disk, oracle, args = _make_table(tmp_path)
     emb = _embedding()
@@ -431,9 +483,19 @@ def _wait_sync_large_graph(tmp_path, kernels, rows_per_req=1):
         runner.destroy_cuda_graphs()
 
 
+def _wait_sync_blocked_launch(tmp_path, kernels, rows_per_req):
+    """Turing on any GPU: a graph that was not uploaded blocks its launch on the WAIT, as an uploaded one does there."""
+    from freetoken.engine import graph
+
+    graph._upload_graph = lambda *args: None
+    torch.cuda.get_device_capability = lambda device=None: (7, 5)
+    _wait_sync_large_graph(tmp_path, kernels, rows_per_req)
+
+
 @requires_cuda
+@pytest.mark.parametrize("helper", ["_wait_sync_large_graph", "_wait_sync_blocked_launch"], ids=["uploaded", "blocked"])
 @pytest.mark.parametrize("rows_per_req", [1, 4], ids=["decode", "verify"])
-def test_wait_sync_large_graph(tmp_path, rows_per_req):
+def test_wait_sync_large_graph(tmp_path, rows_per_req, helper):
     from freetoken.kernel.row_store import probe_wait_sync
 
     if not probe_wait_sync("auto", torch.device("cuda")):
@@ -443,10 +505,32 @@ def test_wait_sync_large_graph(tmp_path, rows_per_req):
     env["PYTHONPATH"] = os.pathsep.join((str(root / "python"), str(root), env.get("PYTHONPATH", "")))
     script = (
         "from pathlib import Path; "
-        "from tests.models.qwen4_exp.test_ple_disk import _wait_sync_large_graph; "
-        f"_wait_sync_large_graph(Path({str(tmp_path)!r}), 16384, {rows_per_req})"
+        f"from tests.models.qwen4_exp.test_ple_disk import {helper}; "
+        f"{helper}(Path({str(tmp_path)!r}), 16384, {rows_per_req})"
     )
     result = subprocess.run(
         [sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_exit_does_not_wait_for_the_page_cache_fill(tmp_path):
+    """A process that ends during the background fill (a failed start) must not read the rest of the table first."""
+    (tmp_path / "table.bin").write_bytes(bytes(1 << 20))
+    script = f"""
+import os, time
+from types import SimpleNamespace
+from freetoken.models.qwen4_exp import ple_disk
+read, seen = os.preadv, []
+def slow(*args):
+    seen.append(1); time.sleep(0.2); return read(*args)
+os.preadv = slow
+source = SimpleNamespace(rows_per_extent=1024, row_stride=1024, row_bytes=1024, extent_file=[0], extent_base=[0], paths=[{str(tmp_path / "table.bin")!r}])
+ple_disk.warm_page_cache(source, workers=2, chunk=1024)
+while not seen: time.sleep(0.01)
+print("exit", time.time(), flush=True)
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[3] / "python"))
+    out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True, timeout=90)
+    ended = time.time()
+    assert ended - float(out.stdout.split("exit ")[1].split()[0]) < 20  # the whole fill takes 100 s

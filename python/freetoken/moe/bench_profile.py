@@ -113,6 +113,22 @@ def layer_kind_key(fmt: str, options: dict[str, int], hidden: int, inter: int, t
     return f"{fmt}:{hidden}x{inter}:top{top_k}:t{cpu_threads}"
 
 
+def shared_cpu_row(rows: dict, key: str, sharers: int) -> dict | None:
+    """The row for ``key`` when ``sharers`` GPU processes split the CPU cores: its own if benched, else the one benched closest to
+    all their threads together, with this process's share of that CPU bandwidth. Each process has its own PCIe link."""
+    if key in rows or sharers <= 1:
+        return rows.get(key)
+    kind, threads = key.rsplit(":t", 1)
+    benched = [int(k.rsplit(":t", 1)[1]) for k, row in rows.items() if k.startswith(kind + ":t") and isinstance(row, dict)]
+    if not benched:
+        return None
+    row = dict(rows[f"{kind}:t{min(benched, key=lambda t: abs(t - sharers * int(threads)))}"])
+    for name in ("cpu_moe_gbs", "cpu_moe_overlap_gbs"):
+        if row.get(name):
+            row[name] = row[name] / sharers
+    return row
+
+
 def fetch_fraction(row: dict | None) -> float | None:
     """The hybrid fetch split of a row: of a decode step's expert misses, the fraction to fetch over PCIe so the fetch and the CPU compute finish together.
 

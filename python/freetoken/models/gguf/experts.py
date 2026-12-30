@@ -78,10 +78,12 @@ def _read_part_into_bank(
     scratch_list: list[mmap.mmap],
     scratch_lock: threading.Lock,
     copy_pool: ThreadPoolExecutor | None,
+    expert_range: tuple[int, int] | None = None,
+    first_row: int = 0,
 ) -> None:
     """Stream one GGUF expert tensor into ``dst_bank[:, col_offset : col_offset + rows]`` via chunked O_DIRECT reads.
 
-    Never touches ``info.data()`` (the GGUF mmap), avoiding double-buffering in the page cache during weight load.
+    ``first_row``: the expert in ``dst_bank``'s row 0. Never touches ``info.data()`` (the GGUF mmap), avoiding double-buffering in the page cache during weight load.
     """
     experts, rows_p, last_dim = file_shape
     elsize = torch.empty((), dtype=file_dtype).element_size()
@@ -90,7 +92,8 @@ def _read_part_into_bank(
     if experts == 0 or exp_bytes == 0:
         return
     chunk_experts = max(1, _READ_CHUNK_BYTES // exp_bytes)
-    ranges = [(e0, min(e0 + chunk_experts, experts)) for e0 in range(0, experts, chunk_experts)]
+    first, last = expert_range or (0, experts)
+    ranges = [(e0, min(e0 + chunk_experts, last)) for e0 in range(first, last, chunk_experts)]
 
     def _read_chunk(e0: int, e1: int) -> None:
         count = e1 - e0
@@ -100,7 +103,7 @@ def _read_part_into_bank(
         read_range_into(scratch, info.path, file_offset=file_off, nbytes=nbytes, workers=1, drop_cache=True)
         view = torch.frombuffer(scratch, dtype=file_dtype, count=nbytes // elsize).view(count, rows_p, last_dim)
         with torch.inference_mode():
-            dst_bank[e0:e1, col_offset : col_offset + rows_p].copy_(view)
+            dst_bank[e0 - first_row : e1 - first_row, col_offset : col_offset + rows_p].copy_(view)
 
     if copy_pool is not None and len(ranges) > 1:
         futures = [copy_pool.submit(_read_chunk, e0, e1) for e0, e1 in ranges]
@@ -109,6 +112,13 @@ def _read_part_into_bank(
     else:
         for e0, e1 in ranges:
             _read_chunk(e0, e1)
+
+
+def _row_span(nbytes: int, experts: int, expert_range: tuple[int, int] | None) -> tuple[int, int]:
+    """(offset, size) in bytes of the owned experts within one expert tensor."""
+    lo, hi = expert_range or (0, experts)
+    row = nbytes // experts
+    return lo * row, (hi - lo) * row
 
 
 def _drop_page_cache(info: GgufTensorInfo) -> None:
@@ -251,12 +261,16 @@ def _check_mapped_fits(index, num_layers: int, first_layer: int, *, split_ok: bo
 
 def load_gguf_expert_banks(
     model_path: str, num_layers: int, *, first_layer: int = 0, dummy: bool = False, device: torch.device | None = None, mapped: bool = False,
+    expert_range: tuple[int, int] | None = None,
 ):
     """``ExpertBanks`` with one bank per (layer, role): pinned host banks for the offload cache, filled from the file via O_DIRECT (no mmap double-buffer) and pinned while later layers load, or resident banks on ``device``.
 
     ``mapped`` (--moe-mapped-experts): a layer whose file layout is the bank layout keeps zero-copy views of the file
     mmap, which the page cache backs (no host RAM is committed for it); any other layer is copied into a bank under the
-    ambient residency plan. Every layer is then labeled PAGEABLE, so the cache serves them through the CPU executor."""
+    ambient residency plan. Every layer is then labeled PAGEABLE, so the cache serves them through the CPU executor.
+
+    ``expert_range``: fill and page-lock only these experts' rows of the host banks; the other rows are never backed. A
+    device bank holds just these rows."""
     from freetoken.moe.expert_banks import ExpertBanks
     from freetoken.moe.host_banks import HostBank, HostResidency, PinPipeline, check_pin_pressure, read_range_into
 
@@ -367,20 +381,26 @@ def load_gguf_expert_banks(
                 experts = part_specs[0][0][0]
                 gate_up_shape = (experts, sum(s[0][1] for s in part_specs), part_specs[0][0][2])
                 gu_dtype, down_dtype = (torch.bfloat16, torch.bfloat16) if pure_float else (part_specs[0][1], file_down_dtype)
+                lo, hi = expert_range or (0, experts)
                 if device is None:
                     host = {"gate_up": HostBank(gate_up_shape, gu_dtype), "down": HostBank(down_shape, down_dtype)}
                     if scaled:
                         host["global"] = HostBank((experts, 4), torch.float32)
+                    if expert_range is not None:
+                        for role in ("gate_up", "down"):
+                            host[role].use_rows(*expert_range)
                     banks = {role: bank.tensor for role, bank in host.items()}
                 else:
+                    held = hi - lo
                     banks = {
-                        "gate_up": _device_bank(gate_up_shape, gate.ggml_type, gate.ne[0], gu_dtype, device),
-                        "down": _device_bank(down_shape, down.ggml_type, down.ne[0], down_dtype, device),
+                        "gate_up": _device_bank((held, *gate_up_shape[1:]), gate.ggml_type, gate.ne[0], gu_dtype, device),
+                        "down": _device_bank((held, *down_shape[1:]), down.ggml_type, down.ne[0], down_dtype, device),
                     }
                     if scaled:
-                        banks["global"] = torch.empty(experts, 4, dtype=torch.float32, device=device)
+                        banks["global"] = torch.empty(held, 4, dtype=torch.float32, device=device)
                 if scaled:
-                    banks["global"].copy_(_expert_scales(parts, down, experts))
+                    scales = _expert_scales(parts, down, experts)
+                    banks["global"].copy_(scales if device is None else scales[lo:hi])
                 if biased:
                     missing = [f"{blk}.ffn_{p}_exps.bias" for p in ("gate", "up", "down") if f"{blk}.ffn_{p}_exps.bias" not in index]
                     if missing:
@@ -397,20 +417,23 @@ def load_gguf_expert_banks(
                             host[role] = HostBank(tuple(rows_bias.shape), torch.bfloat16)
                             banks[role] = host[role].tensor
                         else:
+                            rows_bias = rows_bias[lo:hi]
                             banks[role] = torch.empty_like(rows_bias, device=device)
                         banks[role].copy_(rows_bias)
                 if dummy:
-                    banks["gate_up"].zero_()
-                    banks["down"].zero_()
+                    own = slice(lo, hi) if device is None else slice(None)
+                    banks["gate_up"][own].zero_()
+                    banks["down"][own].zero_()
                     if biased:
                         banks["gate_up_bias"].zero_()
                         banks["down_bias"].zero_()
                 elif device is None:
                     # Direct O_DIRECT reads (with pread+DONTNEED fallback) bypass reader.data() mmap completely.
                     if len(parts) == 1 and gu_dtype == part_specs[0][1]:
+                        skip, size = _row_span(parts[0].nbytes, experts, expert_range)
                         read_range_into(
                             host["gate_up"].memoryview(), parts[0].path,
-                            file_offset=parts[0].offset, nbytes=parts[0].nbytes,
+                            file_offset=parts[0].offset + skip, nbytes=size, dest_offset=skip,
                             workers=workers, drop_cache=True,
                         )
                     else:
@@ -421,13 +444,14 @@ def load_gguf_expert_banks(
                                 file_shape=p_shape, file_dtype=p_dtype,
                                 read_range_into=read_range_into,
                                 scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
-                                copy_pool=copy_pool,
+                                copy_pool=copy_pool, expert_range=expert_range,
                             )
                             col += p_shape[1]
                     if down_dtype == file_down_dtype:
+                        skip, size = _row_span(down.nbytes, experts, expert_range)
                         read_range_into(
                             host["down"].memoryview(), down.path,
-                            file_offset=down.offset, nbytes=down.nbytes,
+                            file_offset=down.offset + skip, nbytes=size, dest_offset=skip,
                             workers=workers, drop_cache=True,
                         )
                     else:
@@ -436,7 +460,7 @@ def load_gguf_expert_banks(
                             file_shape=down_shape, file_dtype=file_down_dtype,
                             read_range_into=read_range_into,
                             scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
-                            copy_pool=copy_pool,
+                            copy_pool=copy_pool, expert_range=expert_range,
                         )
                 else:
                     col = 0
@@ -446,7 +470,7 @@ def load_gguf_expert_banks(
                             file_shape=p_shape, file_dtype=p_dtype,
                             read_range_into=read_range_into,
                             scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
-                            copy_pool=copy_pool,
+                            copy_pool=copy_pool, expert_range=expert_range, first_row=lo,
                         )
                         col += p_shape[1]
                     _read_part_into_bank(
@@ -454,7 +478,7 @@ def load_gguf_expert_banks(
                         file_shape=down_shape, file_dtype=file_down_dtype,
                         read_range_into=read_range_into,
                         scratch_pool=scratch_pool, scratch_list=scratch_list, scratch_lock=scratch_lock,
-                        copy_pool=copy_pool,
+                        copy_pool=copy_pool, expert_range=expert_range, first_row=lo,
                     )
                 if device is None:
                     pins(layer, host)

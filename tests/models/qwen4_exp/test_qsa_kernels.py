@@ -553,3 +553,47 @@ def test_sparse_attention_reads_quantized_kv(fmt_name: str):
             logits = (q[row, head].float() @ keys.T) * dim**-0.5
             expected[row, head] = logits.softmax(-1) @ v_ref[live, head // group]
     torch.testing.assert_close(out.float(), expected, atol=2e-2 * expected.abs().max().item(), rtol=2e-2)
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows,base", [(300, 0), (300, 500), (700, 1500)])
+def test_dense_prefill_attention_is_as_accurate_as_the_sparse_kernel(rows: int, base: int):
+    """The Turing prefill path; it runs on any GPU, so compare both functions with an fp64 reference."""
+    from freetoken.kernel.triton.qsa import attend
+
+    device, length = torch.device("cuda"), rows + base
+    torch.manual_seed(0)
+    pages = -(-length // PAGE_SIZE)
+    k_cache = torch.randn(pages + 3, PAGE_SIZE, 2, 256, device=device, dtype=torch.bfloat16) * 0.3
+    v_cache = torch.randn_like(k_cache)
+    q = torch.randn(rows, 8, 256, device=device, dtype=torch.bfloat16) * 0.3
+    block_table = torch.randperm(pages + 3, device=device)[None, :pages].int()
+    if base:
+        block_table[0, 1] = -1  # an unmapped page
+    score = torch.rand(rows, length, device=device)
+    score[torch.arange(length, device=device)[None] > torch.arange(base, length, device=device)[:, None]] = -1
+    values, ids = score.topk(min(BUDGET, length), dim=1)
+    ids = torch.where(values >= 0, ids, -1).int()
+    ids[5] = -1  # a row that selected nothing
+    token_to_req = torch.zeros(rows, dtype=torch.int32, device=device)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(attend, "_dense_prefill_rows", lambda *a: None)
+        want = attend.qsa_sparse_paged_attention(q, k_cache, v_cache, ids, block_table, token_to_req)
+    got = attend._dense_prefill_attention(q, k_cache, v_cache, ids, block_table[0], ids.amax(dim=1).tolist(), torch.empty_like(want))
+    assert not got[5].any()
+
+    table = block_table[0].long()
+    mapped = (table >= 0).repeat_interleave(PAGE_SIZE)[:length]
+    keys, values = (c[table.clamp_min(0)].flatten(0, 1)[:length].double() for c in (k_cache, v_cache))
+    chosen = torch.zeros(rows, length + 1, dtype=torch.bool, device=device)
+    chosen.scatter_(1, torch.where(ids >= 0, ids, length).long(), True)
+    chosen = (chosen[:, :length] & mapped)[:, None, None]
+    query = q.double().view(rows, 2, 4, 256)
+    logits = torch.einsum("rkgd,nkd->rkgn", query, keys) / 16
+    weights = logits.masked_fill(~chosen, -torch.inf).softmax(dim=-1).nan_to_num(0.0)
+    exact = torch.einsum("rkgn,nkd->rkgd", weights, values).reshape(rows, 8, 256)
+    error, kernel_error = ((x.double() - exact).abs() for x in (got, want))
+    assert error.mean() <= 1.05 * kernel_error.mean()
+    # one bf16 rounding of the result, and a little of fp32 arithmetic
+    assert (error <= 2**-8 * exact.abs() + 1e-5).all()

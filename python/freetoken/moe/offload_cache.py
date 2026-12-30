@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import math
@@ -177,6 +178,8 @@ class OffloadMoeCache:
     # The MoE layer of each prefill MoE call of one forward, when that is not 0..num_layers-1 once each (a looped
     # model runs some layers several times). The overlap prefill stages the next call's layer. None = ascending.
     layer_order: tuple[int, ...] | None = None
+    # --expert-parallel-size: the expert ids [lo, hi) this GPU computes; None = all of them
+    expert_range: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if self.layer_order is not None:
@@ -987,8 +990,12 @@ class OffloadMoeCache:
 
         def copy() -> None:
             self._invalidate_prefill_buffer(buffer_id, layer_id)
+            lo, hi = self.expert_range or (0, self.num_experts)
             for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, buffer_id)):
-                view.copy_(per_layer[layer_id], non_blocking=True)
+                if view.numel() == 0:
+                    continue
+                view[lo:hi].copy_(per_layer[layer_id][lo:hi], non_blocking=True)
+                view[hi : hi + 1].zero_()  # the matrix kernels' tiles run past the last owned row
 
         if self._prefill_hit_d2d_active:
             self._prefetch_split(layer_id, buffer_id)
@@ -1076,7 +1083,7 @@ class OffloadMoeCache:
         snap = self._prefill_snapshot_np[layer_id]
         hit_mask = snap >= self._pool_stable_from[pool]
         self.prefill_hit_rows += int(hit_mask.sum())
-        self.prefill_total_rows += E
+        self.prefill_total_rows += E if self.expert_range is None else self.expert_range[1] - self.expert_range[0]
         if self._gather_feat_bytes[layout] is not None:
             prefill_hit_compact(self, layer_id)
             # blocks_per_bank=64 vs the PCIe-tuned default of 8: HBM D2D needs the
@@ -1090,7 +1097,8 @@ class OffloadMoeCache:
                 self._prefill_hit_num,
                 blocks_per_bank=64,
             )
-        miss = np.nonzero(~hit_mask)[0]
+        lo, hi = self.expert_range or (0, E)
+        miss = lo + np.nonzero(~hit_mask[lo:hi])[0]  # another GPU's experts are never read here
         with torch.cuda.stream(self.prefill_copy_stream):
             if self._prefill_buffer_has_release_event[buffer_id]:
                 self.prefill_copy_stream.wait_event(self.prefill_release_events[buffer_id])
@@ -1099,6 +1107,9 @@ class OffloadMoeCache:
                 run_starts = np.concatenate(([0], np.nonzero(np.diff(miss) != 1)[0] + 1))
                 starts = miss[run_starts]
                 lengths = np.diff(np.concatenate((run_starts, [miss.size])))
+            if hi < E:
+                for view in self.stage_views(layer_id, buffer_id):
+                    view[hi : hi + 1].zero_()  # the matrix kernels' tiles run past the last owned row
             dst, src, nbytes = [], [], []
             for b, feat in enumerate(self._row_bytes[layout]):
                 stage = self._copy_dst_ptrs_host[b] + buffer_id * self._stage_bytes[b]
@@ -1108,9 +1119,9 @@ class OffloadMoeCache:
                     # Whole layer as one entry, EVEN with zero misses: it keeps every
                     # batch entry above the driver's async floor and covers the hit
                     # rows the gather skips for these banks.
-                    dst.append(stage)
-                    src.append(self._copy_src_ptrs_host[layer_id][b])
-                    nbytes.append(E * feat)
+                    dst.append(stage + lo * feat)
+                    src.append(self._copy_src_ptrs_host[layer_id][b] + lo * feat)
+                    nbytes.append((hi - lo) * feat)
                 elif miss.size:
                     dst.extend(stage + starts * feat)
                     src.extend(self._copy_src_ptrs_host[layer_id][b] + starts * feat)
@@ -1184,6 +1195,15 @@ class OffloadMoeCache:
             self._pending_fetch_cap = None
         ensure_experts(self, layer_id, expert_ids)
 
+    def ensure_experts_prefill(self, layer_id: int, expert_ids: torch.Tensor) -> None:
+        """:meth:`ensure_experts` for the many routes of a short prompt (pinned layers only)."""
+        from freetoken.moe.offload_kernels import ensure_experts_prefill
+
+        self._pending_src_layer = layer_id
+        self._pending_whole_layer = False
+        self._pending_fetch_cap = None
+        ensure_experts_prefill(self, layer_id, expert_ids)
+
     def ensure_experts_hybrid(
         self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
     ) -> HybridRoutes:
@@ -1201,7 +1221,7 @@ class OffloadMoeCache:
 
         if self.collect_decode_freq:
             ids = expert_ids.reshape(-1).long()
-            self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
+            self.decode_freq[layer_id].scatter_add_(0, ids.clamp_min(0), (ids >= 0).long())
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         fraction = self.hybrid_fetch_fraction[layer_id] if self.hybrid_fetch_fraction is not None else 0.0
@@ -1211,6 +1231,21 @@ class OffloadMoeCache:
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
         self._pending_fetch_cap = cap
         return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
+
+    def ensure_active_experts(self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor) -> None:
+        """:meth:`ensure_experts` for routes that may be inactive (-1), which stay -1."""
+        from freetoken.moe.offload_kernels import ensure_experts_hybrid
+
+        cap = None
+        if layer_id in self.locked_hybrid:
+            cap = self.locked_fetch.max_fetch
+            if min(self.num_experts, expert_ids.numel()) > cap:
+                raise ValueError(f"layer {layer_id} may need more fetched experts than the staging holds ({cap})")
+        if self.collect_decode_freq:
+            ids = expert_ids.reshape(-1).long()
+            self.decode_freq[layer_id].scatter_add_(0, ids.clamp_min(0), (ids >= 0).long())
+        self._pending_src_layer, self._pending_whole_layer, self._pending_fetch_cap = layer_id, False, cap
+        ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch=self.num_experts, fetch_cap=cap)
 
     def set_prefill_rows(self, topk_ids: torch.Tensor) -> None:
         """For the next whole-layer materialize of an unpinned layer: only these experts' rows are read and copied (the

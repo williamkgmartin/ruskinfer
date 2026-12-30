@@ -544,6 +544,37 @@ def test_lm_head_keeps_the_requested_rows(make_scheme):
             assert not t[128:].float().any()
 
 
+@pytest.mark.parametrize("size", [2, 3])
+def test_lm_head_split_over_gpus(size):
+    """The parts' logits, collected in rank order, are the whole head's; the MTP head cut out before stays usable."""
+    from freetoken.layers.base import iter_ops
+    from freetoken.layers.embedding import ParallelLMHead
+
+    if try_get_tp_info() is None:
+        set_tp_info(0, 1)
+    torch.manual_seed(0)
+    vocab, width = 1000, 64
+    weight = torch.randn(vocab, width)
+    x = torch.randn(3, width)
+
+    class Peer:
+        def gather(self, own):
+            assert own.shape == (3, ParallelLMHead.shard_rows(vocab, size))
+            return [head.shard.logits(x) for head in heads]
+
+    heads = []
+    for rank in range(size):
+        head = ParallelLMHead(vocab, width, quant_config=NoQuantConfig(), prefix="lm_head")
+        head.weight = weight
+        head.keep_rows(torch.arange(5), NoQuantConfig())
+        head.split_rows(rank, size, Peer(), NoQuantConfig())
+        heads.append(head)
+    for head in heads:
+        assert torch.allclose(head.logits(x), x @ weight.T, atol=1e-5)
+        assert torch.allclose(head.kept_rows[0].logits(x)[:, :5], x @ weight[:5].T, atol=1e-5)
+        assert head.weight is None and {id(head.shard), id(head.kept_rows[0])} <= {id(op) for op in iter_ops(head)}
+
+
 def test_compressed_tensors_target_classes_other_than_linear_fail_closed():
     q = {"quant_method": "compressed-tensors", "config_groups": {"group_0": {
         "targets": ["Embedding"], "weights": {"num_bits": 8, "type": "float", "strategy": "channel"}, "input_activations": {"dynamic": True}}}}

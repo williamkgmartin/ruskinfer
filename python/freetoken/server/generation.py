@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Protocol-neutral generation core.
 
 The narrow interface every wire protocol (OpenAI chat, Anthropic messages, OpenAI
@@ -143,6 +144,12 @@ class GenUsage:
     completion_tokens: int = 0
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # Entries of committed tokens that no chunk carried yet; the streamer takes them with take_logprobs().
+    logprobs: list[dict[str, Any]] = field(default_factory=list)
+
+    def take_logprobs(self) -> list[dict[str, Any]]:
+        taken, self.logprobs = self.logprobs, []
+        return taken
 
 
 @dataclass
@@ -156,6 +163,7 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    logprobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -238,6 +246,7 @@ def resolve_sampling(
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
+    logprobs: int | None = None,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -262,6 +271,7 @@ def resolve_sampling(
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
+        logprobs=logprobs,
     )
 
 
@@ -778,6 +788,7 @@ async def _generate_events_impl(
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
             usage.timings = timings
+        usage.logprobs += getattr(ack, "logprobs", None) or []
         content_delta = ack.incremental_output
         if reasoning_parser is not None and content_delta:
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
@@ -872,6 +883,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     completion_tokens = 0
     cached_tokens = 0
     timings: dict[str, Any] | None = None
+    logprobs: list[dict[str, Any]] = []
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     async for ack in state.wait_for_ack(uid):
@@ -882,6 +894,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens += ack.cached_tokens
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
+        logprobs += getattr(ack, "logprobs", None) or []
         full_content += ack.incremental_output
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
@@ -909,4 +922,5 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         matched_stop=engine_matched_stop,
         cached_tokens=cached_tokens,
         timings=timings,
+        logprobs=logprobs,
     )

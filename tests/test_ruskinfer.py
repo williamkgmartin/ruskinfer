@@ -120,7 +120,7 @@ def test_ruskin_serve_planner_scaling(monkeypatch):
 
     p24 = plan_serve("/m/q4.gguf", hw24, q4)
     assert p24.args[p24.args.index("--moe-strategy") + 1] == "fused"
-    assert "--ple-backend" not in p24.args
+    assert p24.args[p24.args.index("--ple-backend") + 1] == "cached"  # the table fits in the free RAM
     assert "--embed-weights" not in p24.args
 
     ink = ModelSummary("inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=False)
@@ -992,3 +992,114 @@ def test_exact_is_still_accepted_as_the_old_name_of_standard():
     q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
     old, new = (plan_serve("/m/q4.gguf", hw, q4, preset=p) for p in ("exact", "standard"))
     assert (old.args, old.env, old.summary) == (new.args, new.env, new.summary) and "preset=standard" in new.summary
+
+
+def _flag(plan, name):
+    return plan.args[plan.args.index(name) + 1] if name in plan.args else None
+
+
+def test_ruskin_serve_reserves_kv_for_the_context_it_announces(monkeypatch):
+    """The expert cache takes all VRAM but the KV reserve, so a smaller reserve refuses prompts the announced context allows."""
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    hw80 = ServeHardware("NVIDIA A100-SXM4-80GB", 80.0, 79.0, 128.0, 110.0)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False)
+    q4_elora = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=True)
+
+    for hw, ms, strategy in ((hw8, q4, "hybrid"), (hw8, q4_elora, "offload"), (hw_l4, q4, "hybrid")):
+        p = plan_serve("/m/q4.gguf", hw, ms)
+        assert _flag(p, "--moe-strategy") == strategy
+        assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override")
+
+    # requests and the prefix cache share the reserve: a short context must not shrink it below the engine's default
+    assert _flag(plan_serve("/m/q4.gguf", hw8, q4, max_seq_len=4096), "--kv-reserve-tokens") == "8192"
+    p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--max-seq-len-override", "20000"])
+    assert _flag(p, "--kv-reserve-tokens") == "20000" and "ctx=20000" in p.summary
+    # the user's own KV sizing wins
+    p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--kv-reserve-tokens=8192"])
+    assert "--kv-reserve-tokens" not in p.args and "--kv-reserve-tokens=8192" in p.args
+    assert _flag(plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--num-tokens", "4096"]), "--kv-reserve-tokens") is None
+    # the engine can end up offloading although the planner did not choose it
+    p = plan_serve("/m/q4.gguf", hw80, q4, extra_args=["--moe-strategy", "offload"])
+    assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "65536"
+    hf = ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False, context_length=262144)
+    p = plan_serve("/m/hf-moe", hw8, hf)
+    assert _flag(p, "--kv-reserve-tokens") == _flag(p, "--max-seq-len-override") == "65536"
+
+
+def test_ruskin_serve_puts_a_long_qwen4_context_in_host_ram(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    monkeypatch.setattr("freetoken.ruskin_serve._has_mapped_split", lambda: True)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.8, 2.3, 10.7, has_nextn_mtp=True, has_expert_lora=False, context_length=262144)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.5, 30.6, 25.7)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    hw80 = ServeHardware("NVIDIA A100-SXM4-80GB", 80.0, 79.0, 128.0, 110.0)
+
+    def got(hw, ms=q4, **kw):
+        p = plan_serve("/m/q4.gguf", hw, ms, **kw)
+        return _flag(p, "--max-seq-len-override"), _flag(p, "--kv-storage")
+
+    assert got(hw8) == ("131072", "host")
+    assert "in host RAM" in plan_serve("/m/q4.gguf", hw8, q4).summary
+    # room on the GPU: K/V stay there
+    assert got(hw_l4) == got(hw80) == ("131072", None)
+    # measured on a T4: host RAM is faster with 10.5 GB of free VRAM, no better with 12 GB
+    assert got(dataclasses.replace(hw8, vram_total_gb=12.0, vram_free_gb=10.5)) == ("131072", "host")
+    assert got(dataclasses.replace(hw8, vram_total_gb=12.0, vram_free_gb=10.5, ram_avail_gb=25.0)) == ("131072", None)
+    assert got(dataclasses.replace(hw8, vram_total_gb=16.0, vram_free_gb=12.0)) == ("131072", None)
+    # too little free RAM, pinned memory capped, or a format RAM does not hold: 64K on the GPU
+    assert got(dataclasses.replace(hw8, ram_avail_gb=25.0)) == ("65536", None)
+    assert got(dataclasses.replace(hw8, is_wsl=True)) == ("65536", None)
+    assert got(hw8, kv_dtype="int8_per_token_head") == ("65536", None)
+    assert got(hw8, dataclasses.replace(q4, context_length=32768)) == ("32768", None)
+    assert got(hw8, dataclasses.replace(q4, arch="qwen35moe")) == ("65536", None)
+    # the user's choices win
+    assert got(hw8, max_seq_len=65536) == ("65536", None)
+    assert got(hw8, max_seq_len=131072) == ("131072", "host")
+    assert got(hw8, extra_args=["--kv-storage", "gpu"]) == ("65536", "gpu")
+    p = plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--kv-storage", "host"])
+    assert p.args.count("--kv-storage") == 1 and _flag(p, "--kv-storage") == "host"
+    assert _flag(p, "--max-seq-len-override") == "131072"  # no less than the default
+    assert got(dataclasses.replace(hw8, is_wsl=True), extra_args=["--kv-storage", "host"]) == ("65536", "host")
+    # many requests need so large a GPU cache that host RAM saves little
+    assert got(hw8, extra_args=["--max-running-requests", "16"]) == ("65536", None)
+
+
+def test_ruskin_serve_default_context_is_a_target_an_explicit_one_is_not(monkeypatch):
+    monkeypatch.setattr("freetoken.ruskin_serve._has_ggml_cpu", lambda: True)
+    hw8 = ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 30.6, 22.0)
+    q4 = ModelSummary("qwen4exp", 29.8, 16.2, 2.0, 10.7, has_nextn_mtp=True, has_expert_lora=False, context_length=262144)
+
+    p = plan_serve("/m/q4.gguf", hw8, q4)
+    assert _flag(p, "--kv-reserve-tokens") == "65536" and _flag(p, "--kv-reserve-min-tokens") == "16640"
+    assert "ctx=65536 (less if" in p.summary
+    for kw in (dict(max_seq_len=32768), dict(extra_args=["--max-seq-len-override", "32768"]), dict(extra_args=["--kv-reserve-tokens", "9000"])):
+        p = plan_serve("/m/q4.gguf", hw8, q4, **kw)
+        assert _flag(p, "--kv-reserve-min-tokens") is None and "less if" not in p.summary
+
+    # the default never exceeds what the model was trained for
+    q4 = dataclasses.replace(q4, context_length=8192)
+    p = plan_serve("/m/q4.gguf", hw8, q4)
+    assert _flag(p, "--max-seq-len-override") == _flag(p, "--kv-reserve-tokens") == _flag(p, "--kv-reserve-min-tokens") == "8192"
+    # unknown (a hub id): the engine refuses a context beyond the model's, so keep the smaller default
+    unknown = ModelSummary("hf", 0.0, 0.0, 0.0, 0.0, False, False)
+    hw_l4 = ServeHardware("NVIDIA L4", 22.0, 21.6, 53.0, 48.0)
+    assert _flag(plan_serve("org/moe", hw8, unknown), "--max-seq-len-override") == "16640"
+    assert _flag(plan_serve("org/moe", hw_l4, unknown), "--max-seq-len-override") == "32768"
+
+
+def test_inspect_model_reads_the_trained_context(tmp_path):
+    import json
+
+    from freetoken.ruskin_serve import inspect_model_for_serve
+
+    (tmp_path / "flat").mkdir()
+    (tmp_path / "flat" / "config.json").write_text(json.dumps({"max_position_embeddings": 40960}))
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "config.json").write_text(json.dumps({"text_config": {"max_position_embeddings": 20480}}))
+    (tmp_path / "none").mkdir()
+    assert [inspect_model_for_serve(str(tmp_path / d)).context_length for d in ("flat", "nested", "none")] == [40960, 20480, 0]
+
+    _write_gguf(tmp_path / "m.gguf", "qwen4exp", {"context_length": 12288}, {})
+    assert inspect_model_for_serve(str(tmp_path / "m.gguf")).context_length == 12288

@@ -32,6 +32,7 @@ from freetoken.utils import (
     load_tokenizer,
     load_toolcall_anchor_id,
 )
+from freetoken.utils.step_trace import StepTrace
 
 from .cache import CacheManager
 from .config import SchedulerConfig
@@ -79,6 +80,7 @@ class Scheduler(SchedulerIOMixin):
         self.device = self.engine.device
         self.stream = torch.cuda.Stream(device=self.device)
         self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)
+        self._step_trace = StepTrace.from_env(config.tp_info.rank)
         torch.cuda.set_stream(self.stream)
         # sent on the readiness ack for /v1/stats gpus; a list so TP can add one entry per rank
         self.gpus = [gpu_identity(self.device.index)] if self.device.type == "cuda" else []
@@ -169,6 +171,7 @@ class Scheduler(SchedulerIOMixin):
             log=logger.info_rank0,
             decode_log_interval=config.decode_log_interval,
             moe_stats=self._moe_stats_line if config.moe_collect_stats and moe_cache is not None else None,
+            peer_stats=timer.report if (timer := getattr(getattr(self.engine, "peer_sum", None), "timer", None)) is not None else None,
         )
 
         # Initialize the I/O mixin
@@ -450,6 +453,8 @@ class Scheduler(SchedulerIOMixin):
                         # client's terminal reply.
                         continue
                     msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
+                    if getattr(output, "logprobs", None) is not None:
+                        msg.logprobs = output.logprobs.entries(i, msg.next_tokens)
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -515,6 +520,8 @@ class Scheduler(SchedulerIOMixin):
             cached = req.cached_len
             emitted = int(output.emitted_cpu[i])
             msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1])
+            if getattr(output, "logprobs", None) is not None:
+                msg.logprobs = output.logprobs.entries(i, msg.next_tokens)
             # k drafts were proposed; the step hands _commit_tokens the emitted accepted
             # drafts plus the target's own token, so when a stop lands on a draft every
             # committed token is an accepted draft: count min(n, emitted), with n already
@@ -806,6 +813,7 @@ class Scheduler(SchedulerIOMixin):
                     num_pages=geo["num_pages"],
                     mamba_slots=geo["num_mamba_slots"] or 0,
                     num_swa_pages=geo["num_swa_pages"] or 0,
+                    max_seq_len=int(getattr(self.engine, "max_seq_len", 0) or 0),
                     error=error,
                 )
             ]
@@ -827,7 +835,15 @@ class Scheduler(SchedulerIOMixin):
         3. Reset transient offload buffers and release PyTorch's caching allocator reserve.
         4. Lower ``prefill_budget`` on prefill OOM and schedule an automatic MoE cache shrink
            at the next idle safe point so subsequent requests have more VRAM headroom.
+
+        With pipeline or expert parallelism only this process knows of the OOM: the others are still inside the step and
+        would take the next step's data for this one's. Raise instead, so that the server stops as a whole.
         """
+        if self.config.lockstep:
+            raise RuntimeError(
+                f"GPU process {self.config.tp_info.rank} ran out of VRAM ({exc}) and the other GPU processes cannot continue "
+                "without it; lower --max-prefill-length or --memory-ratio"
+            ) from exc
         logger.error(f"CUDA OOM during forward ({exc}); failing batch and recovering")
         if last_data is not None:
             try:
@@ -1208,6 +1224,8 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
+        if self._step_trace is not None:
+            self._step_trace.before_step(not batch.is_prefill)
         batch.input_ids = self.token_pool[input_mapping]
         from freetoken import lora as _lora
 

@@ -6,12 +6,10 @@ measured quantities, so it is unit-testable without a device.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import torch
 
 from freetoken.utils import div_ceil
 
-if TYPE_CHECKING:
-    import torch
 
 
 def layer_bank_bytes(sources: dict[str, "list[torch.Tensor]"]) -> list[list[int]]:
@@ -67,9 +65,13 @@ def prefill_activation_reserve_bytes(
         or getattr(mc, "intermediate_size", 0)
         or hidden
     )
-    # Peak prefill working activations: attention QKV/output/residual + MoE expanded buffers
-    attn_bytes = 16 * max_extend * hidden * dtype_bytes
-    moe_bytes = (2 * max_extend * top_k * (hidden + moe_inter) * dtype_bytes) if is_moe else (
+    # Peak prefill working activations: attention QKV/output/residual, old + new hyper-connection streams, MoE expanded
+    # buffers (one more copy in fp16, whose rows are scaled in fp32). Qwen4 with MTP peaks at 173 KiB per token in bf16
+    # and 214 in fp16; this gives 176 and 216.
+    hc_count = getattr(getattr(mc, "qwen4_args", None), "hc_count", 0) or 0
+    attn_bytes = (16 + 2 * hc_count) * max_extend * hidden * dtype_bytes
+    moe_copies = 3 if dtype == torch.float16 else 2
+    moe_bytes = (moe_copies * max_extend * top_k * (hidden + moe_inter) * dtype_bytes) if is_moe else (
         4 * max_extend * moe_inter * dtype_bytes
     )
     # CUDA graph capture + Triton / allocator cushion
@@ -108,6 +110,11 @@ def required_bytes(
     return moe_cache_size * per_expert_bytes + num_pages * cache_per_page
 
 
+# Largest part of the expert + KV budget that a KV reserve with --kv-reserve-min-tokens takes. KV bytes per token differ
+# widely between models, so a token count alone cannot bound what a context costs in expert slots.
+KV_TARGET_SHARE = 0.5
+
+
 def plan_cache_budget(
     budget_bytes: int,
     per_expert_bytes: int,
@@ -118,6 +125,7 @@ def plan_cache_budget(
     kv_reserve_pages: int,
     max_slots: int,
     min_slots: int = 0,
+    kv_min_pages: int | None = None,
 ) -> tuple[int, int, bool]:
     """Split ``budget_bytes`` MoE-first into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -126,6 +134,9 @@ def plan_cache_budget(
     Experts greedily fill the budget after reserving ``kv_reserve_pages`` for KV, clamped
     to ``[floor, min(total_experts, max_slots)]`` (floor is ``2*num_experts`` when prefill
     overlap is feasible else ``num_experts``, and at least ``min_slots``); KV pages take whatever remains.
+
+    ``kv_min_pages`` lets a reserve that does not fit next to the minimum expert slots shrink to what
+    does, down to that many pages. Without it the whole reserve is required.
     """
     assert per_expert_bytes > 0, "per_expert_bytes must be positive"
     assert cache_per_page > 0, "cache_per_page must be positive (owned-KV models unsupported here)"
@@ -137,6 +148,9 @@ def plan_cache_budget(
     lo = max(2 * num_experts if overlap else num_experts, min(min_slots, hi))
     assert hi >= lo, f"slot cap {hi} below the minimum {lo} slots"
 
+    if kv_min_pages is not None:
+        affordable = (budget_bytes - lo * per_expert_bytes) // cache_per_page
+        kv_reserve_pages = min(kv_reserve_pages, max(affordable, kv_min_pages))
     kv_reserve_bytes = kv_reserve_pages * cache_per_page
     # MoE-priority: reserve KV first, then experts greedily take the remaining budget.
     raw = (budget_bytes - kv_reserve_bytes) // per_expert_bytes
@@ -174,6 +188,8 @@ def resolve_moe_cache_auto(
     page_size: int,
     max_slots: int | None = None,
     min_slots: int = 0,
+    kv_min_tokens: int | None = None,
+    kv_target_min_tokens: int | None = None,
 ) -> tuple[int, int, bool]:
     """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -186,6 +202,9 @@ def resolve_moe_cache_auto(
     budget_bytes = net_cache_budget_bytes(memory_ratio, baseline_free, weights_bytes, fixed_cache_size)
     max_slots = total_experts if max_slots is None else min(max_slots, total_experts)
     kv_reserve_pages = div_ceil(kv_reserve_tokens, page_size)
+    if kv_target_min_tokens is not None:
+        share_pages = int(budget_bytes * KV_TARGET_SHARE) // cache_per_page
+        kv_reserve_pages = min(kv_reserve_pages, max(share_pages, div_ceil(kv_target_min_tokens, page_size)))
     return plan_cache_budget(
         budget_bytes=budget_bytes,
         per_expert_bytes=per_expert_bytes,
@@ -196,4 +215,5 @@ def resolve_moe_cache_auto(
         kv_reserve_pages=kv_reserve_pages,
         max_slots=max_slots,
         min_slots=min_slots,
+        kv_min_pages=None if kv_min_tokens is None else div_ceil(kv_min_tokens, page_size),
     )

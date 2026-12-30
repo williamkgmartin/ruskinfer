@@ -55,7 +55,7 @@ def _generic_config(num_page_override=None):
     mc.linear_attention_group = lambda: None
     return SimpleNamespace(
         model_config=mc, page_size=16, dtype=SimpleNamespace(itemsize=2),
-        tp_info=SimpleNamespace(size=1), cache_type="radix",
+        tp_info=SimpleNamespace(size=1), shard_size=1, cache_type="radix",
         swa_full_tokens_ratio=1.0, swa_num_pages_override=None,
         num_page_override=num_page_override, max_running_req=4, max_seq_len=1024,
     )

@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -53,6 +54,8 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.
     timings: dict | None = None
+    # One [token, logprob, [[id, logprob], ...]] per entry of next_tokens; None unless requested.
+    logprobs: list | None = None
 
 
 @dataclass
@@ -106,6 +109,7 @@ class CacheRebuildResultMsg(BaseTokenizerMsg):
     num_pages: int = 0
     mamba_slots: int = 0
     num_swa_pages: int = 0
+    max_seq_len: int = 0  # longest prompt + output the engine accepts now
     error: str | None = None
 
 

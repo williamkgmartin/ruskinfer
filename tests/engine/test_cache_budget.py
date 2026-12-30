@@ -276,6 +276,8 @@ def test_mha_kv_cost_simple_full_attention():
         swa_num_pages_override = None
         model_config = StubModelConfig()
 
+        shard_size = 1
+
         class tp_info:
             size = 1
 
@@ -315,6 +317,8 @@ def test_engine_resolve_auto_moe_cache_size_maps_kwargs():
         swa_full_tokens_ratio = 0.2
         swa_num_pages_override = None
         model_config = StubModelConfig()
+
+        shard_size = 1
 
         class tp_info:
             size = 1
@@ -610,3 +614,67 @@ def test_moe_pool_flags_and_decode_batch_clamp():
     )
     _clamp_decode_batch_to_pools(config, [12, 16, 9])
     assert (config.max_running_req, config.cuda_graph_max_bs, config.cuda_graph_bs) == (1, 1, [1])
+
+
+# budget 1000 B, 100 B per expert, 10 B per KV page, at least 4 slots: 60 pages fit next to the minimum
+_TIGHT = dict(budget_bytes=1000, per_expert_bytes=100, cache_per_page=10, num_experts=4, total_experts=50,
+              prefill_overlap=False, max_slots=50)
+
+
+def test_kv_reserve_that_fits_is_kept_whole():
+    assert plan_cache_budget(**_TIGHT, kv_reserve_pages=50, kv_min_pages=20) == (5, 50, False)
+
+
+def test_kv_reserve_shrinks_to_what_fits_beside_the_minimum_experts():
+    assert plan_cache_budget(**_TIGHT, kv_reserve_pages=200, kv_min_pages=20) == (4, 60, False)
+    with pytest.raises(AssertionError, match="budget too small"):  # no floor given: the reserve is required
+        plan_cache_budget(**_TIGHT, kv_reserve_pages=200)
+
+
+def test_kv_reserve_does_not_shrink_below_its_floor():
+    with pytest.raises(AssertionError, match="budget too small"):
+        plan_cache_budget(**_TIGHT, kv_reserve_pages=200, kv_min_pages=61)
+
+
+@pytest.mark.parametrize("page_bytes, pages", [
+    (10, 200),   # cheap KV: half the budget holds more than the target, so the target is kept
+    (100, 50),   # half the budget holds 50 pages
+    (400, 20),   # expensive KV: the minimum wins over the half
+])
+def test_kv_target_takes_at_most_half_of_the_budget(page_bytes, pages):
+    size, got, _ = resolve_moe_cache_auto(
+        baseline_free=10_000, weights_bytes=0, memory_ratio=1.0, cache_per_page=page_bytes, fixed_cache_size=0,
+        per_expert_bytes=100, num_experts=4, total_experts=1000, prefill_overlap=False,
+        kv_reserve_tokens=200 * 64, page_size=64, kv_target_min_tokens=20 * 64,
+    )
+    assert got == pages and size == (10_000 - pages * page_bytes) // 100
+
+
+def test_engine_shrinks_a_kv_reserve_with_a_warning(monkeypatch):
+    """The engine's own rules: half the budget for a target, and the default 8192 tokens as the last resort."""
+    from freetoken.engine import engine as engine_module
+
+    warnings = []
+    monkeypatch.setattr(engine_module.logger, "warning_rank0", warnings.append)
+    monkeypatch.setattr(engine_module, "state_pool_bytes", lambda config: 0)
+    engine = engine_module.Engine.__new__(engine_module.Engine)
+    engine._weights_bytes = 0
+    engine._spec_budget = lambda config: (0, 0)
+    engine._pool_cls = SimpleNamespace(kv_cost=lambda config: (10, 0, 16, 0))  # 10 B per page of 16 tokens
+    banks = SimpleNamespace(sources={"w": [torch.zeros(4, 100, dtype=torch.uint8)] * 500})  # 100 B per expert
+
+    def resolve(budget, **config):
+        engine._baseline_free = budget
+        warnings.clear()
+        size, pages, _ = engine._resolve_auto_moe_cache_size(SimpleNamespace(
+            memory_ratio=1.0, moe_prefill_overlap=False, model_config=SimpleNamespace(num_experts=4, num_moe_layers=500),
+            **config), banks)
+        return size, pages, len(warnings)
+
+    assert resolve(40_000, kv_reserve_tokens=32_000) == (200, 2000, 0)
+    assert resolve(40_000, kv_reserve_tokens=32_000, kv_reserve_min_tokens=16_000) == (200, 2000, 0)
+    assert resolve(24_000, kv_reserve_tokens=32_000, kv_reserve_min_tokens=16_000) == (120, 1200, 1)
+    assert resolve(24_000, kv_reserve_tokens=32_000, kv_reserve_min_tokens=24_000) == (90, 1500, 1)
+    assert resolve(8_000, kv_reserve_tokens=16_000, kv_reserve_min_tokens=16_000) == (4, 760, 1)  # what 4 experts leave
+    with pytest.raises(AssertionError, match="budget too small"):  # not even 8192 tokens fit
+        resolve(5_000, kv_reserve_tokens=16_000)

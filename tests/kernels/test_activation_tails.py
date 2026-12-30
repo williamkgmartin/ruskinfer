@@ -42,11 +42,21 @@ def test_relative_error(kind, lo, hi):
     assert ulp <= 8, f"{kind}: {ulp:.1f} eps"
 
 
-@pytest.mark.parametrize("kind,lo", [("silu", -120.0), ("gelu", -15.0), ("gelu_tanh", -11.3)])
-def test_relative_error_with_large_up(kind, lo):
-    """act(gate) alone is subnormal at the low end, act(gate) * up is not."""
-    x, up = torch.linspace(lo, -1.0, 400001, dtype=torch.float32), 2.0 ** 60
+@pytest.mark.parametrize("kind,lo,up", [("silu", -120.0, 2.0 ** 60), ("gelu", -15.0, 2.0 ** 60),
+                                        ("gelu_tanh", -11.3, 2.0 ** 60), ("gelu_tanh", -12.5, 2.0 ** 120)])
+def test_relative_error_with_large_up(kind, lo, up):
+    """act(gate) alone is subnormal at the low end, act(gate) * up is not. Below ``lo`` the second factor goes subnormal too."""
+    x = torch.linspace(lo, -1.0, 400001, dtype=torch.float32)
     e = _exact(kind, x) * up
     assert e.abs().min() > torch.finfo(torch.float32).tiny
     ulp = ((_run(kind, x, up).to(F64) - e).abs() / e.abs()).max().item() / torch.finfo(torch.float32).eps
     assert ulp <= 8, f"{kind}: {ulp:.1f} eps"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("kind", ["silu", "gelu", "gelu_tanh"])
+def test_huge_gate_and_up_do_not_overflow(kind, dtype):
+    """act(gate) is 0 long before gate * up overflows."""
+    x = torch.tensor([-200.0, -1e10, -1e36, -1e38], dtype=dtype)
+    for up in (1e36, 1e38, -1e38):
+        assert (_run(kind, x, up) == 0).all(), up

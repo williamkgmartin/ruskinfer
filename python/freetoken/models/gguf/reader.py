@@ -8,12 +8,16 @@ packed bytes sit in the memory-mapped file).
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
+import gc
 import os
 import re
 import struct
+import sys
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -103,11 +107,82 @@ def _field_value(reader, name: str) -> Any:
     return field.contents()
 
 
+class _StringArrayField(NamedTuple):
+    """A string-array metadata field as one span of the file. ``contents()`` decodes it, like ``ReaderField.contents()``."""
+
+    offset: int
+    name: str
+    span: memoryview  # u64 length + bytes, repeated ``count`` times
+    count: int
+
+    def contents(self) -> list[str]:
+        out, at = [], 0
+        for _ in range(self.count):
+            (n,) = _U64.unpack_from(self.span, at)
+            at += 8 + n
+            out.append(str(self.span[at - n : at], "utf-8"))
+        return out
+
+
+_U64 = struct.Struct("<Q")
+
+
+def _compact_reader(model_path: str):
+    """A ``GGUFReader`` that keeps metadata arrays as spans of the file.
+
+    gguf-py makes two array objects per vocabulary entry and merge: ~790 MB and several seconds for a 250k-token
+    vocabulary, in every server process.
+    """
+    from freetoken.third_party import gguf
+    from freetoken.third_party.gguf import gguf_reader as base
+
+    kinds = gguf.GGUFValueType
+
+    class CompactReader(gguf.GGUFReader):
+        _nested = False  # inside an array of arrays, which stays with gguf-py's parser
+
+        def _get_field_parts(self, orig_offs, raw_type):
+            if self._nested or raw_type != kinds.ARRAY or self.byte_order != "I" or sys.byteorder != "little":
+                return super()._get_field_parts(orig_offs, raw_type)
+            item, count = self._get(orig_offs, np.uint32), self._get(orig_offs + 4, np.uint64)
+            n, start = int(count[0]), orig_offs + 12
+            if item[0] == kinds.ARRAY:
+                self._nested = True
+                try:
+                    return super()._get_field_parts(orig_offs, raw_type)
+                finally:
+                    self._nested = False
+            dtype = self.gguf_scalar_to_np.get(kinds(item[0]))
+            if n == 0 or n > base.GGUF_MAX_ARRAY_ELEMENTS or (dtype is None and item[0] != kinds.STRING):
+                return super()._get_field_parts(orig_offs, raw_type)
+            types = [kinds.ARRAY, kinds(item[0])]
+            if dtype is not None:
+                values = self._get(start, dtype, n)
+                if len(values) != n:
+                    raise ValueError(f"Array of {n} values exceeds the file size {self.data.nbytes}")
+                return 12 + int(values.nbytes), [item, count, values], [2], types
+            view, end, size = memoryview(self.data), start, self.data.nbytes
+            for _ in range(n):
+                if end + 8 > size:
+                    raise ValueError(f"String array exceeds the file size {size}")
+                (length,) = _U64.unpack_from(view, end)
+                if length > base.GGUF_MAX_STRING_LENGTH or end + 8 + length > size:
+                    raise ValueError(f"String length {length} exceeds the maximum or the file size {size}")
+                end += 8 + length
+            return end - orig_offs, [item, count, self.data[start:end]], [2], types
+
+        def _push_field(self, field, skip_sum=False):
+            # parts: key length, key, type, then the three from _get_field_parts (gguf-py's own string data starts at index 6)
+            if field.types == [kinds.ARRAY, kinds.STRING] and field.data == [5]:
+                field = _StringArrayField(field.offset, field.name, memoryview(field.parts[5]), int(field.parts[4][0]))
+            return super()._push_field(field, skip_sum)
+
+    return CompactReader(model_path)
+
+
 @functools.cache
 def _reader(model_path: str):
-    from freetoken.third_party import gguf
-
-    return gguf.GGUFReader(model_path)
+    return _compact_reader(model_path)
 
 
 @functools.cache
@@ -115,6 +190,20 @@ def load_gguf_metadata(model_path: str) -> dict[str, Any]:
     """All GGUF KV metadata as ``{field_name: python_value}`` (arrays -> lists)."""
     reader = _reader(model_path)
     return {name: field.contents() for name, field in reader.fields.items()}
+
+
+def release_gguf_metadata() -> None:
+    """Free the parsed headers once a process has started: one Python object per vocabulary entry, 0.8 GiB for Qwen4.
+
+    A later reader parses the file again; views of tensor data keep their own file mapping."""
+    if _reader.cache_info().currsize == 0:
+        return
+    _reader.cache_clear()
+    load_gguf_metadata.cache_clear()
+    gc.collect()
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, AttributeError):  # glibc only
+            ctypes.CDLL(None).malloc_trim(0)
 
 
 _SPLIT_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
@@ -175,6 +264,11 @@ def gguf_architecture(model_path: str) -> str:
     return str(arch)
 
 
+def gguf_context_length(model_path: str) -> int:
+    """The context length the model was trained for, or 0 when the file does not say. Reads one field: load_gguf_metadata would decode the whole tokenizer."""
+    return int(_field_value(_reader(model_path), f"{gguf_architecture(model_path)}.context_length") or 0)
+
+
 def gguf_tensor_names(model_path: str) -> set[str]:
     return {t.name for path in gguf_split_paths(model_path) for t in _reader(path).tensors}
 
@@ -189,6 +283,8 @@ __all__ = [
     "gguf_split_paths",
     "gguf_tensor_index",
     "load_gguf_metadata",
+    "release_gguf_metadata",
     "gguf_architecture",
+    "gguf_context_length",
     "gguf_tensor_names",
 ]

@@ -60,7 +60,9 @@ def _mul_sigmoid(x, z):
     b = tl.minimum(az, 80.0)
     e1 = libdevice.exp(-b)
     e2 = libdevice.exp(b - az)
-    return tl.div_rn(tl.where(z < 0, x * e1, x), 1.0 + e1 * e2), tl.where(z < 0, e2, 1.0)
+    tail = tl.where(z < 0, e2, 1.0)
+    x = tl.where(tail == 0.0, x * 0.0, x)  # the product is 0 whatever ``up`` is: keep x * up from overflowing to inf * 0
+    return tl.div_rn(tl.where(z < 0, x * e1, x), 1.0 + e1 * e2), tail
 
 
 @triton.jit
@@ -83,8 +85,8 @@ def _gelu_tanh(x):
     zl = tl.fma(m, s, -z) + m * sl + ml * s
     act, tail = _mul_sigmoid(x, z)
     s1, s2 = _mul_sigmoid(1.0, -z)
-    # beyond |z| = 128 sigmoid has saturated, and huge or infinite x would make the correction NaN
-    return act + tl.where(tl.abs(z) < 128.0, act * (s1 * s2) * zl, 0.0), tail
+    # beyond |z| = 256 the result is 0 or x, and huge or infinite x would make the correction NaN
+    return act + tl.where(tl.abs(z) < 256.0, act * (s1 * s2) * zl, 0.0), tail
 
 
 @triton.jit

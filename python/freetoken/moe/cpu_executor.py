@@ -98,6 +98,7 @@ def physical_core_cpus() -> list[int]:
         allowed = sorted(os.sched_getaffinity(0))
     except AttributeError:
         allowed = list(range(os.cpu_count() or 1))
+    rank, size = _CORE_SHARE
     reps: list[int] = []
     seen: set[str] = set()
     for cpu in allowed:
@@ -110,7 +111,16 @@ def physical_core_cpus() -> list[int]:
         if key not in seen:
             seen.add(key)
             reps.append(cpu)
-    return reps or allowed or [0]
+    return (reps[rank::size] if size <= len(reps) else reps) or allowed or [0]
+
+
+# (rank, size): expert-parallel processes compute at the same time, so each takes every size-th physical core
+_CORE_SHARE = (0, 1)
+
+
+def set_core_share(rank: int, size: int) -> None:
+    global _CORE_SHARE
+    _CORE_SHARE = (rank, size)
 
 
 def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:

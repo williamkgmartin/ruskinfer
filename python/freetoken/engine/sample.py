@@ -1,13 +1,17 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, NamedTuple
 
 import torch
 from freetoken.utils import is_sm90_supported, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+
+
+MIN_LOGPROB = -9999.0  # reported for a token of probability zero
 
 
 @dataclass
@@ -17,6 +21,33 @@ class BatchSamplingArgs:
     top_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
     penalties: list[tuple[int, torch.Tensor, float, float]] = field(default_factory=list)
+    # {batch row: alternatives wanted} of the requests that asked for logprobs
+    logprobs: dict[int, int] = field(default_factory=dict)
+
+
+class TokenLogprobs(NamedTuple):
+    """Host copies (valid once the step's copy event fired) for the requests in ``wanted``, ``width`` rows each."""
+
+    wanted: dict[int, int]     # batch row -> alternatives wanted
+    width: int                 # token rows per request: 1, or k+1 for a speculative verify
+    chosen: torch.Tensor       # [len(wanted) * width]
+    top_ids: torch.Tensor      # [len(wanted) * width, max alternatives]
+    top_logprobs: torch.Tensor
+
+    def entries(self, row: int, tokens: List[int]) -> list | None:
+        """``[token, logprob, [[id, logprob], ...]]`` per committed token of batch row ``row``; None if it asked for none."""
+        if row not in self.wanted:
+            return None
+        n = self.wanted[row]
+        start = list(self.wanted).index(row) * self.width
+        rows = slice(start, start + len(tokens))
+        return [
+            [token, chosen, [list(pair) for pair in zip(ids[:n], lps[:n])]]
+            for token, chosen, ids, lps in zip(
+                tokens, self.chosen[rows].tolist(), self.top_ids[rows].tolist(),
+                self.top_logprobs[rows].tolist(), strict=True,
+            )
+        ]
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -65,6 +96,9 @@ class Sampler:
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
         params = [r.sampling_params for r in batch.reqs]
         is_greedy = [p.is_greedy for p in params]
+        logprobs = {
+            row: p.logprobs for row, p in enumerate(params) if p.logprobs is not None
+        }
         penalties = []
         for row, req in enumerate(batch.reqs):
             p = req.sampling_params
@@ -78,7 +112,7 @@ class Sampler:
                 (row, req.output_token_counts, p.presence_penalty, p.frequency_penalty)
             )
         if all(is_greedy):
-            return BatchSamplingArgs(temperatures=None, penalties=penalties)
+            return BatchSamplingArgs(temperatures=None, penalties=penalties, logprobs=logprobs)
 
         MIN_P = MIN_T = 1e-6
         # Greedy outputs are selected explicitly in sample(); use neutral sampling
@@ -102,7 +136,8 @@ class Sampler:
             make_device_tensor(is_greedy, torch.bool, self.device) if any(is_greedy) else None
         )
         return BatchSamplingArgs(
-            temperatures, top_k=top_k, top_p=top_p, greedy_mask=greedy_mask, penalties=penalties
+            temperatures, top_k=top_k, top_p=top_p, greedy_mask=greedy_mask, penalties=penalties,
+            logprobs=logprobs,
         )
 
     @nvtx_annotate("Sampler")
@@ -128,6 +163,31 @@ class Sampler:
                     0, tokens[row : row + 1].long(), counts.new_ones(1)
                 )
             return tokens
+
+    def token_logprobs(
+        self, logits: torch.Tensor, args: BatchSamplingArgs, tokens: torch.Tensor, width: int = 1
+    ) -> TokenLogprobs | None:
+        """Log-probabilities under the raw ``logits`` [bs*width, V] of ``tokens`` [bs*width] and of the likeliest ids, for the requests that asked (None when none did). Queues the host copy on the current stream."""
+        if not args.logprobs:
+            return None
+        top_n = max(args.logprobs.values())
+        chosen, top_ids, top_logprobs = [], [], []
+        # one request at a time: the fp32 copy of a whole batch of vocab rows can outgrow a small card's headroom
+        for row in args.logprobs:
+            rows = slice(row * width, (row + 1) * width)
+            lp = torch.log_softmax(logits[rows].float(), dim=-1)
+            top = lp.topk(top_n, dim=-1)
+            chosen.append(lp.gather(1, tokens[rows].long().unsqueeze(1)).squeeze(1))
+            top_ids.append(top.indices)
+            top_logprobs.append(top.values)
+
+        def host(parts: list[torch.Tensor]) -> torch.Tensor:
+            t = torch.cat(parts)
+            if t.is_floating_point():
+                t = t.clamp_min(MIN_LOGPROB)  # JSON has no -inf
+            return t.to("cpu", non_blocking=True)
+
+        return TokenLogprobs(args.logprobs, width, host(chosen), host(top_ids), host(top_logprobs))
 
     def sample_verify(self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor) -> torch.Tensor:
         """One token per verify row as decode would sample it, ``drafts`` [bs, k] giving k+1 rows per request.

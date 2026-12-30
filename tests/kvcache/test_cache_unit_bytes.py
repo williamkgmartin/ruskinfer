@@ -296,6 +296,8 @@ def test_status_meta_includes_pools():
     eng = _mha_engine()
     eng.config = _config()
     eng.num_pages = 100
+    eng.max_seq_len = 8191
     meta = compute_cache_status_meta(eng)
     assert meta["pools"]["num_pages"] == 100
+    assert meta["max_seq_len"] == 8191
     assert meta["pools"]["page_size"] == 16

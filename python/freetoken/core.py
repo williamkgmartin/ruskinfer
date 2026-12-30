@@ -30,6 +30,9 @@ class SamplingParams:
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
+    # Log-probabilities of each generated token: None = off, n = the token itself plus the n
+    # likeliest alternatives. Read from the raw logits, before temperature, penalties, top-k and top-p.
+    logprobs: int | None = None
     # Per-request LoRA adapters: [[adapter_id, scale], ...] (freetoken/lora.py)
     lora: list = field(default_factory=list)
 
@@ -226,6 +229,8 @@ class Batch:
     prompt_admissions: List[Tuple[int, int, int]] = field(default_factory=list, init=False)
     # per-row hidden states a draft model reads from this forward; None when nothing reads them
     features: "FeatureSink | None" = field(default=None, init=False)
+    # [rows, width] activation from the previous pipeline stage; None on the first stage and without a pipeline
+    stage_input: torch.Tensor | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.rows_per_req is None and self.phase == "decode":

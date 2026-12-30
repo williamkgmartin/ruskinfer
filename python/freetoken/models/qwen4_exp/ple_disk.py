@@ -7,6 +7,8 @@ Hash windows are pure functions of ``req.input_ids`` + ``device_len`` (prefix hi
 from __future__ import annotations
 
 import os
+import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -121,6 +123,44 @@ def source_from_gguf(model_path: str) -> PleRowSource:
     return PleRowSource([info.path], [0], [info.offset], rows, nbytes, nbytes, 1.0, info.ggml_type, values)
 
 
+def warm_page_cache(source: PleRowSource, workers: int = 4, chunk: int = 1 << 20) -> threading.Thread:
+    """Read the table into the page cache in the background; until a row is there, a lookup reads it from disk (small
+    chunks keep it from waiting long behind these reads)."""
+    extent = (source.rows_per_extent - 1) * source.row_stride + source.row_bytes
+    spans = [
+        (source.paths[f], base + off, min(chunk, extent - off))
+        for f, base in zip(source.extent_file, source.extent_base) for off in range(0, extent, chunk)
+    ]
+
+    def read(span: tuple[str, int, int]) -> None:
+        path, off, n = span
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.preadv(fd, [bytearray(n)], off)
+        finally:
+            os.close(fd)
+
+    # daemon threads, not an executor: the interpreter waits for an executor's queue before it exits
+    todo = iter(spans)
+
+    def drain() -> None:
+        for span in todo:
+            read(span)
+
+    def run() -> None:
+        start = time.perf_counter()
+        readers = [threading.Thread(target=drain, name=f"ple-warm-{i}", daemon=True) for i in range(workers)]
+        for t in readers:
+            t.start()
+        for t in readers:
+            t.join()
+        logger.info(f"PLE table: {sum(n for *_, n in spans) / 2**30:.1f} GiB in the page cache after {time.perf_counter() - start:.0f} s")
+
+    thread = threading.Thread(target=run, name="ple-warm", daemon=True)
+    thread.start()
+    return thread
+
+
 def resolve_row_source(model_path: str) -> PleRowSource:
     """Pick the row source for a checkpoint; the seam where a repacked format would plug in."""
     from freetoken.models.gguf.reader import gguf_config_source
@@ -143,6 +183,7 @@ class DiskRowTable:
         max_graph_rows: int = 256,
         max_eager_tokens: int = 8192,
         dtype: torch.dtype = torch.bfloat16,
+        page_cache: bool = False,
     ) -> None:
         from freetoken.kernel.row_store import PleStore
         from freetoken.layers.quantization.ggml_types import float_dtype
@@ -166,7 +207,13 @@ class DiskRowTable:
                 f"PLE row source holds {source.total_rows} rows but the hash addresses {need}; incomplete checkpoint?"
             )
         cache_env = os.getenv(_CACHE_MB_ENV)
-        cache_mb = int(cache_env) if cache_env is not None else (256 if source.total_rows > 1_000_000 else 0)
+        cache_mb = int(cache_env) if cache_env is not None else (256 if source.total_rows > 1_000_000 and not page_cache else 0)
+        self._peer_sum = None
+        if not hasattr(PleStore, "share"):
+            raise RuntimeError(
+                "the compiled _row_store extension predates --ple-backend cached; "
+                "rebuild it with `python setup.py build_ext --inplace` (or reinstall the wheel)"
+            )
         self._store = PleStore(
             paths=list(source.paths),
             extent_file=list(source.extent_file),
@@ -180,6 +227,7 @@ class DiskRowTable:
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
             cache_mb=cache_mb,
+            page_cache=page_cache,
         )
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
@@ -215,9 +263,12 @@ class DiskRowTable:
         self._readback_event = torch.cuda.Event()
         sync = "wait-sync" if self._wait_sync else "launch-gating"
         logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}")
+        # Turing's launch queue holds between 6000 and 8192 kernels even for an uploaded graph: a longer launch blocks
+        # until the graph's own WAIT is released, so the fill must not wait for the launch to return
+        launch_can_block = torch.version.hip is not None or torch.cuda.get_device_capability(self._device)[0] < 8
         self._worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-fill")
-            if self._wait_sync and torch.version.hip is not None else None
+            if self._wait_sync and launch_can_block else None
         )
         self._pending: Future | None = None
         self._failed = False
@@ -241,7 +292,7 @@ class DiskRowTable:
         def _complete() -> None:
             self._fill_decode(histories, bs, rows)
 
-        # Like Engram, release HIP's WAIT independently of a queue-blocked graph launch.
+        # Like Engram, release the WAIT independently of a queue-blocked graph launch.
         self._pending = self._worker.submit(_complete)
 
     def _await_pending(self) -> None:
@@ -260,6 +311,12 @@ class DiskRowTable:
         worker = getattr(self, "_worker", None)
         if worker is not None:
             worker.shutdown(wait=False)
+
+    def share_reads(self, peer_sum, rank: int, size: int) -> None:
+        """Expert parallelism: every rank reads its share of each token's rows, and ``lookup`` sums them over the GPUs."""
+        assert peer_sum.width == self.heads * self.head_dim, (peer_sum.width, self.heads, self.head_dim)
+        self._store.share(rank, size)
+        self._peer_sum = peer_sum
 
     # ---------------- host side (engine thread, before the forward launches) ----------------
 
@@ -290,7 +347,7 @@ class DiskRowTable:
 
     def host_fill_batch(self, batch: Batch, use_graph: bool):
         """Stage this batch's rows; returns the deferred fill for wait-sync without a worker."""
-        if torch.version.hip is not None:
+        if self._worker is not None:
             self._await_pending()
             if self._failed:
                 raise RuntimeError("PLE disk table failed; recreate the engine before dispatch")
@@ -336,7 +393,9 @@ class DiskRowTable:
             try:
                 yield
             except BaseException:
-                self._failed = True
+                # an eager forward has no WAIT pending; after a failed launch the flag may be set with none to consume it
+                if use_graph:
+                    self._failed = True
                 raise
             finally:
                 try:
@@ -381,6 +440,8 @@ class DiskRowTable:
         if self.scale != 1.0:
             values = values * self.scale
         values = values.view(*row_ids.shape[:-1], -1)
+        if self._peer_sum is not None:
+            values = self._peer_sum.sum(values.float()).to(self.dtype)
         if out is None:
             return values
         out.copy_(values)

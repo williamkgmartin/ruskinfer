@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import multiprocessing as mp
@@ -158,6 +159,9 @@ def tokenize_worker(
         tokenizer, load_eos_token_ids(tokenizer_path, tokenizer)
     )
 
+    from freetoken.models.gguf.reader import release_gguf_metadata
+
+    release_gguf_metadata()
     if ack_queue is not None:
         ack_queue.put(f"Tokenize server {tokenizer_id} is ready")
 
@@ -197,6 +201,7 @@ def tokenize_worker(
                             num_pages=m.num_pages,
                             mamba_slots=m.mamba_slots,
                             num_swa_pages=m.num_swa_pages,
+                            max_seq_len=m.max_seq_len,
                             error=m.error,
                         )
                     )
@@ -245,6 +250,7 @@ def tokenize_worker(
                         swa_total_tokens=msg.swa_total_tokens,
                         gpu_mem_bytes=msg.gpu_mem_bytes,
                         timings=msg.timings,
+                        logprobs=detokenize_manager.logprob_entries(msg),
                     )
                     for msg, reply in zip(detokenize_msg, replies, strict=True)
                 ]

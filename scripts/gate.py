@@ -567,14 +567,28 @@ def machine_digest() -> str:
                                       other_checkouts(), sorted(settings().items())]).encode()).hexdigest()
 
 
+def as_path(value: str) -> Path | None:
+    """An existing file or folder that a setting names, seen from the repo, where the steps run."""
+    try:
+        path = (ROOT / Path(value).expanduser()).resolve()
+        return path if value and path.exists() else None
+    except (OSError, RuntimeError, ValueError):  # too long, unknown ~user, NUL byte: not a path
+        return None
+
+
 def models_digest(model: str) -> str:
     """Name, size and time of every file where tests look for models, or that a setting points to."""
-    values = [Path(v) for k, v in settings().items() if v.startswith(("/", "~")) and ":" not in v]
-    paths = [p.expanduser() for p in values if p.expanduser().is_file()]
-    dirs = MODEL_DIRS + [Path(v).expanduser() for k, v in settings().items()
-                         if k.startswith(("RUSKIN", "FREETOKEN_")) and v.startswith(("/", "~")) and len(v) > 1]
-    if model:
-        dirs.append(Path(model).parent)
+    whole_disk = {Path("/"), Path.home().resolve(), *Path.home().resolve().parents}  # too much to walk
+    ours = [as_path(v) for k, v in settings().items() if k.startswith(("RUSKIN", "FREETOKEN_"))]
+    others = [as_path(v) for v in settings().values() if v.startswith(("/", "~")) and ":" not in v]
+    paths = [p for p in [*ours, *others, as_path(model)] if p and p.is_file()]
+    dirs = MODEL_DIRS + [p for p in ours if p and p not in whole_disk]
+    if as_path(model):  # and what lies next to it: other shards, mmproj. Next to a link, not to what it points to
+        beside = (ROOT / Path(model).expanduser()).parent
+        if beside.resolve() in whole_disk:
+            paths += [p for p in beside.iterdir() if p.is_file()]
+        else:
+            dirs.append(beside)
     for top in dirs:
         if top.is_dir():
             for where, subdirs, names in os.walk(top):
