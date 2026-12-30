@@ -631,10 +631,6 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
-        if host_kv := _host_kv_bytes(config):
-            from freetoken.kvcache.host_kv import claim_host_kv
-
-            claim_host_kv(host_kv)
             if config.expert_parallel_size > 1 and hasattr(self.model, "share_host_reads"):
                 self.model.share_host_reads(
                     lambda width: PeerSum(
@@ -642,6 +638,10 @@ class Engine:
                     ),
                     config.tp_info.rank, config.tp_info.size,
                 )
+        if host_kv := _host_kv_bytes(config):
+            from freetoken.kvcache.host_kv import claim_host_kv
+
+            claim_host_kv(host_kv)
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if config.lockstep:
