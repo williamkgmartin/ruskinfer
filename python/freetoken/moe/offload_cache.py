@@ -1205,6 +1205,7 @@ class OffloadMoeCache:
     def ensure_experts(self, layer_id: int, expert_ids: torch.Tensor) -> None:
         from freetoken.moe.offload_kernels import ensure_experts
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         if self.collect_decode_freq:
             # ``expert_ids`` still holds raw expert ids here (the kernel rewrites them to
             # slot ids in place), so snapshot the routing histogram before that happens.
@@ -1254,6 +1255,7 @@ class OffloadMoeCache:
         takes a share of the misses and the split routes are returned, as from :meth:`ensure_experts_hybrid`."""
         from freetoken.moe.offload_kernels import ensure_experts_prefill
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         self._pending_fetch_cap = None
@@ -1274,6 +1276,7 @@ class OffloadMoeCache:
         Returns the routes split between GPU and CPU (:class:`freetoken.moe.offload_kernels.HybridRoutes`)."""
         from freetoken.moe.offload_kernels import ensure_experts_hybrid
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         if self.collect_decode_freq:
             ids = expert_ids.reshape(-1).long()
             self.decode_freq[layer_id].scatter_add_(0, ids.clamp_min(0), (ids >= 0).long())
@@ -1291,6 +1294,7 @@ class OffloadMoeCache:
         """:meth:`ensure_experts` for routes that may be inactive (-1), which stay -1."""
         from freetoken.moe.offload_kernels import ensure_experts_hybrid
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         cap = None
         if layer_id in self.locked_hybrid:
             cap = self.locked_fetch.max_fetch
@@ -1330,6 +1334,11 @@ class OffloadMoeCache:
         return bool(self._lendable)
 
     @property
+    def lendable_bank_bytes(self) -> int:
+        """GPU bytes of the banks that torch's allocator does not know of."""
+        return sum(buffer.mapped_bytes for buffer in self._lendable)
+
+    @property
     def slots_lent(self) -> bool:
         return any(buffer.lent for buffer in self._lendable)
 
@@ -1353,6 +1362,10 @@ class OffloadMoeCache:
         torch.cuda.empty_cache()  # the chunk's activations
         for buffer in self._lendable:
             buffer.restore()
+        for k in range(len(self.banks)):
+            if pad := self._pad_bytes[0][k]:  # the kernels read past the last slot
+                end = self.cache_size * self._row_bytes[0][k]
+                self.banks[k][1][end : end + pad].zero_()
 
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0

@@ -56,7 +56,7 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--max-output-tokens` | 32768 | Default output budget for requests that omit one |
 | `--max-seq-len-override` | from checkpoint | Max sequence length |
 | `--max-prefill-length` | 8192 | Chunked-prefill chunk size in tokens; with offloaded experts see [performance/prefill.md](performance/prefill.md) |
-| `--max-long-prefill-length` | 0 (off) | Chunk size for prompts longer than one `--max-prefill-length` chunk, on memory borrowed from the expert cache ([details](performance/prefill.md#copy-bound-cut-the-pcie-time)). `ruskin-serve` sets 8192 on GPUs with up to 24 GB of free VRAM, unless you pass `--max-prefill-length` |
+| `--max-long-prefill-length` | 0 (off) | Chunk size while more than `--max-prefill-length` prompt tokens are waiting (one long prompt or several), on memory borrowed from the expert cache ([details](performance/prefill.md#copy-bound-cut-the-pcie-time)). `ruskin-serve` sets 8192 on GPUs with up to 24 GB of free VRAM, unless you pass `--max-prefill-length` |
 | `--cuda-graph-max-bs`, `--graph` | = max running requests | Max batch size captured as CUDA graphs |
 | `--decode-log-interval` | 40 | Scheduler status line every N decode steps |
 

@@ -47,9 +47,8 @@ def _unmap(ptr: int, nbytes: int) -> None:
     _call("cuMemUnmap", C.c_uint64(ptr), C.c_size_t(nbytes))
 
 
-def _free(ptr: int, size: int, mapped: dict[int, int]) -> None:
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+def _free(device: int, ptr: int, size: int, mapped: dict[int, int]) -> None:
+    torch.cuda.synchronize(device)
     for offset, nbytes in mapped.items():
         _unmap(ptr + offset, nbytes)
     mapped.clear()
@@ -69,7 +68,7 @@ class LendableBuffer:
         _call("cuMemAddressReserve", C.byref(address), C.c_size_t(self._size), C.c_size_t(0), C.c_uint64(0), C.c_uint64(0))
         self._ptr = address.value
         self._mapped: dict[int, int] = {}  # offset -> bytes
-        self.free = weakref.finalize(self, _free, self._ptr, self._size, self._mapped)
+        self.free = weakref.finalize(self, _free, self._location.id, self._ptr, self._size, self._mapped)
         self.free.atexit = False  # the driver is going away with the process
         try:
             self._map(0, self._keep)
@@ -84,6 +83,10 @@ class LendableBuffer:
     @property
     def lendable_bytes(self) -> int:
         return self._size - self._keep
+
+    @property
+    def mapped_bytes(self) -> int:
+        return sum(self._mapped.values())
 
     @property
     def lent(self) -> bool:

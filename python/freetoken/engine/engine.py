@@ -1559,6 +1559,11 @@ class Engine:
                 and num_swa_pages is None):
             return
 
+        if moe_cache_size is None and self.moe_offload_cache is not None and self.moe_offload_cache.slots_lent:
+            # left by a long prompt that was the last work: the graph capture below runs decode steps on these slots
+            # (a new cache size drops the loan with the old cache)
+            self.moe_offload_cache.restore_slots()
+
         # 0a. Geometry prevalidation BEFORE any destructive free. An invalid target (moe
         #     slots on a model with no offload cache, moe below num_experts / above the
         #     marlin cap, non-positive pages, or too few GDN slots to run) must reject

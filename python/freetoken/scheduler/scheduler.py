@@ -653,7 +653,8 @@ class Scheduler(SchedulerIOMixin):
         pool: weights + KV + MoE cache + graphs). 0 on CPU. Cheap, no device sync."""
         if self.device.type != "cuda":
             return 0
-        return torch.cuda.memory_reserved(self.device)
+        moe = getattr(getattr(self, "engine", None), "moe_offload_cache", None)
+        return torch.cuda.memory_reserved(self.device) + getattr(moe, "lendable_bank_bytes", 0)
 
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
         if isinstance(msg, BatchBackendMsg):

@@ -164,3 +164,111 @@ def test_the_loan_covers_what_the_larger_chunk_needs():
     assert plan_slot_lending(config, free, 8192, slot, 5) == (0, 0)
     assert plan_slot_lending(config, free, 2048, slot, 1385) == (0, 0)
     assert plan_slot_lending(config, 80 << 30, 8192, slot, 1385) == (8192, 0)  # the usual headroom is enough
+
+
+@needs_gpu
+@pytest.mark.parametrize("tokens", [40, 300])
+def test_a_short_chunk_streams_while_slots_are_lent(tokens):
+    """--max-prefill-length may be below the limit under which a prompt loads single experts into any slot."""
+    source = _banks("bf16")
+    layers, cache = _layers("bf16", *source, True, overlap=True, slots=SLOTS, lendable=LENT)
+    plain, _ = _layers("bf16", *source, False, overlap=True, slots=SLOTS)
+    cache.lend_slots()
+    for l in range(len(layers)):
+        x, w, ids = _inputs(tokens, l)
+        got = layers[l]._prefill_routed(x.clone(), w.clone(), ids.clone())
+        assert _error(got, plain[l]._prefill_routed(x.clone(), w.clone(), ids.clone())) < 0.06
+    with pytest.raises(AssertionError, match="lent"):  # not a GPU fault
+        layers[0]._decode_routed(*_inputs(4, 0))
+
+
+@needs_gpu
+def test_the_pad_behind_the_last_slot_is_zero_again():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    rows, tail, slots, experts = 4096, 512, 2048, 16
+    sources = {"gate_up": [torch.ones(experts, 1, rows, dtype=torch.uint8).pin_memory()], "down": [torch.ones(experts, 1, rows, dtype=torch.uint8).pin_memory()]}
+    cache = OffloadMoeCache(num_layers=1, num_experts=experts, cache_size=slots, device=torch.device("cuda"), lendable_slots=slots - 2 * experts)
+    cache.set_bank_sources(sources, row_tail_bytes={k: [tail] for k in sources})
+    cache.lend_slots()
+    dirty = cache._lendable[0].restore
+
+    def restore():
+        dirty()
+        cache.banks[0][1].fill_(9)  # the driver promises nothing about new memory
+
+    cache._lendable[0].restore = restore
+    cache.restore_slots()
+    assert not cache.banks[0][1][slots * rows : slots * rows + tail].any()
+
+
+_SERVE = """
+import json, sys, torch
+from freetoken.core import SamplingParams
+from freetoken.engine import cache_budget
+from freetoken.llm import LLM
+from freetoken.scheduler.scheduler import Scheduler
+
+model, lent = sys.argv[1], int(sys.argv[2])
+cache_budget.plan_slot_lending = lambda config, free, wanted, slot, spare: (wanted, lent)  # a tiny model fits any chunk
+batches = []  # (prompt tokens computed or 0, slots lent) of every batch that runs
+prepare = Scheduler._prepare_batch
+def record(self, batch):
+    tokens = sum(r.extend_len for r in batch.reqs) if batch.is_prefill else 0
+    batches.append((tokens, self.engine.moe_offload_cache.slots_lent))
+    return prepare(self, batch)
+Scheduler._prepare_batch = record
+llm = LLM(model_path=model, dtype=torch.bfloat16, use_dummy_weight=True, max_running_req=2, moe_strategy="offload", moe_cache_size=400,
+          attention_backend="qsa_sparse", cuda_graph_max_bs=2, max_extend_tokens=64, max_long_extend_tokens=128)
+cache = llm.engine.moe_offload_cache
+ids = torch.randint(1000, 90000, (300,), generator=torch.Generator().manual_seed(0)).tolist()
+def ask(prompt, n):
+    return llm.generate([prompt], SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True))[0]["token_ids"]
+out = {"budget": llm.prefill_budget, "short": ask(ids[:20], 8)}
+out["long"] = ask(ids, 12)             # 128 + 128 + 44
+out["cached"] = ask(ids + [5, 6], 4)
+out["last"] = ask(ids[100:], 1)        # 128 + 72, and nothing follows
+out["idle_lent"] = cache.slots_lent
+out["bytes"] = llm._gpu_mem_bytes() - torch.cuda.memory_reserved()
+llm.rebuild_cache(num_pages=llm.engine.num_pages - 1)
+out["rebuilt_lent"] = cache.slots_lent
+out["again"] = ask(ids, 12)
+out["batches"] = batches
+json.dump(out, open(sys.argv[3], "w"))
+"""
+
+
+@needs_gpu
+def test_a_server_lends_for_long_prompts_only(tmp_path):
+    import importlib.util
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    path = os.path.join(os.path.dirname(__file__), "..", "spec", "test_verify_contract.py")
+    spec = importlib.util.spec_from_file_location("_verify_contract", path)
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    model = contract._tiny_model(str(tmp_path / "model"), "qwen4_exp")
+    words = Tokenizer(models.WordLevel({"<unk>": 0, "<eos>": 1}, unk_token="<unk>"))
+    PreTrainedTokenizerFast(tokenizer_object=words, unk_token="<unk>", eos_token="<eos>").save_pretrained(model)
+
+    def serve(lent):
+        out = tmp_path / f"{lent}.json"
+        run = subprocess.run([sys.executable, "-c", _SERVE, model, str(lent), str(out)], capture_output=True, text=True, timeout=600)
+        assert run.returncode == 0, run.stderr[-3000:]
+        return json.loads(out.read_text())
+
+    lending, plain = serve(336), serve(0)
+    assert lending["budget"] == plain["budget"] == 128
+    assert not any(lent for _, lent in plain["batches"]) and not plain["idle_lent"]
+    assert all(lent == (tokens > 64) for tokens, lent in lending["batches"]), lending["batches"]
+    computed = [tokens for tokens, _ in lending["batches"]]
+    assert computed == [tokens for tokens, _ in plain["batches"]] and {0, 20, 128, 44} <= set(computed), computed
+    assert lending["idle_lent"] and not lending["rebuilt_lent"] and lending["bytes"] > 0
+    for key in ("short", "long", "cached", "last", "again"):
+        assert lending[key] == plain[key], key
