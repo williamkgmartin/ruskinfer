@@ -582,7 +582,13 @@ def models_digest(model: str) -> str:
     ours = [as_path(v) for k, v in settings().items() if k.startswith(("RUSKIN", "FREETOKEN_"))]
     others = [as_path(v) for v in settings().values() if v.startswith(("/", "~")) and ":" not in v]
     paths = [p for p in [*ours, *others, as_path(model)] if p and p.is_file()]
-    dirs = MODEL_DIRS + [p for p in [*ours, as_path(model) and as_path(model).parent] if p and p not in whole_disk]
+    dirs = MODEL_DIRS + [p for p in ours if p and p not in whole_disk]
+    if as_path(model):  # and what lies next to it: other shards, mmproj. Next to a link, not to what it points to
+        beside = (ROOT / Path(model).expanduser()).parent
+        if beside.resolve() in whole_disk:
+            paths += [p for p in beside.iterdir() if p.is_file()]
+        else:
+            dirs.append(beside)
     for top in dirs:
         if top.is_dir():
             for where, subdirs, names in os.walk(top):

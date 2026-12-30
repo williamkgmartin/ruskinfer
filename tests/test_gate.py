@@ -345,14 +345,29 @@ def test_a_setting_that_is_no_path_is_ignored(repo, value):
     assert repo.as_path(value) is None
 
 
-def test_a_model_in_the_home_folder_does_not_walk_it(repo, monkeypatch, tmp_path):
-    (tmp_path / "m.gguf").write_bytes(b"1")
+def test_a_model_in_the_home_folder_counts_its_shards_without_walking_home(repo, monkeypatch, tmp_path):
+    for n in "12":
+        (tmp_path / f"m-{n}.gguf").write_bytes(b"1")
     monkeypatch.setenv("HOME", str(tmp_path))
     walked = []
     monkeypatch.setattr(repo.os, "walk", lambda top: walked.append(Path(top)) or iter(()))
-    before = repo.models_digest(str(tmp_path / "m.gguf"))
-    (tmp_path / "m.gguf").write_bytes(b"22")
-    assert repo.models_digest(str(tmp_path / "m.gguf")) != before and tmp_path not in walked
+    before = repo.models_digest(str(tmp_path / "m-1.gguf"))
+    (tmp_path / "m-2.gguf").write_bytes(b"22")
+    assert repo.models_digest(str(tmp_path / "m-1.gguf")) != before and tmp_path not in walked
+
+
+def test_the_files_next_to_a_linked_model_count(repo, tmp_path):
+    for d in ("a", "b", "links"):
+        (tmp_path / d).mkdir()
+    for d, n in (("a", "m-1.gguf"), ("b", "m-2.gguf")):
+        (tmp_path / d / n).write_bytes(b"1")
+        (tmp_path / "links" / n).symlink_to(tmp_path / d / n)
+    seen = [repo.models_digest(str(tmp_path / "links/m-1.gguf"))]
+    (tmp_path / "b/m-2.gguf").write_bytes(b"22")
+    seen.append(repo.models_digest(str(tmp_path / "links/m-1.gguf")))
+    (tmp_path / "links/mmproj.gguf").write_bytes(b"1")
+    seen.append(repo.models_digest(str(tmp_path / "links/m-1.gguf")))
+    assert len(set(seen)) == 3
 
 
 def test_an_empty_or_root_setting_does_not_walk_the_disk(repo, monkeypatch):
