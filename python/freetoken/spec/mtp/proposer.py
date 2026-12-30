@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """MTPProposer: drafts with the checkpoint's own MTP layer, one draft token per chained forward."""
 
 from __future__ import annotations

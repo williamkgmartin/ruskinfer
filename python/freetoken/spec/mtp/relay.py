@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Per-request draft state carried from one step to the next, by page-table row."""
 
 from __future__ import annotations

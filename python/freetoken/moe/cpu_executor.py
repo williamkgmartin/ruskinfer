@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Python wrapper around the ``_cpu_moe`` C++ executor (--moe-strategy cpu).
 
 Owns the persistent CPU worker pool and one pinned IO block of ``max_tokens`` rows that

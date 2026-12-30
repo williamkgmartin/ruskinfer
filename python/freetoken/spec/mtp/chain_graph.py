@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """MTP drafting as one CUDA graph per batch size: the chain's k-1 draft decode steps, and the read-only shared draft's k steps over the target's cache, with each step's metadata and KV slots built on the device."""
 
 from __future__ import annotations

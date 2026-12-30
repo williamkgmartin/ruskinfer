@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """The draft side of speculative decoding: what every proposer declares and implements, and the engine state it may touch."""
 
 from __future__ import annotations
