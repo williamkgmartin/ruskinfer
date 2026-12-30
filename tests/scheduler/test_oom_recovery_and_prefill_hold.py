@@ -87,6 +87,23 @@ def test_prefill_activation_reserve_scales_with_prefill_and_graphs():
     assert prefill_activation_reserve_bytes(cfg_24gb, int(23.5 * (1 << 30)), 0.92) == 0
 
 
+@pytest.mark.parametrize("dtype,tokens,peak_mib", [
+    (torch.bfloat16, 2048, 346), (torch.bfloat16, 4096, 692), (torch.float16, 2048, 427), (torch.float16, 4096, 855),
+])
+@pytest.mark.parametrize("free_gib,ratio", [(7.6, 0.90), (10.28, 0.92), (11.8, 0.92)])
+def test_headroom_covers_the_measured_prefill_peak(dtype, tokens, peak_mib, free_gib, ratio):
+    """Peaks of 12-13K-token prompts on Qwen4-35B-A3B with MTP. A 4096-token chunk in fp16 ran out of VRAM on a T4 limited to
+    10.5 and 12 GB: after three CUDA graphs (140 MiB) and 50 MiB of untracked buffers, 780 MiB were left."""
+    mc = SimpleNamespace(hidden_size=2048, moe_intermediate_size=512, num_experts=256, num_experts_per_tok=8, is_moe=True,
+                         qwen4_args=SimpleNamespace(hc_count=4))
+    cfg = SimpleNamespace(max_extend_tokens=tokens, cuda_graph_max_bs=4, cuda_graph_bs=None, max_running_req=4,
+                          dtype=dtype, model_config=mc)
+    baseline = int(free_gib * (1 << 30))
+    headroom = prefill_activation_reserve_bytes(cfg, baseline, ratio) + (1 - ratio) * baseline
+    allocator_slack = 70  # MiB the caching allocator held above the peak
+    assert headroom >= (peak_mib + allocator_slack + 190) * (1 << 20)
+
+
 def test_oom_error_response_returns_503():
     resp = _reply_error_response("CUDA out of memory", OUT_OF_MEMORY)
     assert resp.status_code == 503

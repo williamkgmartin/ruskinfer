@@ -28,6 +28,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 ### Fixed
 - Reading a GGUF file no longer creates an object per vocabulary entry and merge. For Qwen4 that saves about 790 MB of RAM and several seconds of start-up in each server process.
 - `ruskin-serve` now reserves KV cache for the whole context it announces. It announced 16,640 tokens or more but kept room for 8,192, so longer prompts were refused with `prompt is too long`. The reserve takes expert-cache slots; `--kv-reserve-tokens 8192` gives the old split.
+- The VRAM kept free for prefill counts Qwen4's four residual streams and fp16's extra buffers. Turing GPUs with 10 to 12 GB of VRAM free ran out on prompts of several thousand tokens, failed that request and continued with a smaller cache.
 - A KV reserve above 8,192 tokens that does not fit next to the smallest expert cache now shrinks, with a warning, instead of stopping the start-up.
 - `/v1/models` and `/v1/stats` report the longest request (prompt + output) the engine accepts, also after a cache rebuild, instead of the configured ceiling.
 - Gated delta rule prefill (Qwen3.5, Qwen4) keeps its intermediates in fp32 and sums the gates in fp64, instead of rounding them to the model's 16-bit dtype. The relative error of the recurrent state goes from 4e-3 to 2e-7 (bf16, 4096 tokens). Outputs change slightly. The kernel takes 2.9x as long and a third more scratch memory; Qwen4-35B-A3B on an 8 GB GPU gets its first token under 1% later.

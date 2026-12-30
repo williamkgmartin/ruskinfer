@@ -6,12 +6,10 @@ measured quantities, so it is unit-testable without a device.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import torch
 
 from freetoken.utils import div_ceil
 
-if TYPE_CHECKING:
-    import torch
 
 
 def layer_bank_bytes(sources: dict[str, "list[torch.Tensor]"]) -> list[list[int]]:
@@ -67,9 +65,13 @@ def prefill_activation_reserve_bytes(
         or getattr(mc, "intermediate_size", 0)
         or hidden
     )
-    # Peak prefill working activations: attention QKV/output/residual + MoE expanded buffers
-    attn_bytes = 16 * max_extend * hidden * dtype_bytes
-    moe_bytes = (2 * max_extend * top_k * (hidden + moe_inter) * dtype_bytes) if is_moe else (
+    # Peak prefill working activations: attention QKV/output/residual, old + new hyper-connection streams, MoE expanded
+    # buffers (one more copy in fp16, whose rows are scaled in fp32). Qwen4 with MTP peaks at 173 KiB per token in bf16
+    # and 214 in fp16; this gives 176 and 216.
+    hc_count = getattr(getattr(mc, "qwen4_args", None), "hc_count", 0) or 0
+    attn_bytes = (16 + 2 * hc_count) * max_extend * hidden * dtype_bytes
+    moe_copies = 3 if dtype == torch.float16 else 2
+    moe_bytes = (moe_copies * max_extend * top_k * (hidden + moe_inter) * dtype_bytes) if is_moe else (
         4 * max_extend * moe_inter * dtype_bytes
     )
     # CUDA graph capture + Triton / allocator cushion
