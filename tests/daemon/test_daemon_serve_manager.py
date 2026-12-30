@@ -438,13 +438,13 @@ def test_crash_is_reaped_and_reported_without_stop(tmp_path):
     res = mgr.start("m", 1919, [])
     # Simulate an unexpected crash (OOM): the child dies with no stop() call.
     sp.by_pid(res["pid"]).die(1, "exited")
-    assert wait_until(lambda: mgr.status()["running"] is False)
+    # The exit line comes last: the serve's own output is drained first, after "running" turns false.
+    assert wait_until(lambda: any("exited with code 1" in r["text"] for r in ring.since(0)[0]))
     st = mgr.status()
+    assert st["running"] is False
     assert st["lastExitCode"] == 1
     assert st["lastExitReason"] == "exited"  # NOT "stopped" — it was a crash
     assert store.load() is None  # dead serve is not left adoptable
-    texts = " ".join(r["text"] for r in ring.since(0)[0])
-    assert "exited with code 1" in texts
 
 
 def test_crash_persists_last_observed_degraded_receipt(tmp_path):

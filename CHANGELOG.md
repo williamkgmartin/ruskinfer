@@ -11,6 +11,8 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 - Gated delta rule prefill (Qwen3.5, Qwen4) keeps its intermediates in fp32 and sums the gates in fp64, instead of rounding them to the model's 16-bit dtype. The relative error of the recurrent state goes from 4e-3 to 2e-7 (bf16, 4096 tokens). Outputs change slightly. The kernel takes 2.9x as long and a third more scratch memory; Qwen4-35B-A3B on an 8 GB GPU gets its first token under 1% later.
 - ggml quantized matmuls no longer return inf when the sum of 32 neighbouring activations exceeds 65504 (Q4_0, Q4_1, Q5_0, Q5_1; Q2_K, Q4_K and Q5_K at larger batches). Results for ordinary activations do not change.
 - RMS norm, L2 norm, gated RMS norm and the shared-expert gate accept an empty batch.
+- Swish and GELU no longer return 0 for very negative gates (GELU below about -13) where the product with the other half is still a normal number.
+- Sigmoid MoE routers with renormalised weights no longer shrink them when all selected scores are tiny (sum below about 1e-12).
 
 ## [0.2.0] - 2026-12-23
 
