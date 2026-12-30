@@ -59,8 +59,9 @@ def _router_select_kernel(
         # underflows. There a score is exp(logit) up to a common factor (sqrt(softplus): exp(logit / 2)).
         total = tl.sum(picked_w)
         lw = picked_raw * (0.5 if SCORE == 2 else 1.0)
-        tiny = tl.exp(lw - tl.max(lw))
-        picked_w = tl.where(total >= 1e-12, picked_w / (total + 1e-20), tiny / tl.sum(tiny))
+        top = tl.max(lw)
+        tiny = tl.exp(lw - tl.where(top > float("-inf"), top, 0.0))  # all -inf: zeros, not NaN
+        picked_w = tl.where(total >= 1e-12, picked_w / (total + 1e-20), tiny / tl.maximum(tl.sum(tiny), 1e-30))
     picked_w = picked_w * route_scale
     tl.store(w_ptr + t * stride_w + slots, picked_w, mask=slots < TOPK)
     tl.store(id_ptr + t * stride_id + slots, picked_id, mask=slots < TOPK)

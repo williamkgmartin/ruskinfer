@@ -45,7 +45,7 @@ def test_relative_error(kind, lo, hi):
 @pytest.mark.parametrize("kind,lo,up", [("silu", -120.0, 2.0 ** 60), ("gelu", -15.0, 2.0 ** 60),
                                         ("gelu_tanh", -11.3, 2.0 ** 60), ("gelu_tanh", -12.5, 2.0 ** 120)])
 def test_relative_error_with_large_up(kind, lo, up):
-    """act(gate) alone is subnormal at the low end, act(gate) * up is not."""
+    """act(gate) alone is subnormal at the low end, act(gate) * up is not. Below ``lo`` the second factor goes subnormal too."""
     x = torch.linspace(lo, -1.0, 400001, dtype=torch.float32)
     e = _exact(kind, x) * up
     assert e.abs().min() > torch.finfo(torch.float32).tiny

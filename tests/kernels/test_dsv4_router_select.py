@@ -65,3 +65,12 @@ def test_normalized_weights_sum_to_one_for_very_negative_logits(score_func, shif
     picked = scores.double().gather(1, ids.cpu().long())
     want = (picked * (0.5 if score_func == "sqrtsoftplus" else 1.0)).softmax(-1)
     torch.testing.assert_close(w.cpu().double(), want, atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("score_func", ["sqrtsoftplus", "sigmoid"])
+def test_all_masked_logits_give_zero_weights(score_func):
+    from freetoken.kernel.triton.dsv4.router import router_select
+
+    scores = torch.full((1, 8), float("-inf"), device="cuda")
+    w, _ = router_select(scores, torch.zeros(8, device="cuda"), 6, score_func=score_func, normalize=True, route_scale=1.0)
+    assert (w == 0).all()
