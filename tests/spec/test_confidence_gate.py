@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 K, VOCAB = 3, 16
 
 
-def _runner(monkeypatch, proposal, logits, gate=0.3, offload=True):
+def _runner(monkeypatch, proposal, logits, gate=0.3, offload=True, slots=8, gives=True):
     from freetoken.engine.sample import Sampler
 
     monkeypatch.setattr(R, "_MIN_CONFIDENCE", gate)
@@ -21,10 +21,11 @@ def _runner(monkeypatch, proposal, logits, gate=0.3, offload=True):
     r.config = SimpleNamespace(max_running_req=2, cuda_graph_max_bs=4, cuda_graph_bs=None, spec_slot_states=())
     r.device, r.k, r._proposal, r._live, r._live_rows = device, K, None, None, None
     r.proposer = SimpleNamespace(
+        gives_confidence=gives,
         propose=lambda *a: proposal, attach=lambda ctx: None, feature_sink=lambda b: None, post_verify=lambda *a: seen.append(a[2].tolist()))
     seen = r.redrafted = []
     engine = SimpleNamespace(
-        moe_offload_cache=SimpleNamespace(live_rows=None) if offload else None, linear_state_pool=None, page_table=None, num_pages=0,
+        moe_offload_cache=SimpleNamespace(live_rows=None, cache_size=slots, num_layers=2, num_experts=8) if offload else None, linear_state_pool=None, page_table=None, num_pages=0,
         device=device, stream=torch.cuda.current_stream(), dummy_req=None, kv_cache=None, agree_tokens=lambda t: t,
         forward_logits=lambda b: logits, sampler=Sampler(device=device, vocab_size=VOCAB))
     r.attach(engine)
@@ -73,13 +74,31 @@ def test_a_wrong_draft_still_ends_the_step_first(monkeypatch):
     assert emitted == [1] and out[0][:2] == [1, 9]
 
 
-@pytest.mark.parametrize("why", ["off", "no offload", "no confidence"])
+@pytest.mark.parametrize("why", ["off", "no offload", "no confidence", "all experts cached"])
 def test_every_draft_is_verified_without_a_gate(monkeypatch, why):
     confidence = None if why == "no confidence" else torch.zeros(1, K, device="cuda")
     r, engine = _runner(
         monkeypatch, SpecProposal(torch.tensor([[1, 2, 3]], device="cuda"), confidence=confidence), _logits([1, 2, 3, 10]),
-        gate=0.0 if why == "off" else 0.3, offload=why != "no offload")
+        gate=0.0 if why == "off" else 0.3, offload=why != "no offload",
+        slots=16 if why == "all experts cached" else 8, gives=why != "no confidence")
+    assert r._live_rows is None and not r.proposer.with_confidence
     out, emitted = _step(r, [[1, 2, 3]])
     assert emitted == [3] and out == [[1, 2, 3, 10]]
     rows = getattr(engine.moe_offload_cache, "live_rows", None)
     assert rows is None or rows.all()
+
+
+@pytest.mark.parametrize("hot", [False, True])
+def test_mtp_reports_the_probability_of_its_argmax(hot):
+    from freetoken.spec.mtp.proposer import MTPProposer
+
+    logits = torch.randn(5, VOCAB, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randperm(100, device="cuda")[:VOCAB] if hot else None
+    p = SimpleNamespace(with_confidence=True, hot_ids=ids, lm_head=SimpleNamespace(logits=lambda h: h), draft=SimpleNamespace(head_input=lambda h: h))
+    token, chance = MTPProposer._draft_token(p, logits)
+    best = logits.argmax(-1)
+    assert token.tolist() == (best if ids is None else ids[best]).tolist()
+    assert chance.tolist() == pytest.approx(logits.float().softmax(-1).max(-1).values.tolist(), abs=1e-5)
+    p.with_confidence = False
+    again, ones = MTPProposer._draft_token(p, logits)
+    assert again.tolist() == token.tolist() and ones.tolist() == [1.0] * 5

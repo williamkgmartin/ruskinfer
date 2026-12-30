@@ -315,6 +315,8 @@ class OracleProposer(Proposer):
         # the engine refuses a hybrid SWA target before the case exercises anything
         return SharedKVMTPProposer.target_may_be_windowed(config)
 
+    gives_confidence = gated
+
     def __init__(self, config, target_model):
         super().__init__(config, target_model)
         self.reference = json.load(open(reference))

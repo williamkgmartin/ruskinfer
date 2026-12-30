@@ -91,11 +91,15 @@ class SpecRunner:
         self._host = torch.zeros(self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=True)
         cache = engine.moe_offload_cache
         self._live_rows = None
-        if cache is not None and _MIN_CONFIDENCE > 0:  # with every expert on the GPU a row costs next to nothing
+        # with every expert on the GPU a row costs next to nothing
+        if _MIN_CONFIDENCE > 0 and self.proposer.gives_confidence and cache is not None and (
+            cache.cache_size < cache.num_layers * cache.num_experts
+        ):
             config = self.config
             reqs = max(config.max_running_req + 1, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []))
             self._live_rows = torch.ones(reqs * (self.k + 1), dtype=torch.bool, device=self.device)
             cache.live_rows = self._live_rows
+        self.proposer.with_confidence = self._live_rows is not None
         pool = engine.linear_state_pool
         states = {s.name: pool.slot_state(s.name) for s in self.config.spec_slot_states} if pool is not None else {}
         self.proposer.attach(DraftContext(
@@ -144,6 +148,7 @@ class SpecRunner:
         logits = engine.forward_logits(batch)[: bs * width]
         proposal, self._proposal = self._proposal, None
         if proposal.draft_support_probs is not None:
+            assert self._live is None, "sampled drafts have no confidence gate"
             out, emitted = reject_with_draft_probs(
                 logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
             )

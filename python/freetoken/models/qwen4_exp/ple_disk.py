@@ -209,9 +209,9 @@ class DiskRowTable:
         cache_env = os.getenv(_CACHE_MB_ENV)
         cache_mb = int(cache_env) if cache_env is not None else (256 if source.total_rows > 1_000_000 and not page_cache else 0)
         self._peer_sum = None
-        if not hasattr(PleStore, "share"):
+        if not hasattr(PleStore, "start_reads"):
             raise RuntimeError(
-                "the compiled _row_store extension predates --ple-backend cached; "
+                "the compiled _row_store extension is older than this source tree; "
                 "rebuild it with `python setup.py build_ext --inplace` (or reinstall the wheel)"
             )
         self._store = PleStore(

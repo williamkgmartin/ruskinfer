@@ -150,3 +150,28 @@ def test_a_prompt_that_fails_waits_for_the_cpu(monkeypatch, where):
         y, v, few = _inputs(4, step + 1)
         got = layers[1]._prefill_routed(y.clone(), v.clone(), few.clone())
         assert _error(got, alone[1]._prefill_routed(y.clone(), v.clone(), few.clone())) < 0.05, step
+
+
+@pytest.mark.parametrize("where", ["copy_missing", "gemm"])
+def test_a_decode_that_fails_waits_for_the_cpu(monkeypatch, where):
+    source = _banks("bf16")
+    layers, cache = _layers("bf16", *source, True)
+    alone, _ = _layers("bf16", *source, False)
+    cache.hybrid_max_fetch = 0  # every miss on the CPU
+    x, w, ids = _inputs(1500, 0)
+
+    def fail(*a, **kw):
+        raise torch.OutOfMemoryError("injected")
+
+    for step in range(5):
+        cache.reset()
+        with monkeypatch.context() as m, pytest.raises(torch.OutOfMemoryError):
+            if where == "gemm":
+                m.setattr(type(layers[0]), "_expert_gemm", fail)
+            else:
+                m.setattr(cache, where, fail)
+            layers[0]._decode_routed(x.clone(), w.clone(), ids.clone())
+        cache.reset()  # as the scheduler does
+        y, v, few = _inputs(64, step + 1)
+        got = layers[1]._decode_routed(y.clone(), v.clone(), few.clone())
+        assert _error(got, alone[1]._prefill_routed(y.clone(), v.clone(), few.clone())) < 0.05, step

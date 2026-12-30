@@ -123,6 +123,7 @@ def read_token_map(path: str, vocab_size: int) -> torch.Tensor:
 
 class MTPProposer(Proposer):
     radix_lookahead = True
+    gives_confidence = True
 
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
@@ -278,9 +279,15 @@ class MTPProposer(Proposer):
             return self.draft.forward_hidden(embeds, prev_hidden)
 
     def _draft_token(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Each row's argmax token and its probability."""
-        top, token = self.lm_head.logits(self.draft.head_input(hidden)).float().log_softmax(dim=-1).max(dim=-1)
-        return token if self.hot_ids is None else self.hot_ids[token], top.exp()
+        """Each row's argmax token and its probability, or 1 if nobody asks for it."""
+        logits = self.lm_head.logits(self.draft.head_input(hidden))
+        if self.with_confidence:
+            top, token = logits.float().log_softmax(dim=-1).max(dim=-1)
+            p = top.exp()
+        else:
+            token = logits.argmax(dim=-1)
+            p = torch.ones_like(token, dtype=torch.float32)
+        return token if self.hot_ids is None else self.hot_ids[token], p
 
     def _view(self, req, cached_len: int, device_len: int) -> _DraftReq:
         return _DraftReq(cached_len, device_len, req.table_idx, getattr(req, "mrope_delta", 0), getattr(req, "mrope_positions_full", None))

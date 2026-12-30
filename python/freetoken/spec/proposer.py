@@ -51,6 +51,9 @@ class Proposer:
 
     # True: the draft's KV slot i depends on token i+1, so the prefix cache keys position i by (t_i, t_{i+1})
     radix_lookahead: ClassVar[bool] = False
+    # True: ``propose`` returns the drafts' confidence while ``with_confidence`` is set
+    gives_confidence: ClassVar[bool] = False
+    with_confidence: bool = False  # set by SpecRunner.attach, before the proposer's own
 
     @classmethod
     def adjust_config(cls, config, override) -> None:

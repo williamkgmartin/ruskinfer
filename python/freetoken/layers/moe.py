@@ -457,17 +457,22 @@ class OffloadMoELayer(MoELayer):
             executor.decode_sync(pending) if not _HYBRID_OVERLAP else None
         )
 
-        cache.copy_missing()
-        gpu_routed = self._expert_gemm(
-            cache,
-            hidden_states,
-            gpu_w,
-            gpu_slots,
-            views=cache.pool_bank_views(self.layer_id),
-            n=None,
-            alphas=cache.alphas_for_slots(self.layer_id),
-            is_prefill=False,
-        )
+        try:
+            cache.copy_missing()
+            gpu_routed = self._expert_gemm(
+                cache,
+                hidden_states,
+                gpu_w,
+                gpu_slots,
+                views=cache.pool_bank_views(self.layer_id),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=False,
+            )
+        except BaseException:
+            if _HYBRID_OVERLAP:
+                executor.decode_sync(pending)  # or its late end would release the next step's wait
+            raise
         if not _HYBRID_OVERLAP:
             return gpu_routed + cpu_routed_early
         return executor.decode_sync(pending, add_to=gpu_routed)
