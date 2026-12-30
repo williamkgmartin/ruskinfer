@@ -84,7 +84,7 @@ ruskin-serve = "freetoken.ruskin_serve:main"
 ruskinfer = "freetoken.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "httpx"]
+dev = ["pytest>=8.0", "hypothesis>=6.100", "httpx"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
 # `ruskinfer[accel]` for the full native fast path.
