@@ -159,11 +159,8 @@ class Scheduler(SchedulerIOMixin):
         # Floor the prefill chunk by the cache manager's cap (DSV4: ~half the window pool) so a
         # sliding-window cache chunks long prompts and frees out-of-window pages between chunks
         # instead of OOMing _alloc_window on a prompt longer than the window pool.
-        _chunk_cap = self.cache_manager.prefill_chunk_budget
-        self.prefill_budget = (
-            min(config.max_extend_tokens, _chunk_cap) if _chunk_cap else config.max_extend_tokens
-        )
         self.config = config
+        self.prefill_budget = self._max_chunk()
         self._model_is_mrope = config.model_config.model_is_mrope
         self._warned_cut_image = False
         moe_cache = getattr(self.engine, "moe_offload_cache", None)
@@ -227,13 +224,30 @@ class Scheduler(SchedulerIOMixin):
         # The prefill chunk cap tracks the CURRENT window-pool size (DSV4); a rebuild that
         # shrank the pool must shrink the cap too, or the next long prompt is chunked against
         # the stale budget and crashes _alloc_window.
-        _chunk_cap = self.cache_manager.prefill_chunk_budget
-        self.prefill_budget = (
-            min(self.config.max_extend_tokens, _chunk_cap)
-            if _chunk_cap else self.config.max_extend_tokens
-        )
+        self.prefill_budget = self._max_chunk()
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
+
+    def _max_chunk(self) -> int:
+        """Prompt tokens one forward may take: with a chunk over max_extend_tokens, _lend_slots makes room for it first."""
+        config = self.config
+        tokens, long = config.max_extend_tokens, getattr(config, "max_long_extend_tokens", 0)
+        moe = getattr(self.engine, "moe_offload_cache", None)
+        if long > tokens and moe is not None and (moe.can_lend or not moe.lendable_slots):
+            tokens = long
+        cap = self.cache_manager.prefill_chunk_budget
+        return min(tokens, cap) if cap else tokens
+
+    def _lend_slots(self, batch: Batch) -> None:
+        """Lend expert slots' memory to a chunk over max_extend_tokens, and take it back before any other batch. By the tokens
+        the batch computes, so a long prompt that is mostly in the prefix cache costs no slots."""
+        moe = getattr(getattr(self, "engine", None), "moe_offload_cache", None)
+        if not getattr(moe, "can_lend", False):
+            return
+        lend = batch.is_prefill and sum(r.extend_len for r in batch.reqs) > self.config.max_extend_tokens
+        if lend != moe.slots_lent:
+            with torch.cuda.stream(self.engine.stream):
+                moe.lend_slots() if lend else moe.restore_slots()
 
     def _prefill_hold_remaining_s(self) -> float | None:
         """Remaining hold time for prefill batching (synchronized across TP ranks)."""
@@ -1194,6 +1208,7 @@ class Scheduler(SchedulerIOMixin):
         # Clearing it in a `finally` dropped the batch before the handler ran, leaking its
         # table rows and any pages allocate_paged had already given it.
         self._scheduling_batch = batch
+        self._lend_slots(batch)
         forward_input = self._prepare_batch(batch)
         self._scheduling_batch = None
         self._report_prompt_admissions(batch)

@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -14,6 +15,9 @@ def _get_pid_suffix() -> str:
 @dataclass(frozen=True)
 class SchedulerConfig(EngineConfig):
     max_extend_tokens: int = 8192
+    # a prompt with more than max_extend_tokens left runs in chunks of up to this many, on memory borrowed from the expert
+    # cache; 0 = never. The engine lowers it to what the cache can lend.
+    max_long_extend_tokens: int = 0
     prefill_batch_min_reqs: int = 1
     prefill_batch_min_tokens: int = 0
     prefill_batch_max_wait_ms: float = 200.0

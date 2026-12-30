@@ -591,7 +591,7 @@ class Engine:
             from freetoken.lora import load_adapters
 
             max_verify = config.max_running_req * (max(1, config.speculative_num_steps) + 1)
-            rows = max(config.max_extend_tokens, max_verify, 4096)
+            rows = max(config.max_extend_tokens, getattr(config, "max_long_extend_tokens", 0), max_verify, 4096)
             owned = None
             if config.expert_parallel_size > 1:
                 owned = expert_range(config.tp_info.rank, config.tp_info.size, config.model_config.num_experts, config.expert_split)
@@ -1248,6 +1248,7 @@ class Engine:
             pool_of_layer=pool_of_layer(pools, config.model_config.num_moe_layers),
             pool_sizes=pool_sizes,
             layer_order=config.model_config.moe_layer_order or None,
+            lendable_slots=self._plan_lending(config, len(pools), expert_bytes_per_slot(banks.sources)),
         )
         cache.expert_range = owned
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
@@ -1284,6 +1285,38 @@ class Engine:
             _drop_loaded_gguf_pages(config.model_path)
         self.moe_offload_cache = cache
         return cache
+
+    def _plan_lending(self, config: EngineConfig, num_pools: int, slot_bytes: int) -> int:
+        """Slots the expert cache lends to chunks of ``max_long_extend_tokens``, which is lowered to what it can spare (0: none)."""
+        base, wanted = getattr(config, "max_extend_tokens", 0), getattr(config, "max_long_extend_tokens", 0)
+        if not wanted:
+            return 0
+        from freetoken.engine.cache_budget import plan_slot_lending
+        from freetoken.kernel.lendable import lending_works
+
+        tokens, slots, why = 0, 0, None
+        if config.tp_info.size > 1:
+            why = "it needs a single GPU"
+        elif num_pools > 1:
+            why = "the experts are in several slot pools"
+        elif config.moe_strategy == "cpu" or config.speculative_algorithm not in (None, "mtp"):
+            why = "not with --moe-strategy cpu, dflash or dspark"
+        elif any(g.is_swa for g in config.model_config.kv_cache_group_specs()):
+            why = "the model's sliding-window cache is sized for --max-prefill-length"
+        elif not lending_works(self.device):
+            why = "the GPU driver or torch cannot remap memory"
+        else:
+            tokens, slots = plan_slot_lending(
+                config, self._baseline_free, min(wanted, config.max_seq_len), slot_bytes, config.moe_cache_size - 2 * config.model_config.num_experts
+            )
+            if tokens == 0 and min(wanted, config.max_seq_len) > base:
+                why = "the expert cache has too few slots"
+        object.__setattr__(config, "max_long_extend_tokens", tokens)
+        if why is not None:
+            logger.info_rank0(f"--max-long-prefill-length is off: {why}")
+        elif tokens:
+            logger.info_rank0(f"Prompts over {base} tokens run in chunks of up to {tokens}, on memory lent by {slots} expert slots")
+        return slots
 
     def _residency_split(self, config: EngineConfig, cpu_layer_ids, method, *, capped: bool, layer_methods=None):
         """(decode_target, split_residency) for a CPU-layer set; turns prefill overlap off when some layers stay unpinned."""

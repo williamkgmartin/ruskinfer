@@ -651,6 +651,9 @@ def test_ruskin_serve_vram_tier_scaling_and_l4_summary(monkeypatch):
     p8 = plan_serve("/m/q4.gguf", hw8, q4)
     assert p8.args[p8.args.index("--max-seq-len-override") + 1] == "16640"
     assert p8.args[p8.args.index("--max-prefill-length") + 1] == "2048"
+    assert p8.args[p8.args.index("--max-long-prefill-length") + 1] == "8192"
+    # whoever sets the chunk size, to save memory for one, gets no larger chunks
+    assert "--max-long-prefill-length" not in plan_serve("/m/q4.gguf", hw8, q4, extra_args=["--max-prefill-length", "1024"]).args
 
     # 22 GiB L4 auto-selects hybrid + cache-auto + prefill-hit-d2d for Qwen4-35B
     p_l4 = plan_serve("/m/q4.gguf", hw_l4, q4, lora_paths=["qwen4-sft=/m/ad.gguf"])

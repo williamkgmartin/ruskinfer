@@ -122,6 +122,16 @@ own stream, next to the layer's kernels on the compute stream:
    per chunk, so a larger chunk gives compute more work to hide it behind,
    until compute catches up with the copy. A larger chunk also needs more
    activation memory, see [Activation memory](#activation-memory).
+   `--max-long-prefill-length` gives long prompts a larger chunk without a
+   smaller expert cache for everything else. While such a prompt is read, the
+   last slots of the cache lend their memory to its activations; those experts
+   are loaded again when next needed. The server logs the chunk and the number
+   of slots, and lowers the chunk if the cache cannot spare enough. With
+   Qwen4-35B-A3B on an RTX 4060 Laptop (8 GB), 8192 over a base of 2048 brings
+   the first token of a 15,000-token prompt from 9.5 s to 7.0 s, and of a
+   4,000-token prompt from 2.5 s to 2.0 s. Needs `offload` or `hybrid` on one
+   NVIDIA GPU, all experts in one quant format, no sliding-window cache, and no
+   DFlash or DSpark.
 2. **Skip experts already on the GPU** (`--moe-prefill-hit-d2d`, CUDA >= 13).
    Experts already in the cache are copied on the GPU and only the misses
    cross PCIe. The gain grows with the share of experts the cache holds, so it
