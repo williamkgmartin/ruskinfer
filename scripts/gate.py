@@ -107,6 +107,8 @@ def child_env(**extra: str) -> dict:
     path = [str(bin_dir)]
     if INFER:
         env.setdefault("FREETOKEN_OFFLINE", "1")
+        # A checkout has the version of the last release, so it would load that release's compiled kernels, not its own.
+        env["FREETOKEN_DISABLE_KERNEL_CACHE"] = "1"
         for cu in sorted(Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cu*")):  # as scripts/env.sh does
             if (cu / "bin" / "nvcc").exists():
                 env["CUDA_HOME"] = str(cu)
