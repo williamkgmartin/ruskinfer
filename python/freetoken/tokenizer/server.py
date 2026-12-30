@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import multiprocessing as mp
@@ -246,6 +247,7 @@ def tokenize_worker(
                         swa_total_tokens=msg.swa_total_tokens,
                         gpu_mem_bytes=msg.gpu_mem_bytes,
                         timings=msg.timings,
+                        logprobs=detokenize_manager.logprob_entries(msg),
                     )
                     for msg, reply in zip(detokenize_msg, replies, strict=True)
                 ]

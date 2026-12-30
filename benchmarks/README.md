@@ -23,3 +23,10 @@ python benchmarks/bench_offload_cache_copy.py
 For host RAM vs PCIe bandwidth and the offload/hybrid backend pick, use `ruskinfer bench bw`
 instead — it writes the JSON profile the engine reads. For end-to-end prefill / decode
 speed of a served model, use [`ruskinfer bench serve`](../docs/cli.md#ruskinfer-bench-serve).
+
+## Accuracy: `score_forced.py`
+
+Scores a fixed text through the real decode path (forced tokens, full distributions) in the file format of
+`llama-perplexity --kl-divergence-base`, so runs can be compared with each other and with other engines on the same
+tokens. Compare any difference with a control that has only rounding noise: llama.cpp in batches against llama.cpp
+token by token, or `--mtp` against plain decode. The usage is in the file's docstring.

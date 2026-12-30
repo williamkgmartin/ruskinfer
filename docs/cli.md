@@ -132,6 +132,14 @@ Speculative decoding needs `--tp 1` and runs without overlap scheduling; a targe
 | `--enable-timings-report` | off | Attach a llama.cpp-shaped per-request `timings` object to responses |
 | `--anthropic-inline-system` | auto | Placement of late Anthropic system instructions: `auto`, `preserve`, or `fold` |
 
+**Logprobs.** `/v1/completions` takes `logprobs` (0 to 20 alternatives per token) and `/v1/chat/completions` takes
+`logprobs: true` with `top_logprobs` (0 to 20), in OpenAI's response layouts; chat entries also carry the token `id`,
+as llama.cpp's do. The values are the log-softmax of the model's raw logits, before temperature, penalties, top-k and
+top-p. There is one entry per generated token except the final EOS, so chat entries include reasoning and tool-call
+tokens, and tokens of a matched stop string that the text leaves out. On streams a chunk carries the tokens committed
+since the previous chunk, which can run ahead of its text when text is held back. For a token that holds
+only part of a character, `token` is `U+FFFD` and `bytes` has its bytes (null if the vocabulary does not spell them). `echo` (prompt logprobs) is not supported.
+
 With `--enable-timings-report` every chat completion, completion and Responses response
 also carries a llama.cpp-shaped `timings` object next to `usage` (`cache_n`, `prompt_n`,
 `prompt_ms`, `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`,

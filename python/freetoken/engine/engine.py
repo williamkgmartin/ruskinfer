@@ -34,7 +34,7 @@ from freetoken.utils import div_ceil, align_ceil, init_logger, is_sm90_family, i
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
-from .sample import BatchSamplingArgs, Sampler
+from .sample import BatchSamplingArgs, Sampler, TokenLogprobs
 from .spec_protocol import SpecRuntime
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
@@ -522,6 +522,7 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+    logprobs: TokenLogprobs | None = None
 
 
 class Engine:
@@ -1615,12 +1616,13 @@ class Engine:
         batch_logits = logits[: batch.size]
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
+        logprobs = self.sampler.token_logprobs(batch_logits, args, next_tokens_gpu)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, logprobs)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:

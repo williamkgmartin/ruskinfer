@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -50,6 +51,9 @@ class UserReply(BaseFrontendMsg):
     # the terminal reply of a served request, and on every reply when the request asked
     # for per-token timings; None otherwise.
     timings: dict | None = None
+    # OpenAI chat-shaped entries of the tokens this reply commits, which are not always the tokens
+    # behind incremental_output (text can be held back). None unless requested.
+    logprobs: list | None = None
     # Set (with finished=True) when a request failed before producing output — e.g. a chat
     # template that the tokenizer cannot render, or a prompt that exceeds the KV budget the
     # scheduler can serve. Carries a human-readable reason. Without this, such a request would

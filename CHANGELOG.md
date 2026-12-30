@@ -6,6 +6,7 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ### Added
 - `--kv-storage host` keeps the K/V of compressed sparse attention (Qwen4) in pinned host RAM. Each step copies the token groups it attends to into a small GPU cache, so a long context no longer displaces experts from GPU memory. The attention output is bit-identical to K/V on the GPU.
+- `logprobs` on `/v1/completions` (0 to 20 alternatives) and `logprobs` / `top_logprobs` on `/v1/chat/completions`, streamed or not, also with speculative decoding. The values come from the model's raw logits, before temperature, penalties, top-k and top-p. Chat requests used to ignore the fields silently.
 
 ### Changed
 - `ruskin-serve` defaults to a 65,536-token context, a length coding agents can work in (was 16,640 on GPUs with up to 12 GB of available VRAM and 32,768 up to 24 GB). Where the model's own limit cannot be read the old defaults stay. The default is lowered towards 16,640 where its KV cache would take more than half of the memory it shares with the expert cache, and it stays within the model's own context length. `--max-seq-len` is not subject to that limit. On prompts of 500 and 4,000 tokens, Qwen4-35B-A3B on an 8 GB RTX 4060 Laptop decodes about 8% slower at 65,536 than with the old 8,192-token reserve (about 3% at 32,768); other models were not measured.
