@@ -1274,12 +1274,13 @@ class Engine:
         # on every rank: the pin budget may leave CPU layers on some of them only
         _disable_unsafe_cpu_moe_graphs(config, self.cpu_moe_executor if _wants_graphs(config) else None, self.dtype, self.tp_cpu_group)
         if decode_target == "hybrid":
-            self._resolve_hybrid_fetch(config, cache)
+            self._resolve_hybrid_fetch(config, cache, layers)
         if locked_fetch:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
         if mapped:
             _set_mapped_budget(config.model_path)
-        elif _is_gguf(config.model_path):
+        elif config.pipeline_size == config.expert_parallel_size == 1 and _is_gguf(config.model_path):
+            # with several processes a slower one may still be loading from these pages
             _drop_loaded_gguf_pages(config.model_path)
         self.moe_offload_cache = cache
         return cache
@@ -1334,7 +1335,7 @@ class Engine:
         min_num_slots = min(num_experts, model_config.num_experts_per_tok * batch)
         return make_pools(self._moe_pool_groups, num_experts, min_num_slots, self._moe_slot_limit)
 
-    def _resolve_hybrid_fetch(self, config: EngineConfig, cache) -> None:
+    def _resolve_hybrid_fetch(self, config: EngineConfig, cache, layers) -> None:
         """Resolve --moe-hybrid-max-fetch -1 (auto) into a bandwidth-matched fetch fraction.
 
         Perfect fetch/compute overlap wants fetched : cpu-computed misses = pcie_bw :
@@ -1346,6 +1347,7 @@ class Engine:
         """
         if config.moe_hybrid_max_fetch >= 0:
             return  # explicit fixed cap
+        from freetoken.layers.moe import can_share_prefill
         from freetoken.moe.bench_profile import fetch_fraction, prefill_cpu_cost
 
         cache.hybrid_max_fetch = 1
@@ -1357,7 +1359,7 @@ class Engine:
         keys, labels, rows = layer_rows
         fractions = [fetch_fraction(rows.get(key)) for key in keys]
         cache.hybrid_fetch_fraction = [f or 0.0 for f in fractions]
-        if all(fractions):
+        if all(fractions) and can_share_prefill(layers, cache):
             cache.prefill_cpu_cost = [prefill_cpu_cost(f) for f in fractions]
         # locked layers fetch the fetch_plan share instead; their own log line lists it
         groups = collections.Counter((labels[l], fractions[l]) for l in range(len(keys)) if l not in cache.locked_hybrid)

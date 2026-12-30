@@ -8,6 +8,7 @@ from freetoken.moe.prefill_prefetch import RESERVED, PrefillPrefetch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 L, E, ROW = 6, 32, 64
+_reads = []
 
 
 def _cache(slots=160):
@@ -21,19 +22,24 @@ def _cache(slots=160):
     return cache
 
 
-def _layer(cache, layer, experts, check=True):
+def _layer(cache, layer, experts, slow_gpu=False):
     """One layer of a short prompt; returns how many experts it had to fetch itself."""
     ids = torch.tensor(experts, dtype=torch.int32, device="cuda").view(-1, 1)
     slots = ids.clone()
     cache.begin_sparse_prefill(layer, ids.shape[0])
     cache.ensure_experts_prefill(layer, slots)
     cache.copy_missing()
+    if slow_gpu:
+        torch.cuda._sleep(20_000_000)
     # stands in for the GEMM: reads the slots on the main stream, before their next use is launched
     read = [bank[slots.long().view(-1)].float() for bank in cache.pool_bank_views(layer)]
-    fetched = int(cache.num_indices)
+    fetched = None if slow_gpu else int(cache.num_indices)  # reading it waits for the GPU
     cache.end_sparse_prefill(layer)
-    for got in read:
-        assert torch.equal(got, (layer * E + ids).float().view(-1, 1, 1).expand_as(got)), layer
+    _reads.append([(got, (layer * E + ids).float().view(-1, 1, 1).expand_as(got), layer) for got in read])
+    if layer == L - 1 or not slow_gpu:
+        while _reads:
+            for got, want, at in _reads.pop():
+                assert torch.equal(got, want), at
     return fetched
 
 
@@ -66,6 +72,26 @@ def test_every_layer_reads_its_own_experts():
             _layer(cache, layer, torch.multinomial(skew, tokens, replacement=True, generator=gen).tolist())
         assert not (cache.usage == RESERVED).any() and not cache.prefill_prefetch.active
         _consistent(cache)
+
+
+@pytest.mark.parametrize("slow", ["copies", "gemm"])
+def test_copies_and_gemms_wait_for_each_other(monkeypatch, slow):
+    """Early copies that take longer than a layer must land before it reads them, and must not overwrite the slots of a layer
+    whose GEMM is still queued."""
+    if slow == "copies":
+        fetch = PrefillPrefetch.fetch
+
+        def late(self, layer_id):
+            with torch.cuda.stream(self.stream):
+                torch.cuda._sleep(20_000_000)
+            fetch(self, layer_id)
+
+        monkeypatch.setattr(PrefillPrefetch, "fetch", late)
+    cache = _cache()
+    for prompt in range(4):
+        for layer in range(L):
+            _layer(cache, layer, [(e + 5 * prompt) % E for e in range(24)], slow_gpu=slow == "gemm")
+    _consistent(cache)
 
 
 def test_the_experts_of_earlier_prompts_are_fetched_early():

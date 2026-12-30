@@ -36,7 +36,17 @@ _SHARED_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS"
 
 
 def shared_prefill_max_tokens() -> int:
-    return _SHARED_PREFILL_MAX_TOKENS
+    return min(_SHARED_PREFILL_MAX_TOKENS, 4096)  # it sizes the CPU executor's buffers
+
+
+def can_share_prefill(layers, cache: OffloadMoeCache) -> bool:
+    """Whether the CPU can compute a share of short prompts' experts, asked once for the whole model: the layers of one
+    prompt must all load their experts the same way, as streaming writes over slots that the other way uses."""
+    if any(layer.__dict__.get("_expert_lora") is not None or layer.expert_range is not None for layer in layers):
+        return False  # the CPU has no expert LoRA, and one GPU's share of the experts takes the kernel of decode
+    # a GPU kernel that does not skip the CPU's routes reads slot 0 for them, times 0: its content must be of the layer's format
+    one_format = len(set(cache.layer_layout)) == 1
+    return one_format or all(layer.prefill_skips_inactive_slots for layer in layers)
 
 
 # unpinned (locked / mapped) layers' prefill copies only the routed experts; 0 copies whole layers (A/B switch)
@@ -238,6 +248,10 @@ class OffloadMoELayer(MoELayer):
     @property
     def skips_inactive_slots(self) -> bool:
         return self.quant_method.kernel.supports_inactive_slots
+
+    @property
+    def prefill_skips_inactive_slots(self) -> bool:
+        return self.quant_method.kernel.prefill_skips_inactive(self.quant_method.cfg)
 
     def forward(
         self,
@@ -461,11 +475,11 @@ class OffloadMoELayer(MoELayer):
         topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
         tokens = hidden_states.shape[0]
-        # the CPU has no expert LoRA, and one GPU's share of the experts takes the kernel of decode
+        # the same answer for every layer of a prompt, see can_share_prefill
         shared = (
-            cache.decode_target == "hybrid" and cache.prefill_cpu_cost is not None and not has_el and self.expert_range is None
-            and tokens <= cache.cpu_executor.max_tokens
+            cache.decode_target == "hybrid" and cache.prefill_cpu_cost is not None and tokens <= cache.cpu_executor.max_tokens
         )
+        assert not (shared and has_el), "the CPU's share of a prompt has no expert LoRA"
         if (
             0 < tokens <= (_SHARED_PREFILL_MAX_TOKENS if shared else _SPARSE_PREFILL_MAX_TOKENS)
             and topk_ids.is_cuda
@@ -483,16 +497,16 @@ class OffloadMoELayer(MoELayer):
             elif not shared:
                 cache.ensure_experts_prefill(self.layer_id, topk_ids)
             else:
-                routes = cache.ensure_experts_prefill(self.layer_id, topk_ids, topk_weights, clamp=not self.skips_inactive_slots)
+                routes = cache.ensure_experts_prefill(self.layer_id, topk_ids, topk_weights, clamp=not self.prefill_skips_inactive_slots)
                 pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, routes.cpu_ids)
                 topk_weights = routes.gpu_w
-            cache.copy_missing()
-            if has_el:
-                self._cur_expert_ids = orig_ids
             # ensure_experts_prefill rewrote topk_ids to slot ids of this layer's pool, so the
             # prefill kernels' id range is the pool's slot count, not num_experts
             views = cache.pool_bank_views(self.layer_id)
             try:
+                cache.copy_missing()
+                if has_el:
+                    self._cur_expert_ids = orig_ids
                 out = self._expert_gemm(
                     cache,
                     hidden_states,
@@ -504,6 +518,10 @@ class OffloadMoELayer(MoELayer):
                     is_prefill=True,
                     partial=pending is not None,
                 )
+            except BaseException:
+                if pending is not None:
+                    executor.decode_sync(pending)  # or its late end would release the next step's wait
+                raise
             finally:
                 if has_el:
                     self._cur_expert_ids = None

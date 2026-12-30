@@ -75,6 +75,9 @@ class GgmlMoEKernel(MoEKernel):
     cpu_format = "gguf"
     supports_inactive_slots = True
 
+    def prefill_skips_inactive(self, cfg: MoEConfig) -> bool:
+        return all(is_quantized(t) for t in expert_types(cfg))  # a float half reads every route's slot
+
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         if not is_quantized(expert_types(cfg)[0]):
             reason = gated_epilogue_reason(cfg)

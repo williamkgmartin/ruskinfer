@@ -148,6 +148,10 @@ class MoEKernel(ABC):
     # pointed at slot 0 with weight 0 (slot storage is zero-filled at allocation, so that is exact).
     supports_inactive_slots: ClassVar[bool] = False
 
+    def prefill_skips_inactive(self, cfg: MoEConfig) -> bool:
+        """The same for ``apply`` with ``is_prefill``, which is other code in most kernels."""
+        return False
+
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         return None
 

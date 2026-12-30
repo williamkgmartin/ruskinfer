@@ -40,7 +40,8 @@ yet. Without this, every short prompt pays the copy of the whole model's experts
 The limit is 1,536 tokens where the CPU shares the work (see below) and 384 otherwise.
 On an RTX 4060 Laptop with Qwen4-35B-A3B, the only setup measured, streaming whole
 layers becomes faster at about 2,000 tokens with the CPU's share.
-`FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` sets both limits (0 always streams). Short chunks
+`FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` sets both limits (0 always streams; with the CPU's share
+at most 4,096). Short chunks
 stream too while some layers are not pinned, or if any slot pool holds less than one
 layer of experts.
 
@@ -52,11 +53,13 @@ Three things keep the copies of a short chunk few and early:
 - **The CPU's share** (`hybrid`). Copying an expert costs the same for one token as for
   hundreds, so the CPU computes the missing experts with the fewest tokens, as many as it
   can finish while the rest are copied. The split comes from the bandwidths that
-  `ruskinfer bench bw` measured. It is off with expert LoRA adapters loaded and across several GPUs.
+  `ruskinfer bench bw` measured, so it needs that profile for every kind of expert layer
+  and no explicit `--moe-hybrid-max-fetch`. It is off if an adapter changes any expert, with
+  `--expert-parallel-size`, and for some models that mix quantized and float experts.
 - **Early copies.** While a layer computes, PCIe would be idle. The experts that recent
   prompts used most in the next layers are copied then, before the router has run.
   `FREETOKEN_PREFILL_PREFETCH_PER_TOKEN` sets how many per prompt token and layer
-  (default 0.13, 0 turns it off). Only on one GPU.
+  (default 0.13, 0 turns it off). Not with `--expert-parallel-size`.
 
 DeepSeek-V4 also loads only the routed experts when a chunk has fewer routes
 (tokens × experts per token) than a layer has experts, whatever the limit is set to.
