@@ -200,3 +200,12 @@ def test_the_worker_forwards_the_entries(monkeypatch):
     monkeypatch.setattr("freetoken.tokenizer.tokenize.TokenizeManager", lambda *a: None)
     worker.tokenize_worker(tokenizer_path="", addr="", create=False, backend_addr="", frontend_addr="", local_bs=1)
     assert [(r.uid, r.incremental_output, [e["logprob"] for e in r.logprobs]) for r in sent] == [(7, "Hel", [-0.25])]
+
+
+def test_split_layers_reject_logprobs():
+    state = FakeState(_replies())
+    state.config.pipeline_size = 2
+    for resp in (run(handle_chat_completion(_chat(logprobs=True), None, state, {})),
+                 run(handle_completion(CompletionRequest(model="m", prompt="p", logprobs=0), None, state, {}))):
+        assert resp.status_code == 400 and "--pipeline-parallel-size" in json.loads(resp.body)["error"]["message"]
+    assert run(handle_chat_completion(_chat(), None, state, {}))["choices"]

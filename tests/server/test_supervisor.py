@@ -270,3 +270,20 @@ def test_byte_bar_emits_to_installed_sink_then_stops_after_clear():
     bar.update(100)
     bar.close()
     assert seen == []
+
+
+def test_frontend_tokenizer_is_built_before_the_gguf_header_is_freed(monkeypatch, tmp_path):
+    """Freed first, the header would be parsed a second time by the first streaming chat."""
+    import threading
+    from types import SimpleNamespace
+
+    from freetoken.models.gguf import reader
+    from freetoken.server.api_server import FrontendManager
+
+    order, freed = [], threading.Event()
+    monkeypatch.setattr(FrontendManager, "frontend_tokenizer", lambda self: order.append("tokenizer"))
+    monkeypatch.setattr(reader, "release_gguf_metadata", lambda: (order.append("free"), freed.set()))
+    path = tmp_path / "m.gguf"
+    path.touch()
+    FrontendManager(config=SimpleNamespace(model_path=str(path)), send_tokenizer=None, recv_tokenizer=None).settle_gguf_metadata()
+    assert freed.wait(10) and order == ["tokenizer", "free"]

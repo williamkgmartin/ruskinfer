@@ -48,6 +48,10 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--port` | 8000 (`ruskin-serve` / `ruskinfer serve`), 1919 (`freetoken.server.launch`) | Bind port (client subcommands below default to `:1919`; pass `--server` / `--base-url http://127.0.0.1:8000` or start the server with `--port 1919`) |
 | `--api-key` | `$FREETOKEN_API_KEY`, else off | Require the key on every route except `/health`, as `Authorization: Bearer <key>` or `x-api-key: <key>`; other requests get a 401 |
 | `--gpu` | GPU 0 | GPU to run on: a UUID from `nvidia-smi -L` or an `nvidia-smi` index; see [below](#choosing-a-gpu) |
+| `--expert-parallel-size`, `--ep-size` | 1 | Split every layer's experts over this many GPUs; see [below](#several-gpus) |
+| `--pipeline-parallel-size`, `--pp-size` | 1 | Split the model's layers over this many GPUs; see [below](#several-gpus) |
+| `--expert-split` | even | Relative share of the experts per GPU as `N,N,...`, first GPU first |
+| `--pipeline-split` | even | Layers per GPU as `N,N,...`, first GPU first |
 | `--max-running-requests` | 4 | Max concurrently running requests |
 | `--max-output-tokens` | 32768 | Default output budget for requests that omit one |
 | `--max-seq-len-override` | from checkpoint | Max sequence length |
@@ -70,12 +74,47 @@ ruskin-serve <model> --gpu 1             # by nvidia-smi index -- the 5090
 ruskin-serve <model> --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefix is enough)
 ```
 
+### Several GPUs
+
+Experimental: tested on two Tesla T4s, with their full memory and held to 8 GB each. Both modes serve Qwen3.5 and Qwen4 GGUFs, text only, with `--lora` adapters of any kind, and cannot be combined.
+
+**Split experts.** `--expert-parallel-size N` gives each of N GPUs an equal share of every layer's experts:
+
+```bash
+ruskin-serve <model.gguf> --expert-parallel-size 2              # the first two GPUs
+ruskin-serve <model.gguf> --expert-parallel-size 2 --gpu 0,2    # pick the GPUs
+```
+
+- The GPUs compute their shares at the same time and add the results once per MoE layer, through host RAM. No NVLink, NCCL or peer-to-peer support is needed.
+- Each GPU also holds its own copy of the dense weights and the KV cache, so the VRAM left for experts is what gets pooled.
+- When its share fits, each GPU keeps it in VRAM (`--moe-strategy fused`). Otherwise the GPUs cache what they can and fetch the rest from RAM (`offload`); `hybrid` lets the CPU compute some of the misses, which pays only with many CPU cores per GPU and few cached experts. `ruskin-serve` chooses.
+- GPUs of different sizes get even shares, unless shares in proportion to their memory keep every expert in VRAM. Set your own with `--expert-split 1,3`.
+- The GPUs also split the output head, unless you load a LoRA adapter (`--lora`).
+- Each process loads only its own experts into RAM, and the CPU cores are divided between them.
+- Works with speculative decoding. A routed-expert adapter is loaded only on the GPU that owns the expert; other adapters are copied to every GPU. Needs `--preset standard`: the other presets route by one GPU's cache.
+- To see where the exchange spends its time, set `FREETOKEN_PEER_TIMING=1` and pass `--cuda-graph-max-bs 0`: the decode log then shows the mean time per sum spent sending, waiting for the other GPU and receiving. Decoding is slower without CUDA graphs, so do not read throughput from such a run.
+
+**Split layers.** `--pipeline-parallel-size N` gives each of N GPUs a contiguous block of the model's layers, with that block's experts, expert cache and KV:
+
+```bash
+ruskin-serve <model.gguf> --pipeline-parallel-size 2                           # the first two GPUs, half the layers each
+ruskin-serve <model.gguf> --pipeline-parallel-size 2 --gpu 1,0                 # which GPU takes the first block
+ruskin-serve <model.gguf> --pipeline-parallel-size 2 --pipeline-split 24,16    # more layers on the first GPU
+```
+
+- It pools VRAM, not compute: the GPUs take turns on each step. It helps when experts do not fit on one card, because fewer of them are fetched over PCIe or computed on the CPU. A model that already fits on one GPU does not get faster.
+- With one request at a time it is about as fast as splitting the experts. Compare both on your machine with `scripts/bench_multi_gpu.py`.
+- Activations cross between GPUs through host RAM, so no NVLink, NCCL or peer-to-peer support is needed.
+- Speculative decoding is not supported yet; `ruskin-serve` turns it off.
+- KV capacity and the request limit are the smallest any stage can hold. `ruskin-serve` gives cards of different sizes layers in proportion to their memory when that keeps every expert in VRAM; set your own with `--pipeline-split`.
+
 ### KV cache & memory
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--memory-ratio` | 0.9 | Fraction of free VRAM the engine may use (weights + MoE cache + KV) |
 | `--num-pages` / `--num-tokens` | auto | KV capacity override in pages / tokens (mutually exclusive; auto sizes from VRAM left after weights and MoE cache) |
+| `--ple-backend` | disk | Where the n-gram table of Qwen4 (10.7 GiB for 35B) is read from. `pinned` locks all of it in RAM. `cached` reads it through the page cache and loads it there in the background, so the kernel can take the memory back. `disk` reads each row from disk past the page cache. `ruskin-serve` picks `cached` when at least half the table fits in RAM next to the experts |
 | `--embed-weights` | gpu | Where the input token embedding tables live. `host` keeps them in pinned host RAM and each lookup reads its rows over PCIe, so their VRAM goes to the expert cache and KV. A table tied to the LM head stays on the GPU, and `host` is refused when there is no other table; Gemma-4 E2B / E4B's per-layer table is the one that moves, the way those models fit an 8 GB GPU |
 | `--online-quant` | — | Convert the Linear layers and input embedding tables that the checkpoint stores in bf16 at load. `df11` compresses them losslessly to about 11 bits per weight and decodes them bit-for-bit on use: about 30% less VRAM for those weights, at the cost of a decode per use. Layers the checkpoint quantizes, the LM head, a table tied to it, vision encoders and layers whose weight the model reads directly are left as they are, and so are tables under TP > 1; refused when no layer qualifies |
 | `--online-quant-modules` | all | Limit `--online-quant` to these modules: comma-separated checkpoint module names or glob patterns, e.g. `model.layers.*.self_attn,model.embed_tokens` (`model.language_model.layers.*` where the checkpoint nests the text model); a name also covers the modules under it, and one that selects no convertible layer is refused. A fused layer (`qkv_proj`) must be covered in all of its checkpoint parts |

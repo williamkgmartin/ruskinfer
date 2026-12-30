@@ -65,10 +65,13 @@ def _thinking_type(req: Any) -> str | None:
 MAX_TOP_LOGPROBS = 20  # OpenAI's chat limit; its legacy completions limit is 5
 
 
-def _logprobs_error(req: ChatCompletionRequest | CompletionRequest) -> JSONResponse | None:
+def _logprobs_error(req: ChatCompletionRequest | CompletionRequest, config: Any) -> JSONResponse | None:
     """A 400 for an out-of-range or inconsistent logprobs request, else None."""
     chat = isinstance(req, ChatCompletionRequest)
     param, n = ("top_logprobs", req.top_logprobs) if chat else ("logprobs", req.logprobs)
+    if _requested_logprobs(req) is not None and getattr(config, "pipeline_size", 1) > 1:
+        # only the last GPU has the logits, and the first one answers
+        return create_error_response("logprobs are not supported with --pipeline-parallel-size", param="logprobs")
     if n is None or (chat and n == 0 and not req.logprobs):  # 0 with logprobs off asks for nothing
         return None
     if not 0 <= n <= MAX_TOP_LOGPROBS:
@@ -263,7 +266,7 @@ async def handle_chat_completion(
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if (err := _logprobs_error(req)) is not None:
+    if (err := _logprobs_error(req, state.config)) is not None:
         return err
     if _response_format_unsupported(req.response_format):
         return create_error_response(
@@ -537,7 +540,7 @@ async def handle_completion(
     unsupported = _completion_unsupported_reason(req)
     if unsupported is not None:
         return create_error_response(unsupported)
-    if (err := _logprobs_error(req)) is not None:
+    if (err := _logprobs_error(req, state.config)) is not None:
         return err
     if req.n != 1:
         return create_error_response("Only n=1 is supported", param="n")

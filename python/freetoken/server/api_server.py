@@ -247,6 +247,23 @@ class FrontendManager:
 
         threading.Thread(target=_warm, daemon=True, name="frontend-tokenizer-warm").start()
 
+    def settle_gguf_metadata(self) -> None:
+        """Off-thread: build the frontend tokenizer while the GGUF header is still parsed, then free the header. The
+        first streaming chat needs that tokenizer, and parsing the header again takes several seconds."""
+        from freetoken.models.gguf.reader import gguf_config_source, release_gguf_metadata
+
+        if gguf_config_source(self.config.model_path) is None:
+            return
+
+        def _settle() -> None:
+            try:
+                self.frontend_tokenizer()
+            except Exception:  # noqa: BLE001 -- warmup only; real faults surface on use
+                pass
+            release_gguf_metadata()
+
+        threading.Thread(target=_settle, daemon=True, name="frontend-tokenizer-settle").start()
+
     def new_user(self) -> int:
         if self.maintenance_state != "serving":
             raise AdmissionClosedError(
@@ -1173,6 +1190,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         _serve_and_run_shell(host, port, config.api_key)
         return
     # uvicorn stays on the main thread (signal handling unchanged); ^C reaches the worker group.
+    _GLOBAL_STATE.settle_gguf_metadata()
     uvicorn.run(app, host=host, port=port)
     if _BACKEND_DIED.is_set():
         raise SystemExit(BACKEND_DEATH_EXIT_CODE)

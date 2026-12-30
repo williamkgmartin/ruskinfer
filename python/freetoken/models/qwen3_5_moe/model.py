@@ -14,6 +14,7 @@ from freetoken.layers import (
 from freetoken.layers.linear_attn import GatedDeltaNet
 from freetoken.models.blocks import BaseLLMModel
 from freetoken.models.blocks import embed_input_ids
+from freetoken.models.stage import is_first_stage, is_last_stage, layer_offset
 from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMixin
 from freetoken.utils import nvtx_annotate
 
@@ -74,23 +75,26 @@ class Qwen3_5DecoderLayer(BaseOP):
 
 class Qwen3_5Model(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model"):
-        self.embed_tokens = VocabParallelEmbedding(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            quant_config=config.quant,
-            prefix=f"{prefix}.embed_tokens",
-        )
+        self._first, self._last = is_first_stage(config), is_last_stage(config)
+        if self._first:
+            self.embed_tokens = VocabParallelEmbedding(
+                num_embeddings=config.vocab_size,
+                embedding_dim=config.hidden_size,
+                quant_config=config.quant,
+                prefix=f"{prefix}.embed_tokens",
+            )
         self.layers = OPList(
             [
-                Qwen3_5DecoderLayer(config, layer_id, prefix=f"{prefix}.layers.{layer_id}")
+                Qwen3_5DecoderLayer(config, layer_id, prefix=f"{prefix}.layers.{layer_id + layer_offset(config)}")
                 for layer_id in range(config.num_layers)
             ]
         )
-        self.norm = GemmaPlusOneRMSNormFused(config.hidden_size, eps=config.rms_norm_eps)
+        if self._last:
+            self.norm = GemmaPlusOneRMSNormFused(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         batch = get_global_ctx().batch
-        x = embed_input_ids(self.embed_tokens, input_ids, batch)
+        x = embed_input_ids(self.embed_tokens, input_ids, batch) if self._first else batch.stage_input
         residual: torch.Tensor | None = None
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
@@ -99,6 +103,8 @@ class Qwen3_5Model(BaseOP):
             if i in wanted:
                 # the layer's output is the sum the next fused add forms
                 features.layer_output(i, x, residual)
+        if not self._last:
+            return x + residual  # the sum the next stage's first norm would have formed
         x, _ = self.norm.forward(x, residual)
         return x
 
@@ -106,19 +112,20 @@ class Qwen3_5Model(BaseOP):
 class Qwen3_5ForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig):
         self.model = Qwen3_5Model(config)
-        self.lm_head = ParallelLMHead(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            tie_word_embeddings=config.tie_word_embeddings,
-            tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
-            quant_config=config.quant,
-            prefix="lm_head",
-        )
+        if is_last_stage(config):
+            self.lm_head = ParallelLMHead(
+                num_embeddings=config.vocab_size,
+                embedding_dim=config.hidden_size,
+                tie_word_embeddings=config.tie_word_embeddings,
+                tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
+                quant_config=config.quant,
+                prefix="lm_head",
+            )
         super().__init__()
 
     def forward(self) -> torch.Tensor:
         output = self.model.forward(get_global_ctx().batch.input_ids)
-        return self.lm_head.forward(output)
+        return self.lm_head.forward(output) if self.model._last else output
 
 
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):

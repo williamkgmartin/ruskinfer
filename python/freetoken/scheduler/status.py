@@ -14,6 +14,7 @@ class SchedulerStatusReporter:
     decode_log_interval: int = 40
     # --moe-collect-stats: one more line per decode log line (the stats since the previous one), or None to skip
     moe_stats: Callable[[], str | None] | None = None
+    peer_stats: Callable[[], str | None] | None = None
     _last_prefill_time: float = field(init=False)
     _last_decode_time: float = field(init=False)
     _decode_forward_count: int = field(default=0, init=False)
@@ -148,6 +149,8 @@ class SchedulerStatusReporter:
         )
         if self.moe_stats is not None and (line := self.moe_stats()):
             self.log(line)
+        if self.peer_stats is not None and (line := self.peer_stats()):
+            self.log(f"GPU exchange: {line}")
 
 
 def _usage_ratio(used: int, total: int) -> float:

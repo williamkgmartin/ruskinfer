@@ -64,9 +64,13 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
 
     # resolved UUIDs when we have them, the raw --gpu entries when NVML could not resolve them, else one CUDA ordinal per rank
     targets = args.gpu_assigned or args.gpu or tuple(str(r) for r in range(args.tp_info.size))
+    if args.lockstep and os.environ.get("FREETOKEN_PIPELINE_SHARE_GPU") == "1":
+        # testing only: every process on the first GPU, so multi-GPU modes run on a one-GPU machine
+        targets = (targets[0],) * args.tp_info.size
     set_assigned_gpu(targets[args.tp_info.rank])
 
     import torch
+    from freetoken.models.gguf.reader import release_gguf_metadata
     from freetoken.scheduler import Scheduler
 
     if args.tp_info.is_primary():
@@ -82,6 +86,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             scheduler.sync_all_ranks()
             # every rank has its subscriber now: rank 0 waits for their subscriptions, so ready means the fan-out works
             scheduler.wait_for_ranks()
+            release_gguf_metadata()
         except Exception as exc:  # noqa: BLE001 -- surface the reason, then let it propagate
             # A startup failure (bad config, OOM, corrupt weights) would otherwise reach the
             # parent only as a dead process -> a generic "exited during load". Push the real

@@ -256,6 +256,61 @@ def _qsa_merge_splitk_kernel(
     )
 
 
+# the dense path scores every position up to a row's last selected one, so past this many positions per selected one the
+# sparse kernel wins again (measured on a T4: 5x faster at 1.6K positions, 1.9x at 4K, 0.7x at 8K)
+_DENSE_MAX_RATIO = 2.5
+_DENSE_SCORE_BYTES = 24 << 20
+
+
+def _dense_prefill_attention(q, k_cache, v_cache, logical_indices, pages, last, out) -> torch.Tensor:
+    """The sparse kernel's result for the rows of one request, through fp32 matrix products over all positions and a mask.
+
+    ``pages``: the request's page table row; ``last``: each query row's highest selected position, on the host."""
+    rows, heads, dim = q.shape
+    kv_heads, page_size = k_cache.shape[2], k_cache.shape[1]
+    group = heads // kv_heads
+    length = max(last) + 1
+    pages = pages[: triton.cdiv(length, page_size)].long()
+    mapped = ((pages >= 0) & (pages < k_cache.shape[0])).repeat_interleave(page_size)[:length]
+    pages = pages.clamp(0, k_cache.shape[0] - 1)
+    keys = k_cache[pages].flatten(0, 1)[:length].permute(1, 2, 0).float()  # [kv_heads, dim, length]
+    values = v_cache[pages].flatten(0, 1)[:length].transpose(0, 1).float()  # [kv_heads, length, dim]
+    start = 0
+    while start < rows:
+        step = max(1, _DENSE_SCORE_BYTES // (4 * heads * (max(last[start : start + 256]) + 1)))
+        stop = min(rows, start + min(step, 256))
+        n, width = stop - start, max(last[start:stop]) + 1
+        if width > 0:
+            ids = logical_indices[start:stop].long()
+            chosen = torch.zeros(n, width + 1, dtype=torch.bool, device=q.device)
+            chosen.scatter_(1, torch.where((ids >= 0) & (ids < width), ids, width), True)
+            chosen = chosen[:, :width] & mapped[:width]
+            query = q[start:stop].view(n, kv_heads, group, dim).transpose(0, 1).reshape(kv_heads, n * group, dim).float()
+            scores = torch.bmm(query, keys[:, :, :width]).mul_(dim**-0.5).view(kv_heads, n, group, width)
+            scores.masked_fill_(~chosen[None, :, None, :], -float("inf"))
+            weights = torch.softmax(scores, dim=-1).nan_to_num_(0.0).view(kv_heads, n * group, width)
+            result = torch.bmm(weights, values[:, :width]).view(kv_heads, n, group, dim).transpose(0, 1)
+            out[start:stop].copy_(result.reshape(n, heads, dim))
+        else:
+            out[start:stop].zero_()
+        start = stop
+    return out
+
+
+def _dense_prefill_rows(q, logical_indices, token_to_req, kv_format) -> list[int] | None:
+    """Each row's last selected position if the dense path should run this call, else None."""
+    if torch.version.hip is not None or torch.cuda.get_device_capability(q.device)[0] >= 8:
+        return None
+    if q.shape[0] < 64 or kv_format.quantized or torch.cuda.is_current_stream_capturing():
+        return None
+    request = token_to_req[0]
+    info = torch.cat([logical_indices.amax(dim=1), (token_to_req != request).any().int().view(1), request.view(1)]).tolist()
+    mixed, request = info[-2:]
+    if mixed or request < 0 or max(info[:-2]) >= _DENSE_MAX_RATIO * logical_indices.shape[1]:
+        return None
+    return info[:-2]
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -298,6 +353,9 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    if (last := _dense_prefill_rows(q, logical_indices, token_to_req, kv_format)) is not None:
+        return _dense_prefill_attention(q, k_cache, v_cache, logical_indices, block_table[int(token_to_req[0])], last, out)
+
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
@@ -327,6 +385,11 @@ def qsa_sparse_paged_attention(
         _kv_bytes = q.element_size()
         while block_n > 16 and 2 * block_n * q.shape[2] * _kv_bytes + 2048 > _lds_budget:
             block_n //= 2
+    elif torch.cuda.get_device_capability(q.device)[0] < 8:
+        # Turing has 64 KB, and two stages of 64-row K and V tiles take 72 KB. Its tl.dot is scalar code, whose wide
+        # tiles spill registers below 8 warps
+        if block_n > 16:
+            block_n, partial_warps = (16, 4) if kv_format.quantized else (32, 8)
 
     if kv_format.quantized:
         # wider tiles spill registers once the decode arms are in (sm_80 to sm_120)

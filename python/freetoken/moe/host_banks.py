@@ -53,10 +53,20 @@ def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | 
     try:
         c_raw = Path(cur_p).read_text().strip()
         if c_raw.isdigit():
-            cur = int(c_raw)
+            # the group is charged for the page cache of the files it read, which the kernel drops on demand
+            cur = max(0, int(c_raw) - _reclaimable_bytes(Path(cur_p).with_name("memory.stat")))
     except OSError:
         pass
     return limit, cur
+
+
+def _reclaimable_bytes(stat: Path) -> int:
+    try:
+        rows = dict(line.split() for line in stat.read_text().splitlines())
+    except (OSError, ValueError):
+        return 0
+    prefix = "total_" if "total_inactive_file" in rows else ""  # v1 lists the subtree's sums as total_*
+    return sum(int(rows.get(f"{prefix}{k}", 0)) for k in ("inactive_file", "active_file"))
 
 
 def _read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
@@ -331,7 +341,7 @@ class HostBank:
 
     The buffer is rounded up to the O_DIRECT block; ``tensor`` views exactly ``nbytes``. ``backing=None`` follows ``FREETOKEN_BANK_CUDA_ALLOC``."""
 
-    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked")
+    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "_span")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
                  *, backing: str | None = None):
@@ -366,6 +376,20 @@ class HostBank:
             self._pinned = False
         self.tensor = torch.frombuffer(self._buf, dtype=dtype, count=self.nbytes // elsize).view(*shape)
         self._locked = False
+        self._span = (0, asize)
+
+    def use_rows(self, lo: int, hi: int) -> None:
+        """Only rows [lo, hi) are ever filled and read: page-lock just their pages, and leave the rest unbacked."""
+        assert not self._locked
+        if self._pinned:
+            return  # born pinned: the whole buffer is committed already
+        row = self.nbytes // self.tensor.shape[0]
+        self._span = (lo * row // _BLK * _BLK, -(-hi * row // _BLK) * _BLK)
+
+    @property
+    def pin_bytes(self) -> int:
+        """What ``pin()`` page-locks."""
+        return self._span[1] - self._span[0]
 
     @property
     def residency(self) -> HostResidency:
@@ -388,16 +412,16 @@ class HostBank:
             return
         from freetoken.kernel.pinned import host_register
 
-        charge_pin(len(self._buf))
+        charge_pin(self.pin_bytes)
         try:
-            host_register(self.addr, len(self._buf))
+            host_register(self.addr + self._span[0], self.pin_bytes)
         except RuntimeError as exc:
-            refund_pin(len(self._buf))
-            raise PinFailed(f"cudaHostRegister failed for {len(self._buf) / 2**30:.1f} GiB") from exc
+            refund_pin(self.pin_bytes)
+            raise PinFailed(f"cudaHostRegister failed for {self.pin_bytes / 2**30:.1f} GiB") from exc
         self._pinned = True
         with _pin_lock:
             global _total_pinned_bytes
-            _total_pinned_bytes += len(self._buf)
+            _total_pinned_bytes += self.pin_bytes
 
     def unpin(self) -> None:
         """Undo ``pin()`` on an mmap bank; its pages stay resident (born-pinned banks cannot unpin)."""
@@ -405,11 +429,11 @@ class HostBank:
             return
         from freetoken.kernel.pinned import host_unregister
 
-        host_unregister(self.addr)
-        refund_pin(len(self._buf))
+        host_unregister(self.addr + self._span[0])
+        refund_pin(self.pin_bytes)
         with _pin_lock:
             global _total_pinned_bytes
-            _total_pinned_bytes = max(0, _total_pinned_bytes - len(self._buf))
+            _total_pinned_bytes = max(0, _total_pinned_bytes - self.pin_bytes)
         self._pinned = False
 
     def release(self) -> None:
@@ -429,7 +453,7 @@ class HostBank:
         global _os_lock_failed
         if _os_lock_failed:
             return  # the quota is exhausted for good; skip the syscall spam
-        nbytes = len(self._buf)
+        nbytes = self.pin_bytes
         reason = check_pin_pressure() if _pressure_guard_enabled() else None
         if reason is None:
             ceiling = resolve_pin_ceiling_bytes()
@@ -446,7 +470,7 @@ class HostBank:
                 logger.warning(f"skipping mlock and leaving bank PAGEABLE: {reason}")
             return
         try:
-            _os_lock(self.addr, nbytes)
+            _os_lock(self.addr + self._span[0], nbytes)
         except (OSError, ImportError) as exc:
             _os_lock_failed = True
             logger.warning(f"bank lock failed; leaving this and later banks pageable: {exc}")
@@ -606,7 +630,7 @@ def probe_pin(plan: _ResidencyPlan, num_layers: int, margin_bytes: int | None = 
     stopped_by_pressure = False
     for layer in order:
         banks = plan.deferred[layer]
-        layer_bytes = sum(len(b._buf) for b in banks if not b._pinned)
+        layer_bytes = sum(b.pin_bytes for b in banks if not b._pinned)
         pressure_reason = check_pin_pressure() if (not capped and _pressure_guard_enabled()) else None
         if pressure_reason is not None:
             logger.warning(f"pin probe: stopping at layer {layer} ({pressure_reason}); leaving remaining layers PAGEABLE")
@@ -633,7 +657,7 @@ def probe_pin(plan: _ResidencyPlan, num_layers: int, margin_bytes: int | None = 
         while pinned and freed < margin_bytes:
             layer = pinned.pop()
             for bank in plan.deferred[layer]:
-                freed += len(bank._buf) if bank._pinned else 0
+                freed += bank.pin_bytes if bank._pinned else 0
                 bank.unpin()
     labels = [HostResidency.PINNED.value] * num_layers
     kept = set(pinned)
@@ -815,7 +839,7 @@ class PinPipeline:
             return
 
         # PINNED: enforce ceiling + live memory pressure atomically per layer
-        layer_bytes = sum(len(b._buf) for b in layer_banks if not b._pinned)
+        layer_bytes = sum(b.pin_bytes for b in layer_banks if not b._pinned)
         reason = self._check_stop_for_bytes(layer_bytes)
         if reason is not None:
             if self._allow_degrade:
@@ -843,7 +867,7 @@ class PinPipeline:
             return
 
         self._pinned_banks.extend(pinned_this_layer)
-        self._pinned_bytes += sum(len(b._buf) for b in pinned_this_layer)
+        self._pinned_bytes += sum(b.pin_bytes for b in pinned_this_layer)
         with self._stop_lock:
             self._actual[layer_id] = HostResidency.PINNED.value
 
@@ -867,7 +891,7 @@ class PinPipeline:
                         plan.deferred.setdefault(layer_id, []).append(bank)
                         continue
                     if residency == HostResidency.PINNED.value:
-                        add_bytes = 0 if bank._pinned else len(bank._buf)
+                        add_bytes = 0 if bank._pinned else bank.pin_bytes
                         reason = self._check_stop_for_bytes(add_bytes)
                         if reason is not None:
                             if self._allow_degrade:
@@ -886,7 +910,7 @@ class PinPipeline:
                             continue
                         if not was_pinned and bank._pinned:
                             self._pinned_banks.append(bank)
-                            self._pinned_bytes += len(bank._buf)
+                            self._pinned_bytes += bank.pin_bytes
                         if layer_id is not None:
                             with self._stop_lock:
                                 self._actual[layer_id] = HostResidency.PINNED.value

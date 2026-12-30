@@ -159,6 +159,9 @@ def tokenize_worker(
         tokenizer, load_eos_token_ids(tokenizer_path, tokenizer)
     )
 
+    from freetoken.models.gguf.reader import release_gguf_metadata
+
+    release_gguf_metadata()
     if ack_queue is not None:
         ack_queue.put(f"Tokenize server {tokenizer_id} is ready")
 

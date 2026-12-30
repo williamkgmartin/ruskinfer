@@ -120,7 +120,7 @@ def test_ruskin_serve_planner_scaling(monkeypatch):
 
     p24 = plan_serve("/m/q4.gguf", hw24, q4)
     assert p24.args[p24.args.index("--moe-strategy") + 1] == "fused"
-    assert "--ple-backend" not in p24.args
+    assert p24.args[p24.args.index("--ple-backend") + 1] == "cached"  # the table fits in the free RAM
     assert "--embed-weights" not in p24.args
 
     ink = ModelSummary("inkling2_loop", 17.6, 14.5, 2.3, 0.0, has_nextn_mtp=False, has_expert_lora=False)

@@ -30,6 +30,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #if defined(__linux__) && __has_include(<linux/io_uring.h>)
@@ -240,8 +241,9 @@ void pread_min(int fd, uint8_t *buf, int64_t len, int64_t need, int64_t off) {
 
 class TableFile {
  public:
-  explicit TableFile(const std::string &path) {
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+  // cached: read through the page cache and leave the pages there, for a table that fits in free RAM
+  explicit TableFile(const std::string &path, bool cached = false) : cached_(cached) {
+    fd_ = cached ? -1 : ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
     direct_ = fd_ >= 0;
     if (fd_ < 0) {
       fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -265,17 +267,30 @@ class TableFile {
   TableFile &operator=(const TableFile &) = delete;
 
   bool direct_io() const { return direct_; }
+
+  // The bytes if the page cache already holds them all; never waits for the disk.
+  bool read_cached(uint8_t *buf, int64_t len, int64_t off) const {
+#if defined(RWF_NOWAIT)
+    if (!cached_) return false;
+    struct iovec iov{buf, (size_t)len};
+    return ::preadv2(fd_, &iov, 1, off, RWF_NOWAIT) == (ssize_t)len;
+#else
+    return false;
+#endif
+  }
+
   int native_fd() const { return fd_; }
   int64_t size() const { return size_; }
 
   // keep buffered fallback reads out of the page cache; a no-op under direct I/O
   void discard_cache(int64_t off, int64_t len) const {
-    if (!direct_) posix_fadvise(fd_, off, len, POSIX_FADV_DONTNEED);
+    if (!direct_ && !cached_) posix_fadvise(fd_, off, len, POSIX_FADV_DONTNEED);
   }
 
  private:
   int fd_ = -1;
   bool direct_ = false;
+  bool cached_ = false;
   int64_t size_ = 0;
 };
 
@@ -559,7 +574,7 @@ class RowStore {
  public:
   RowStore(std::vector<std::string> paths, std::vector<int64_t> extent_file,
            std::vector<int64_t> extent_base, int64_t rows_per_extent, int64_t row_bytes,
-           int64_t row_stride, bool use_io_uring, int64_t cache_mb = 0)
+           int64_t row_stride, bool use_io_uring, int64_t cache_mb = 0, bool page_cache = false)
       : row_bytes_(row_bytes), row_stride_(row_stride), rows_per_extent_(rows_per_extent) {
     if (row_bytes_ <= 0 || row_stride_ < row_bytes_ || rows_per_extent_ <= 0)
       throw std::runtime_error("row store geometry: want row_bytes > 0, row_stride >= row_bytes, rows_per_extent > 0");
@@ -569,7 +584,7 @@ class RowStore {
     if (extent_file.size() != extent_base.size() || extent_file.empty())
       throw std::runtime_error("row store geometry: extent_file and extent_base must be equal-length and non-empty");
     for (const std::string &p : paths)
-      files_.push_back(std::make_unique<TableFile>(p));
+      files_.push_back(std::make_unique<TableFile>(p, page_cache));
     const int64_t extent_bytes = (rows_per_extent_ - 1) * row_stride_ + row_bytes_;
     for (size_t e = 0; e < extent_file.size(); e++) {
       const size_t fi = (size_t)extent_file.at(e);
@@ -682,6 +697,8 @@ class RowStore {
       p.read_off = off & ~(kPage - 1);
       p.row_off = off - p.read_off;
       p.read_len = ((off + row_bytes_ + kPage - 1) & ~(kPage - 1)) - p.read_off;
+    } else if (ext.file->read_cached(dst, row_bytes_, off)) {
+      return;
     }
     pending_index_.emplace(row_id, pending_.size());
     pending_.push_back(std::move(p));
@@ -772,9 +789,9 @@ class PleStore final : public RowStore {
            std::vector<int64_t> extent_base, int64_t rows_per_extent, int64_t row_bytes,
            int64_t row_stride, std::vector<int64_t> multipliers, std::vector<int64_t> head_vocab_sizes,
            std::vector<int64_t> head_offsets, int64_t eos_token_id, bool use_io_uring,
-           int64_t cache_mb = 0)
+           int64_t cache_mb = 0, bool page_cache = false)
       : RowStore(std::move(paths), std::move(extent_file), std::move(extent_base), rows_per_extent,
-                 row_bytes, row_stride, use_io_uring, cache_mb),
+                 row_bytes, row_stride, use_io_uring, cache_mb, page_cache),
         mult_(std::move(multipliers)),
         sizes_(std::move(head_vocab_sizes)),
         offsets_(std::move(head_offsets)),
@@ -802,14 +819,28 @@ class PleStore final : public RowStore {
     std::vector<int64_t> rows(heads);
     for (int64_t i = 0; i < n; i++) {
       hash_rows(tokens + i, rows.data());
-      for (size_t h = 0; h < heads; h++)
-        request_row(rows[h], staging + ((size_t)i * heads + h) * (size_t)row_bytes());
+      for (size_t h = 0; h < heads; h++) {
+        uint8_t *dst = staging + ((size_t)i * heads + h) * (size_t)row_bytes();
+        if (h % share_size_ == share_rank_)
+          request_row(rows[h], dst);
+        else
+          std::memset(dst, 0, (size_t)row_bytes());
+      }
     }
+  }
+
+  // Read only every size-th hash head, from rank on, and zero the rows of the others: several
+  // processes that sum their rows then read each one once.
+  void share(int64_t rank, int64_t size) {
+    if (size < 1 || rank < 0 || rank >= size) throw std::runtime_error("PLE share: want 0 <= rank < size");
+    share_rank_ = (size_t)rank;
+    share_size_ = (size_t)size;
   }
 
  private:
   std::vector<int64_t> mult_, sizes_, offsets_;
   int64_t eos_;
+  size_t share_rank_ = 0, share_size_ = 1;
 };
 
 }  // namespace
@@ -817,10 +848,10 @@ class PleStore final : public RowStore {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<RowStore>(m, "RowStore")
       .def(py::init<std::vector<std::string>, std::vector<int64_t>, std::vector<int64_t>,
-                    int64_t, int64_t, int64_t, bool, int64_t>(),
+                    int64_t, int64_t, int64_t, bool, int64_t, bool>(),
            py::arg("paths"), py::arg("extent_file"), py::arg("extent_base"),
            py::arg("rows_per_extent"), py::arg("row_bytes"), py::arg("row_stride"),
-           py::arg("use_io_uring") = true, py::arg("cache_mb") = 0)
+           py::arg("use_io_uring") = true, py::arg("cache_mb") = 0, py::arg("page_cache") = false)
       .def("stage_rows", &RowStore::stage_rows, py::arg("rows_addr"), py::arg("n"),
            py::arg("staging_addr"), py::arg("dst_stride") = 0,
            py::call_guard<py::gil_scoped_release>())
@@ -836,12 +867,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<PleStore, RowStore>(m, "PleStore")
       .def(py::init<std::vector<std::string>, std::vector<int64_t>, std::vector<int64_t>,
                     int64_t, int64_t, int64_t, std::vector<int64_t>,
-                    std::vector<int64_t>, std::vector<int64_t>, int64_t, bool, int64_t>(),
+                    std::vector<int64_t>, std::vector<int64_t>, int64_t, bool, int64_t, bool>(),
            py::arg("paths"), py::arg("extent_file"), py::arg("extent_base"),
            py::arg("rows_per_extent"), py::arg("row_bytes"), py::arg("row_stride"),
            py::arg("multipliers"),
            py::arg("head_vocab_sizes"), py::arg("head_offsets"), py::arg("eos_token_id"),
-           py::arg("use_io_uring") = true, py::arg("cache_mb") = 0)
+           py::arg("use_io_uring") = true, py::arg("cache_mb") = 0, py::arg("page_cache") = false)
+      .def("share", &PleStore::share, py::arg("rank"), py::arg("size"))
       .def("stage", &PleStore::stage, py::arg("tokens_addr"), py::arg("n"),
            py::arg("staging_addr"), py::call_guard<py::gil_scoped_release>());
   m.def("memop_write", &memop_write, py::arg("stream"), py::arg("addr"), py::arg("value"));

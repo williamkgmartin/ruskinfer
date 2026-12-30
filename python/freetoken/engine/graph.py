@@ -30,9 +30,11 @@ class GraphCaptureBuffer:
     # [3, bs * rows_per_req] t/h/w rope positions; allocated only for mrope models (else None).
     mrope_positions: torch.Tensor | None
     rows_per_req: int = 1
+    # [bs * rows_per_req, width]; allocated only on a pipeline stage after the first
+    stage_input: torch.Tensor | None = None
 
     @classmethod
-    def init(cls, bs: int, device: torch.device, dummy_loc: int, mrope: bool = False, rows_per_req: int = 1) -> GraphCaptureBuffer:
+    def init(cls, bs: int, device: torch.device, dummy_loc: int, mrope: bool = False, rows_per_req: int = 1, stage_input: tuple[int, torch.dtype] | None = None) -> GraphCaptureBuffer:
         n = bs * rows_per_req
         return GraphCaptureBuffer(
             input_ids=torch.zeros(n, dtype=torch.int32, device=device),
@@ -42,6 +44,7 @@ class GraphCaptureBuffer:
                 torch.zeros(3, n, dtype=torch.int32, device=device) if mrope else None
             ),
             rows_per_req=rows_per_req,
+            stage_input=None if stage_input is None else torch.zeros(n, stage_input[0], dtype=stage_input[1], device=device),
         )
 
     def set_batch(self, batch: Batch) -> None:
@@ -52,6 +55,8 @@ class GraphCaptureBuffer:
         batch.positions = self.positions[_rows]
         if self.mrope_positions is not None:
             batch.mrope_positions = self.mrope_positions[:, _rows]
+        if self.stage_input is not None:
+            batch.stage_input = self.stage_input[_rows]
 
     def copy_from(self, batch: Batch) -> None:
         _rows = slice(batch.padded_size * self.rows_per_req)
@@ -61,6 +66,8 @@ class GraphCaptureBuffer:
         self.positions[_rows] = batch.positions
         if self.mrope_positions is not None:
             self.mrope_positions[:, _rows] = batch.mrope_positions
+        if self.stage_input is not None:
+            self.stage_input[_rows] = batch.stage_input
 
 
 def _determine_cuda_graph_bs(
@@ -137,6 +144,7 @@ class GraphRunner:
         pool: Any = None,
         out_dtype: torch.dtype | None = None,
         linear_backend: LinearAttnBackend | None = None,
+        stage_input: tuple[int, torch.dtype] | None = None,
     ) -> None:
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
@@ -161,6 +169,7 @@ class GraphRunner:
         self.batch_hook = batch_hook
         self.graph_pool = pool
         self.out_dtype = out_dtype
+        self.stage_input = stage_input
         self._out: List[torch.Tensor] | None = None
         self._out_is_tuple = False
         self._out_rows: Dict[int, tuple[int, ...]] = {}
@@ -206,7 +215,7 @@ class GraphRunner:
 
         # capture runs the forward eagerly and stores K/V, so aim it at the dummy page as replay does for padded rows; slot 0 is a real page
         dummy_loc = int(get_global_ctx().page_table[self.dummy_req.table_idx, 0])
-        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, self.device, dummy_loc, mrope=self.mrope, rows_per_req=self.rows_per_req)
+        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, self.device, dummy_loc, mrope=self.mrope, rows_per_req=self.rows_per_req, stage_input=self.stage_input)
         self._reset_moe_offload_cache()
 
         pbar = tqdm(
