@@ -313,3 +313,15 @@ def test_lock_status_names_the_holder(repo, monkeypatch, tmp_path):
         f.flush()
         repo.save(repo.STORE / "minutes-ruskin-merge.json", [6.0, 45.0, 6.3])
         assert "ruskin merge gate in /x" in repo.lock_status() and "2 min in, usually takes 6 min" in repo.lock_status()
+
+
+def test_an_empty_or_root_setting_does_not_walk_the_disk(repo, monkeypatch):
+    walked = []
+    monkeypatch.setattr(repo.os, "walk", lambda top: walked.append(str(top)) or iter(()))
+    repo.models_digest("")
+    usual = list(walked)
+    for value in ("", "/", "1"):
+        monkeypatch.setenv("RUSKIN_X", value)
+        walked.clear()
+        repo.models_digest("")
+        assert walked == usual, value

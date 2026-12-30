@@ -147,14 +147,14 @@ def _router_triton_kernel(
     if RENORMALIZE:
         routed_sum = tl.sum(tl.where(mask_k[None, :], selected_vals, 0.0), axis=1)[:, None]
         if SIGMOID:
-            # Underflow fallback: when every selected sigmoid is ~0 in fp32 (all logits below ~-100) the
-            # upstream formula gives 0/1e-20 = 0, silently zeroing the token's routed output. The ratio is still
-            # well defined: normalise exp(log_sigmoid(x) - max) instead. Normal rows keep the bit-exact path.
+            # Below 1e-12 the upstream 1e-20 no longer rounds away: it shrinks the weights, down to 0 once every
+            # selected sigmoid underflows (logits below ~-100), silently dropping the token's routed output. The ratio
+            # is still well defined: normalise exp(log_sigmoid(x) - max) instead. Normal rows keep the bit-exact path.
             ls = tl.minimum(selected_logit, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(selected_logit)))
             ls = tl.where(mask_k[None, :], ls, -float("inf"))
             e = tl.exp(ls - tl.max(ls, axis=1)[:, None])
             stable = e / tl.sum(e, axis=1)[:, None]
-            selected_vals = tl.where(routed_sum >= 1e-30, tl.div_rn(selected_vals, routed_sum + 1e-20), stable)
+            selected_vals = tl.where(routed_sum >= 1e-12, tl.div_rn(selected_vals, routed_sum + 1e-20), stable)
         else:
             selected_vals = selected_vals / tl.where(routed_sum > 0.0, routed_sum, 1.0)
     if HAS_MISS_PRUNE:

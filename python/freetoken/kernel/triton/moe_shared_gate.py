@@ -59,6 +59,8 @@ def _gate_sigmoid_kernel(
 def shared_gate_sigmoid(hidden_states: torch.Tensor, gate_weight: torch.Tensor) -> torch.Tensor:
     """Per-token ``sigmoid(hidden_states @ gate_weight)`` as fp32 [num_tokens]."""
     num_tokens, hidden_dim = hidden_states.shape
+    if num_tokens == 0:  # torch gives empty tensors strides that the check below rejects
+        return torch.empty(0, dtype=torch.float32, device=hidden_states.device)
     assert hidden_states.stride(1) == 1 or hidden_dim == 1, "shared gate requires unit inner stride"
     assert gate_weight.shape == (hidden_dim,) and gate_weight.is_contiguous()
 
@@ -113,6 +115,8 @@ def shared_gate_mul_add(
     """``routed + gate[:, None] * shared`` into a fresh tensor."""
     num_tokens, hidden_dim = routed.shape
     assert shared.shape == routed.shape
+    if num_tokens == 0:
+        return torch.empty_like(routed)
     assert hidden_dim == 1 or (routed.stride(1) == 1 and shared.stride(1) == 1)
     assert gate.shape == (num_tokens,)
     gate = gate.contiguous()  # the kernel reads gate + token at unit stride

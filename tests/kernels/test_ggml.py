@@ -192,6 +192,38 @@ def test_batched_matrix_matches_cpu(qtype, k):
             torch.testing.assert_close(actual.float().cpu(), expected.transpose(0, 1), **tol)
 
 
+def _legacy_weights(qtype, shape, seed=690):
+    values = np.random.default_rng(seed).normal(0, 0.1, shape).astype(np.float32)
+    packed = quants.quantize(values, qtype)
+    storage = torch.zeros(shape[0] + 1, packed.shape[-1], dtype=torch.uint8, device="cuda")
+    storage[:-1].copy_(torch.from_numpy(packed))
+    return storage[:-1], torch.from_numpy(quants.dequantize(packed, qtype))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("batch", [1, 17, 300])
+@pytest.mark.parametrize("qtype", [QType.Q4_0, QType.Q4_1, QType.Q5_0, QType.Q5_1, QType.Q2_K, QType.Q4_K, QType.Q5_K, QType.IQ1_M])
+def test_large_block_sums_do_not_overflow(qtype, batch, dtype):
+    """Activations up to 8128 are in range, but their sums over a q8_1 block reach 1e5, above fp16's 65504."""
+    shape = (64, 1024)
+    if qtype == QType.IQ1_M:
+        packed, reference = _iq1_m_weights(shape, exact_sums=False)
+    elif qtype in _SCALE_FIELDS:
+        packed, reference = _random_blocks(qtype, shape)
+        padded = torch.zeros(shape[0] + pad_rows(int(qtype), shape[1]), packed.shape[-1], dtype=torch.uint8, device="cuda")
+        padded[: shape[0]] = packed
+        packed = padded[: shape[0]]
+    else:
+        packed, reference = _legacy_weights(qtype, shape)
+    x = _activation((batch, shape[1]), dtype, zero_sums=False).abs() * 4096  # scale 64: q8_1 holds these values exactly
+    assert x.float().view(batch, -1, 32).sum(-1).max() > 65504
+    out = ggml.mul_mat(packed, int(qtype), x)
+    w, xf = reference.cuda().double(), x.double()
+    # the fp16 sums weigh each block's sum with at most twice its largest weight
+    size = xf @ w.abs().T + xf.view(batch, -1, 32).sum(-1) @ (2 * w.abs().view(shape[0], -1, 32).amax(-1)).T
+    assert ((out.double() - xf @ w.T).abs() <= 2.0**-8 * size).all()
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_q4_shared_q8_matches_internal_quantization(dtype):
     w, _ = _q4_weights((64, 256))

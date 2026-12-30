@@ -99,7 +99,7 @@ static __global__ void quantize_q8_1(
         return;
     }
 
-    y[ib].ds = make_half2(d, sum);
+    y[ib].ds = make_half2(d, sum / GGML_CUDA_Q8_1_SUM_SCALE);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -579,14 +579,14 @@ static __global__ void quantize_mmq_q8_1(
 
         if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
             if (iqs % 16 == 0 && iqs < 96) {
-                y[ib].d2s6[2 + iqs/16] = sum;
+                y[ib].d2s6[2 + iqs/16] = sum / GGML_CUDA_Q8_1_SUM_SCALE;
                 if (iqs % 64 == 0) {
                     y[ib].d2s6[iqs/64] = d;
                 }
             }
         } else if (iqs % 32 == 0) {
             if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-                y[ib].ds4[iqs/32] = make_half2(d, sum);
+                y[ib].ds4[iqs/32] = make_half2(d, sum / GGML_CUDA_Q8_1_SUM_SCALE);
             } else {
                 y[ib].d4[iqs/32]  = d;
             }
