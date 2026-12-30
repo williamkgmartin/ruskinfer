@@ -345,6 +345,47 @@ def test_eager_fill_does_not_overwrite_an_in_flight_lookup(tmp_path):
 
 
 @requires_cuda
+def test_prefill_rows_are_read_in_the_background(tmp_path):
+    """``fill`` returns while the reads still run, ``lookup`` waits for them, and a prompt that never reached its lookup,
+    or whose reads failed, does not spoil the next one."""
+    import threading
+
+    disk, oracle, _ = _make_table(tmp_path)
+    emb = _embedding()
+    read, gate = disk._read, threading.Event()
+
+    def slow(*args):
+        assert gate.wait(30)
+        read(*args)
+
+    def fail(*args):
+        raise OSError("read error (injected)")
+
+    def fill(tokens):
+        disk.fill([torch.tensor([EOS, EOS, *tokens])], graph=False)
+        return emb.row_ids(_meta([tokens], [[EOS, EOS]])).cuda()
+
+    disk._read = slow
+    ids = fill([3, 4, 5])  # would deadlock if it waited for the reads
+    assert not disk._eager_pending.done()
+    threading.Timer(0.2, gate.set).start()
+    assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+    fill([6, 7, 8, 9])  # aborted: no lookup
+    ids = fill([11, 12])
+    assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+    disk._read = fail
+    ids = fill([3, 4])
+    with pytest.raises(OSError, match="injected"):
+        disk.lookup(ids)
+    fill([5, 6])  # failed, and no lookup either
+    disk._read = read
+    ids = fill([7, 8])
+    assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+
+@requires_cuda
 def test_failed_prefill_leaves_the_table_usable_on_turing(tmp_path, monkeypatch):
     """The scheduler recovers from an OOM in an eager forward; only a graph launch can leave the wait flag in doubt."""
     from freetoken.kernel.row_store import probe_wait_sync

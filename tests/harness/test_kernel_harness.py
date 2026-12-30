@@ -801,6 +801,52 @@ def _conv_dec_fn(x, weight, conv_state, idx):
     return torch.stack(ys, 1), st[idx.long()]
 
 
+def _assign_inputs(g):
+    """A slot cache while serving: experts of 3 layers cached, some by this prompt's first layer, and slots set aside."""
+    E, L, step = g.d["E"], 3, 50
+    slots = E + g.d["spare"]
+    ids = (g.rand(g.d["N"], min(g.v["k"], E)) ** 3 * E).clamp_max(E - 1).int()  # low experts get most tokens
+    held = torch.full((slots,), -1, dtype=torch.int32, device=g.device)
+    taken = (g.rand(slots) < g.v["full"]).nonzero().flatten()[: L * E]
+    held[taken] = g.rand(L * E).argsort()[: len(taken)].int()
+    usage = torch.where(held >= 0, (g.rand(slots) * step).long() + 1, 0)
+    aside = g.rand(slots).argsort()[: min(4, g.d["spare"], E) if g.v["early"] else 0]
+    held[aside], usage[aside] = -1, 1 << 40
+    return dict(ids=ids, w=g.rand(*ids.shape), held=held, usage=usage, step=step, aside=aside, num_experts=E,
+                share=g.v["share"], clamp=g.v["clamp"])
+
+
+def _assign_run(name, ids, w, held, usage, step, aside, num_experts, share, clamp):
+    from types import SimpleNamespace
+
+    from freetoken.moe import offload_kernels
+    E, layer, dev = num_experts, 1, ids.device
+    ids, held, usage = ids.clone(), held.clone(), usage.clone()
+    slot_for_id = torch.full((3 * E,), -1, dtype=torch.int32, device=dev)
+    listed = (held >= 0).nonzero().flatten()
+    slot_for_id[held[listed].long()] = listed.int()
+    plan = lambda: torch.zeros(E, dtype=torch.int32, device=dev)
+    cache = SimpleNamespace(
+        num_experts=E, slot_for_id=slot_for_id.view(3, E), step=torch.tensor([step], device=dev), evict_slots=plan(),
+        src_indices=plan(), num_indices=torch.zeros(1, dtype=torch.int64, device=dev), pool_state=lambda _: (held, usage))
+    free = (cache.slot_for_id[layer] < 0).nonzero().flatten()[: len(aside)].int()
+    early = (free, aside[: len(free)].int()) if len(free) else None
+    costs = (300, 170, 31 * ids.shape[0]) if share else (0, 0, 0)
+    routes = getattr(offload_kernels, name)(cache, layer, ids, w if share else None, clamp, 1, costs, None, early)
+    n = cache.num_indices
+    done = torch.arange(E, device=dev) < n  # the rest of the plan is scratch
+    return (ids, cache.slot_for_id, held, usage, cache.step, n, cache.evict_slots * done, cache.src_indices * done,
+            *((routes.gpu_w.float(), routes.cpu_ids) if share else ()))
+
+
+def _assign_fn(**kw):
+    return _assign_run("_assign_prefill_kernel", **kw)
+
+
+def _assign_ref(**kw):
+    return _assign_run("_assign_prefill_ops", **kw)
+
+
 # ------------------------------------------------------------------------------------------------- specs
 
 _XW = ("x", "w")
@@ -833,6 +879,10 @@ KERNEL_SPECS: list[KernelSpec] = [
     KernelSpec("kv_groups_copy_rows", _copy_rows_inputs, _copy_rows_fn, _copy_rows_ref,
                dims={"N": Dim(1, 3000), "M": Dim(1, 3000), "W": Dim(2, 2048, 2)}, exact=True,
                layout=("src", "src_row", "dst_row", "take"), strided="either", inplace=("dst",)),
+    KernelSpec("prefill_assign", _assign_inputs, _assign_fn, _assign_ref,
+               dims={"N": Dim(1, 1536), "E": Dim(1, 1024), "spare": Dim(0, 1500)}, exact=True, dtypes=("fp32",), magnitudes=("normal",),
+               variants={"k": (1, 4, 8), "full": (0.0, 0.5, 1.0), "early": (False, True), "share": (False, True),
+                         "clamp": (False, True)}, layout=("ids", "w"), strided="either"),
     KernelSpec("softmax", _sm_inputs, _sm_fn, _sm_ref, dims={"B": Dim(0, 64), "V": Dim(1, 160000)},
                variants={"temp": (1.0, 0.7, 1e-3, "tensor")}, layout=("logits",), strided="either"),
     KernelSpec("topk_topp_renorm", _renorm_inputs, _renorm_fn, _renorm_ref, dims={"B": Dim(1, 64), "V": Dim(1, 160000)},

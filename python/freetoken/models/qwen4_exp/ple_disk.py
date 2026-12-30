@@ -272,6 +272,9 @@ class DiskRowTable:
         )
         self._pending: Future | None = None
         self._failed = False
+        # a prefill's rows are read while the layers before the lookup are launched; one reader, as the store has no locks
+        self._eager_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-read")
+        self._eager_pending: Future | None = None
 
     def _fill_decode(self, histories: Sequence[Sequence[int]], bs: int, rows: int) -> None:
         try:
@@ -308,9 +311,14 @@ class DiskRowTable:
                 raise
 
     def __del__(self) -> None:
-        worker = getattr(self, "_worker", None)
-        if worker is not None:
-            worker.shutdown(wait=False)
+        for worker in (getattr(self, "_worker", None), getattr(self, "_eager_worker", None)):
+            if worker is not None:
+                worker.shutdown(wait=False)
+
+    def _await_eager(self) -> None:
+        if self._eager_pending is not None:
+            pending, self._eager_pending = self._eager_pending, None
+            pending.result()
 
     def share_reads(self, peer_sum, rank: int, size: int) -> None:
         """Expert parallelism: every rank reads its share of each token's rows, and ``lookup`` sums them over the GPUs."""
@@ -321,7 +329,14 @@ class DiskRowTable:
     # ---------------- host side (engine thread, before the forward launches) ----------------
 
     def fill(self, runs: Sequence[torch.Tensor], *, graph: bool) -> None:
-        """Stage per-request token runs (two context ids, then the new tokens) in batch order."""
+        """Stage per-request token runs (two context ids, then the new tokens) in batch order.
+
+        For an eager forward the reads continue in the background until its ``lookup``."""
+        try:
+            self._await_eager()
+        except Exception:
+            # the forward that needed those rows never reached its lookup, or raised there
+            logger.exception("PLE table: the previous prompt's rows could not be read")
         if graph:
             self._graph_consumed.synchronize()
             pinned = self._graph_pinned
@@ -329,11 +344,17 @@ class DiskRowTable:
             self._eager_slot ^= 1
             self._eager_read[self._eager_slot].synchronize()
             pinned = self._eager_pinned[self._eager_slot]
+        if graph:
+            self._read(runs, pinned, self._flag.data_ptr() if self._wait_sync else 0)
+        else:
+            self._eager_pending = self._eager_worker.submit(self._read, runs, pinned, 0)
+
+    def _read(self, runs: Sequence[torch.Tensor], pinned: torch.Tensor, signal_addr: int) -> None:
         offset = 0
         for run in runs:
             self._store.stage(run.data_ptr(), run.numel() - 2, pinned.data_ptr() + offset * self._token_bytes)
             offset += run.numel() - 2
-        self._store.flush(self._flag.data_ptr() if graph and self._wait_sync else 0)
+        self._store.flush(signal_addr)
 
     def _ple_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.image_token_id is None:
@@ -423,6 +444,8 @@ class DiskRowTable:
             from freetoken.kernel.row_store import wait_reset
 
             wait_reset(stream, self._flag)
+        if not capturing:
+            self._await_eager()
         pinned, dev = (
             (self._graph_pinned, self._graph_dev) if capturing else (self._eager_pinned[self._eager_slot], self._eager_dev)
         )

@@ -31,6 +31,7 @@ from freetoken.utils import init_logger
 
 if TYPE_CHECKING:
     from freetoken.moe.offload_kernels import HybridRoutes
+    from freetoken.moe.prefill_prefetch import PrefillPrefetch
 
 logger = init_logger(__name__)
 
@@ -166,6 +167,9 @@ class OffloadMoeCache:
     # pcie_bw / cpu_bw ratio so the PCIe fetch and the CPU overflow GEMV take equal
     # time (perfect overlap): fetched : cpu = pcie : cpu - pcie.
     hybrid_fetch_fraction: list[float] | None = None
+    # what the CPU needs for one missing expert of a short prompt, per layer: (first token, each further token), in units
+    # of the expert's PCIe fetch; None fetches every miss
+    prefill_cpu_cost: list[tuple[float, float]] | None = None
     # bank layout from the expert kernel (a BankSpec per role); when given it replaces the _BANK_SCHEMAS lookup and the slot cap comes from max_slots
     layout: dict | None = None
     max_slots: int | None = None
@@ -188,6 +192,8 @@ class OffloadMoeCache:
             # the first call marks a new forward, so its layer runs once
             assert self.layer_order.count(self.layer_order[0]) == 1, self.layer_order
         self._prefill_step = 0
+        self._sparse_prefill_position = 0
+        self.prefill_prefetch: PrefillPrefetch | None = None
         policy_ids = {"lru": 0}
         assert self.cache_policy in policy_ids
         assert self.decode_target in ("gpu", "cpu", "hybrid"), self.decode_target
@@ -768,6 +774,8 @@ class OffloadMoeCache:
         sizes = [cache_size] if pool_sizes is None else list(pool_sizes)
         assert len(sizes) == len(self.pool_sizes) and sum(sizes) == cache_size and min(sizes) > 0, (sizes, cache_size)
         self.validate_rebuild(cache_size, sizes)
+        if self.prefill_prefetch is not None:
+            self.prefill_prefetch.abandon()
         # 1. Tear down prefill-overlap (its buffer views alias the old bank_caches).
         self.prefill_copy_stream = None
         self.prefill_begin_event = None
@@ -949,6 +957,8 @@ class OffloadMoeCache:
         return self.layer_order[step + 1] if step + 1 < len(self.layer_order) else self.num_layers
 
     def begin_prefill(self) -> None:
+        if self.prefill_prefetch is not None:
+            self.prefill_prefetch.abandon()
         if not self.prefill_overlap:
             return
         self._prefill_buffer_layer = [None, None]
@@ -1195,14 +1205,40 @@ class OffloadMoeCache:
             self._pending_fetch_cap = None
         ensure_experts(self, layer_id, expert_ids)
 
-    def ensure_experts_prefill(self, layer_id: int, expert_ids: torch.Tensor) -> None:
-        """:meth:`ensure_experts` for the many routes of a short prompt (pinned layers only)."""
+    def next_sparse_prefill_position(self, layer_id: int) -> int:
+        """How many layers of this short prompt loaded their experts before ``layer_id``, one call per layer."""
+        first = self.layer_order[0] if self.layer_order is not None else 0
+        position = 0 if layer_id == first else self._sparse_prefill_position
+        self._sparse_prefill_position = min(position + 1, len(self.layer_order or ()) or self.num_layers)
+        return position
+
+    def begin_sparse_prefill(self, layer_id: int, num_tokens: int) -> None:
+        """Before a short prompt's routes of each layer are assigned."""
+        from freetoken.moe.prefill_prefetch import PrefillPrefetch
+
+        if self.prefill_prefetch is None:
+            if not (PrefillPrefetch.usable(self) and self._resolve_batch_memcpy()):
+                return
+            self.prefill_prefetch = PrefillPrefetch(self)
+        if layer_id == 0:
+            self.prefill_prefetch.begin(num_tokens)
+
+    def end_sparse_prefill(self, layer_id: int) -> None:
+        """After each layer's GEMMs of a short prompt were launched."""
+        if self.prefill_prefetch is not None:
+            self.prefill_prefetch.after(layer_id)
+
+    def ensure_experts_prefill(
+        self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor | None = None, clamp: bool = False
+    ) -> HybridRoutes | None:
+        """:meth:`ensure_experts` for the many routes of a short prompt (pinned layers only). With ``weights`` the CPU
+        takes a share of the misses and the split routes are returned, as from :meth:`ensure_experts_hybrid`."""
         from freetoken.moe.offload_kernels import ensure_experts_prefill
 
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         self._pending_fetch_cap = None
-        ensure_experts_prefill(self, layer_id, expert_ids)
+        return ensure_experts_prefill(self, layer_id, expert_ids, weights, clamp)
 
     def ensure_experts_hybrid(
         self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
@@ -1263,6 +1299,8 @@ class OffloadMoeCache:
     def reset(self) -> None:
         from freetoken.moe.offload_kernels import reset_cache
 
+        if self.prefill_prefetch is not None:
+            self.prefill_prefetch.abandon()  # its copies must have landed before the slots are given out again
         reset_cache(self)
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
