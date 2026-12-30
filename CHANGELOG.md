@@ -4,6 +4,8 @@ All notable changes to **RuskInfer** (`ruskinfer`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 - `--kv-storage host` keeps the K/V of compressed sparse attention (Qwen4) in pinned host RAM. Each step copies the token groups it attends to into a small GPU cache, so a long context no longer displaces experts from GPU memory. The attention output is bit-identical to K/V on the GPU.
 - `logprobs` on `/v1/completions` (0 to 20 alternatives) and `logprobs` / `top_logprobs` on `/v1/chat/completions`, streamed or not, also with speculative decoding. The values come from the model's raw logits, before temperature, penalties, top-k and top-p. Chat requests used to ignore the fields silently.
