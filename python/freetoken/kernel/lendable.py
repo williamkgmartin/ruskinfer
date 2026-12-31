@@ -76,6 +76,7 @@ class LendableBuffer:
             where = torch.device("cuda", self._location.id)
             storage = torch._C._construct_storage_from_data_pointer(self._ptr, where, self._size)
             self.tensor = torch.empty(0, dtype=torch.uint8, device=where).set_(storage, 0, (nbytes,)).zero_()
+            torch.cuda.synchronize(where)  # lend() may come next, and unmapping memory that is being zeroed breaks the context
         except BaseException:
             self.free()
             raise
