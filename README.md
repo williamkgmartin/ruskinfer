@@ -31,9 +31,9 @@ Requires **Linux** (or **WSL2**), **Python 3.11+**, and an **NVIDIA GPU (Turing 
 **CUDA 13 driver (`r580+`, including Google Colab — recommended):**
 ```bash
 pip install ruskinfer
-# Optional native fused CUDA kernels (flashinfer + sglang-kernel):
-pip install "ruskinfer[accel]"
 ```
+
+`pip install ruskinfer` is the complete server. The optional extra `pip install "ruskinfer[accel]"` adds `flashinfer` and `sglang-kernel`, which replace some of RuskInfer's own kernels: attention in models with ordinary full attention, norms, activations, rotary embedding and sampling. Qwen4's sparse attention does not use them. You need it for `--attention-backend fi`, `fa` or `trtllm`, and for NVFP4 models on Blackwell GPUs' native FP4 path. It is not a CUDA compiler, and a source build needs one (see below).
 
 **WSL2 / older Linux (`r550–r575`, CUDA 12.x drivers):**
 ```bash
@@ -47,7 +47,7 @@ RuskInfer's runtime wheel is CUDA-major-agnostic (no hard `libcudart.so.N` link)
 
 **Google Colab (L4 or Free-Tier T4 — CUDA 13.0 + `torch 2.14.1+cu130` preinstalled):**
 ```bash
-uv pip install --system -q "ruskinfer[accel]"
+uv pip install --system -q ruskinfer
 ruskinfer doctor
 # For RAM-streamed hybrid serving, calibrate CPU vs. PCIe split once per GPU/model:
 ruskinfer bench bw --model /path/to/model.gguf
@@ -135,8 +135,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   - Per-request mixing via `"lora": [{"id": 0, "scale": 1.0}]` (or `"lora": []`) stays CUDA-graph capturable.
 - **Three serving presets**:
   - `--preset standard` (default) — every routed expert, full-precision KV cache, and speculative tokens verified against the model's own output (BF16 KV, native MTP with `K=2` drafts, `K=1` on `offload` or with experts read from disk, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
-  - `--preset fast` — enables mild GPU-cache routing bias (`FREETOKEN_MOE_CACHE_BIAS=0.30`) on hybrid/offload setups with the same verification (and INT8 KV on Inkling ≤ 12 GiB VRAM).
-  - `--preset turbo` — maximum decode throughput (`MTP K=2`, stronger cache bias `0.50`, and low-weight expert miss pruning).
+  - `--preset fast` — prefers experts already on the GPU (`FREETOKEN_MOE_CACHE_BIAS=0.30`) on hybrid/offload setups, which changes the output: about 3x the KL divergence of `standard` (see [Benchmarks](#benchmarks)). INT8 KV on Inkling ≤ 12 GiB VRAM.
+  - `--preset turbo` (**experimental, lossy**) — a stronger cache bias (`0.50`), skipped low-weight experts and looser draft acceptance. Its KL divergence is about 6x that of `standard`, before counting the draft acceptance.
 
 > **Routed-expert LoRA trade-off**: Adapters trained with `ruskin train --expert-lora-k` (dense or `--sparse-experts` `.lora_map`) run on the GPU `offload` strategy (or `fused` when experts fit in VRAM) so every routed expert receives its exact LoRA delta, trading some decode throughput on hybrid setups for higher task capacity.
 
@@ -146,18 +146,22 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### 1. Qwen4-35B-A3B — RTX 4060 Laptop (8 GB VRAM, 32 GB RAM)
 
-Base-model serving measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 29.8 GiB incl. 10.7 GiB PLE shard, `ctx=16640`, prompt processing `PP` / decode `Dec`):
+Qwen4-35B-A3B (`UD-IQ4_XS`, 29.8 GiB) on held-out prompts: 44 chat prompts, 9 of about 4K tokens and 9 of about 16K. Time to first token (TTFT) and decode speed are medians over the prompts, one request at a time, December 2026. KLD is the KL divergence from `llama.cpp` run one token at a time (lower is closer).
 
-| Engine / Mode | Short TTFT | Short Decode | `ctx_4096` PP / Dec | `ctx_16384` PP / Dec |
+| Engine | Chat TTFT / decode | 4K TTFT / decode | 16K TTFT / decode | KLD |
 |---|---:|---:|---:|---:|
-| Tuned `llama.cpp` (`-cmoe 4200M`, lossless)¹ | 0.50–0.55 s | 50.9 tok/s | 1,123 / 46.2 tok/s | 1,228 / 44.5 tok/s |
-| **`ruskin-serve --preset standard`** (native MTP `K=1`) | **0.49–0.53 s** | **72.8 tok/s** | **1,696 / 68.7 tok/s** | **1,680 / 65.4 tok/s** |
-| **`ruskin-serve --preset fast`** (cache bias `0.30`) | 0.50 s | **79–80 tok/s** | **1,674 / 74.6 tok/s** | **1,657 / 77.3 tok/s** |
-| **`ruskin-serve --preset turbo`** (`MTP K=2`, miss pruning) | 0.50 s | **80–91 tok/s** *(113 peak)* | **1,717 / 93.3 tok/s** | **1,707 / 82–84 tok/s** |
+| `llama.cpp`, tuned, MTP¹ | 0.81 s / 65.7 tok/s | 4.34 s / 56.4 tok/s | 16.70 s / 63.0 tok/s | 0.023² |
+| **`ruskin-serve`** (default, `standard`) | **0.26 s / 83.4 tok/s** | **2.02 s / 77.7 tok/s** | **7.65 s / 77.6 tok/s** | 0.031 |
+| `ruskin-serve --preset fast` | 0.27 s / 92.9 tok/s | 1.99 s / 86.4 tok/s | 7.55 s / 87.2 tok/s | 0.088 |
+| `ruskin-serve --preset turbo` (experimental) | 0.26 s / 97.3 tok/s | 1.88 s / 92.0 tok/s | 7.06 s / 97.5 tok/s | 0.173³ |
 
-¹ *Measured on the same machine with `llama.cpp` PR #33626 (`-ngl 99 -fa on -cmoe 4200M -c 16640`, BF16 KV, standard decode without MTP).*
-*These runs set the context to 16,640. The default is now up to 131,072 for Qwen4 and 65,536 for other models, which leaves the expert cache less memory; pass `--max-seq-len 16640` to match the table.*
-*GPUs with 24–32+ GB VRAM select `--moe-strategy fused` automatically (100% GPU-resident).*
+¹ *`-ngl 99 -cmoe -b 2048 -ub 2048 --moe-cache-mib 2600 --moe-cache-cpu-share 0.75 --spec-type draft-mtp --spec-draft-n-max 3`, the fastest of the settings we tried on separate prompts.*
+² *`llama.cpp` with batches of 512 against itself one token at a time: rounding alone, so the floor for this test.*
+³ *Leaves out the looser draft acceptance, so the real difference is larger.*
+
+For mostly English text, `--speculative-num-steps 3` with a smaller draft head (`--speculative-token-map`) and `--memory-ratio 0.95` reaches 91 tok/s in chat at the KLD of `standard`. It is slower than the default in many other languages.
+
+GPUs with 24–32+ GB VRAM select `--moe-strategy fused` automatically (100% GPU-resident).
 
 ### 2. Qwen3.8-Flash-Next — RTX 4060 Laptop (model 2.7× larger than RAM)
 

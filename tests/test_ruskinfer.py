@@ -853,9 +853,11 @@ def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
     assert p_hyb.args[p_hyb.args.index("--moe-strategy") + 1] == "hybrid"
     assert p_hyb.args[p_hyb.args.index("--speculative-num-steps") + 1] == "2"
     assert p_hyb.env["FREETOKEN_SPEC_MIN_CONFIDENCE"] == "0"
-    p_k1 = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", extra_args=["--spec-num-steps", "1"])
-    assert p_k1.args[-2:] == ["--spec-num-steps", "1"] or p_k1.args[p_k1.args.index("--speculative-num-steps") + 1] == "1"
-    assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_k1.env
+    for flag in (["--spec-num-steps", "3"], ["--speculative-num-steps", "3"], ["--spec-num-steps=3"]):
+        p_k3 = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", extra_args=flag)
+        assert "3" in p_k3.args or flag[0] in p_k3.args
+        assert "2" not in p_k3.args[p_k3.args.index("mtp") :]
+        assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_k3.env
     p_off = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", mtp=False)
     assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_off.env
     monkeypatch.setattr("freetoken.ruskin_serve._has_mapped_split", lambda: True)

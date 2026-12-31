@@ -631,7 +631,7 @@ def plan_serve(
     verify_all_drafts = False
     if ms.arch == "qwen4exp" and moe_strategy == "hybrid" and not mapped and gpus == 1 and preset != "turbo":
         mtp_steps = 2
-        verify_all_drafts = use_mtp and _extract_flag_arg(extra_args or (), "--speculative-num-steps") is None
+        verify_all_drafts = use_mtp and _extract_flag_arg(extra_args or (), "--speculative-num-steps", "--spec-num-steps") is None
 
     # Where K and V live, and the default context that allows: 128K where it costs few expert slots, else 64K.
     # Qwen4's sparse attention reads a few thousand tokens per step, so its K/V can stay in host RAM; at 64K and below the
@@ -646,7 +646,7 @@ def plan_serve(
         spare_vram = usable_vram - ms.dense_gb - extra_gb  # shared by the experts and KV
         # GPU memory K/V in host RAM still takes: one layer's window, and a cache of ~2,050 tokens per decode row
         requests = int(_extract_flag_arg(extra_args or (), "--max-running-requests") or (1 if vram_avail <= 10.0 else 4))
-        steps = int(_extract_flag_arg(extra_args or (), "--speculative-num-steps") or mtp_steps) if use_mtp else 0
+        steps = int(_extract_flag_arg(extra_args or (), "--speculative-num-steps", "--spec-num-steps") or mtp_steps) if use_mtp else 0
         cache_tokens = max(8192, requests * (1 + steps) * 2052)
         host_vram_gb = kv_gb / 10 + cache_tokens * _QWEN4_KV_BYTES_PER_TOKEN / GiB
         host_ok = (
