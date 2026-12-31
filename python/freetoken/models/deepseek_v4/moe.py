@@ -126,6 +126,7 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
         if (
             hidden_states.shape[0] * self.top_k >= min(self.num_experts, *cache.pool_sizes)
             or cache.is_unpinned_layer(self.layer_id)
+            or cache.slots_lent
         ):
             return super()._prefill_routed(hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)  # in-place expert-id -> slot

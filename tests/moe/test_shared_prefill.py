@@ -34,15 +34,16 @@ def _banks(fmt):
     return source.quant_format, {k: [t if t.is_pinned() else t.clone().pin_memory() for t in v] for k, v in source.bank_sources.items()}
 
 
-def _layers(fmt, quant_format, banks, share, lora=(), overlap=False):
+def _layers(fmt, quant_format, banks, share, lora=(), overlap=False, slots=100, lendable=0):
     _init_tp()
     config = _config(fmt)
     layers = [
         OffloadMoELayer(l, E, K, H, I, decode_target="hybrid", quant_config=config, prefix=f"model.layers.{l}.mlp.experts") for l in range(L)
     ]
     cache = OffloadMoeCache(
-        num_layers=L, num_experts=E, cache_size=100, device=torch.device("cuda"), decode_target="hybrid", quant_format=quant_format,
+        num_layers=L, num_experts=E, cache_size=slots, device=torch.device("cuda"), decode_target="hybrid", quant_format=quant_format,
         layout=layers[0].quant_method.layout(), prefill_overlap=overlap,
+        lendable_slots=lendable,
     )
     cache.set_bank_sources(banks)
     for l in lora:

@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """``ruskin-serve``: hardware-aware CLI for serving GGUF MoE models (Qwen4-35B, Inkling 2 Mini, Qwen3.5/3.6) with LoRA.
 
 Inspects the model GGUF and local GPU/RAM (respecting cgroup limits) to choose optimal VRAM residency vs
@@ -669,6 +670,8 @@ def plan_serve(
         "--max-seq-len-override", str(resolved_max_seq_len),
         "--enable-timings-report",
     ]
+    if max_extend < 8192 and _extract_flag_arg(extra_args or (), "--max-prefill-length", "--max-extend-length") is None:
+        args += ["--max-long-prefill-length", "8192"]  # ignored unless the experts are offloaded to one GPU's host
     if vram_avail <= 10.0:
         args += ["--max-running-requests", "1", "--cuda-graph-max-bs", "1"]
     elif vram_avail <= 18.0:

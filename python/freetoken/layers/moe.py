@@ -503,6 +503,7 @@ class OffloadMoELayer(MoELayer):
             and cache.device.type == "cuda"
             and cache.decode_target in ("gpu", "hybrid")
             and not cache._unpinned_layers
+            and not cache.slots_lent  # the kernels would hand out slots without memory; streaming leaves those alone
             and min(cache.pool_sizes) >= self.num_experts
             and (self.expert_range is None or topk_ids.numel() <= cache.evict_slots.numel())  # the kernel's limit
         ):

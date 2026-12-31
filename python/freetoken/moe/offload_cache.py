@@ -184,6 +184,8 @@ class OffloadMoeCache:
     layer_order: tuple[int, ...] | None = None
     # --expert-parallel-size: the expert ids [lo, hi) this GPU computes; None = all of them
     expert_range: tuple[int, int] | None = None
+    # the last slots, whose memory a long prefill chunk may borrow (lend_slots); 0 = none
+    lendable_slots: int = 0
 
     def __post_init__(self) -> None:
         if self.layer_order is not None:
@@ -191,6 +193,7 @@ class OffloadMoeCache:
             assert self.layer_order and all(0 <= l < self.num_layers for l in self.layer_order), self.layer_order
             # the first call marks a new forward, so its layer runs once
             assert self.layer_order.count(self.layer_order[0]) == 1, self.layer_order
+        self._lendable: list = []  # a kernel.lendable.LendableBuffer per bank while there are lendable slots
         self._prefill_step = 0
         self._sparse_prefill_position = 0
         self.prefill_prefetch: PrefillPrefetch | None = None
@@ -640,12 +643,23 @@ class OffloadMoeCache:
             self._init_prefill_overlap_buffers()
 
     def _alloc_banks(self) -> None:
+        # the staging buffers are at the start of each bank, and a long chunk streams through them
+        kept = self.cache_size - self.lendable_slots
+        lend = self.lendable_slots > 0 and len(self.pool_sizes) == 1 and kept >= 2 * self.num_experts
+        self._lendable = []
         for k, name in enumerate(self.bank_schema):
-            if self._raw_banks:
-                self.bank_caches[name] = torch.zeros(self._bank_bytes(k, self.pool_sizes), dtype=torch.uint8, device=self.device)
+            dtype, shape = (torch.uint8, (self._bank_bytes(k, self.pool_sizes),)) if self._raw_banks else self.layouts[0][k]
+            if not self._raw_banks:
+                shape = (self.cache_size, *shape)
+            nbytes = math.prod(shape) * dtype.itemsize
+            if lend and nbytes:
+                from freetoken.kernel.lendable import LendableBuffer
+
+                buffer = LendableBuffer(nbytes, max(kept * self._row_bytes[0][k], min(nbytes, 2 * self._stage_bytes[k])), self.device)
+                self._lendable.append(buffer)
+                self.bank_caches[name] = buffer.tensor.view(dtype).view(shape)
             else:
-                dtype, shape = self.layouts[0][k]
-                self.bank_caches[name] = torch.zeros((self.cache_size, *shape), dtype=dtype, device=self.device)
+                self.bank_caches[name] = torch.zeros(shape, dtype=dtype, device=self.device)
         self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
 
     def _build_copy_plan(self) -> None:
@@ -792,6 +806,9 @@ class OffloadMoeCache:
         self._pool_bank_views = []
         self._stage_views = []
         self._stage_tails = []
+        for buffer in self._lendable:
+            buffer.free()
+        self._lendable = []
         self.cache_size = cache_size
         self.pool_sizes = sizes
         if self.device.type == "cuda":
@@ -1188,6 +1205,7 @@ class OffloadMoeCache:
     def ensure_experts(self, layer_id: int, expert_ids: torch.Tensor) -> None:
         from freetoken.moe.offload_kernels import ensure_experts
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         if self.collect_decode_freq:
             # ``expert_ids`` still holds raw expert ids here (the kernel rewrites them to
             # slot ids in place), so snapshot the routing histogram before that happens.
@@ -1237,6 +1255,7 @@ class OffloadMoeCache:
         takes a share of the misses and the split routes are returned, as from :meth:`ensure_experts_hybrid`."""
         from freetoken.moe.offload_kernels import ensure_experts_prefill
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         self._pending_fetch_cap = None
@@ -1257,6 +1276,7 @@ class OffloadMoeCache:
         Returns the routes split between GPU and CPU (:class:`freetoken.moe.offload_kernels.HybridRoutes`)."""
         from freetoken.moe.offload_kernels import ensure_experts_hybrid
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         if self.collect_decode_freq:
             ids = expert_ids.reshape(-1).long()
             self.decode_freq[layer_id].scatter_add_(0, ids.clamp_min(0), (ids >= 0).long())
@@ -1274,6 +1294,7 @@ class OffloadMoeCache:
         """:meth:`ensure_experts` for routes that may be inactive (-1), which stay -1."""
         from freetoken.moe.offload_kernels import ensure_experts_hybrid
 
+        assert not self.slots_lent, "expert slots were lent to a prompt chunk and not taken back"
         cap = None
         if layer_id in self.locked_hybrid:
             cap = self.locked_fetch.max_fetch
@@ -1307,6 +1328,44 @@ class OffloadMoeCache:
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)
+
+    @property
+    def can_lend(self) -> bool:
+        return bool(self._lendable)
+
+    @property
+    def lendable_bank_bytes(self) -> int:
+        """GPU bytes of the banks that torch's allocator does not know of."""
+        return sum(buffer.mapped_bytes for buffer in self._lendable)
+
+    @property
+    def slots_lent(self) -> bool:
+        return any(buffer.lent for buffer in self._lendable)
+
+    def lend_slots(self) -> None:
+        """Empty the last ``lendable_slots`` slots and free their memory, for a prompt chunk that streams whole layers. Nothing
+        may use the slots until :meth:`restore_slots`; their addresses do not change, so CUDA graphs stay valid."""
+        assert self.can_lend
+        if self.prefill_prefetch is not None:
+            self.prefill_prefetch.abandon()
+        first = self.cache_size - self.lendable_slots
+        self.slot_for_id.masked_fill_(self.slot_for_id >= first, -1)
+        self.id_of_slot[first:] = -1
+        self.usage[first:] = 0
+        torch.cuda.synchronize(self.device)
+        for buffer in self._lendable:
+            buffer.lend()
+
+    def restore_slots(self) -> None:
+        """Take the memory back; the slots are empty. Raises OutOfMemoryError if it is gone, and can be called again."""
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()  # the chunk's activations
+        for buffer in self._lendable:
+            buffer.restore()
+        for k in range(len(self.banks)):
+            if pad := self._pad_bytes[0][k]:  # the kernels read past the last slot
+                end = self.cache_size * self._row_bytes[0][k]
+                self.banks[k][1][end : end + pad].zero_()
 
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0
