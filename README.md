@@ -160,9 +160,9 @@ Qwen4-35B-A3B (`UD-IQ4_XS`, 29.8 GiB) on held-out prompts: 44 chat prompts, 9 of
 ² *`llama.cpp` with batches of 512 against itself one token at a time: rounding alone, so the floor for this test.*
 ³ *Leaves out the looser draft acceptance, so the real difference may be larger.*
 
-With the 128K default, the KV cache of Qwen4 stays in host RAM. A shorter context keeps it in VRAM and is about 8% faster here.
+With the 128K default, the KV cache of Qwen4 stays in host RAM. A context of 65,536 or less keeps it in VRAM; 32,768 is about 8% faster here. The KLD of the default was measured at 32K.
 
-For mostly English text, `--speculative-num-steps 3` with a smaller draft head (`--speculative-token-map`) and `--memory-ratio 0.95` reaches 91 tok/s in chat at the KLD of `standard`. It is slower than the default in many other languages.
+For mostly English text, `--speculative-num-steps 3` with a smaller draft head (`--speculative-token-map`) `--memory-ratio 0.95` and `--max-seq-len 32768` reaches 91 tok/s in chat (83 without the first three) at the KLD of `standard`. It is slower than the default in many other languages.
 
 GPUs with 24–32+ GB VRAM select `--moe-strategy fused` automatically (100% GPU-resident).
 
