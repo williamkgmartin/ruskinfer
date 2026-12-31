@@ -626,10 +626,12 @@ def plan_serve(
         if (gpus > 1 and cached_share >= 0.2) or 0 < hw.cpu_threads < _MIN_HYBRID_THREADS * gpus:
             # few misses, or a CPU too small to help every GPU: hybrid's CPU round trip per layer costs more than fetching them
             moe_strategy = "offload"
-    # Two drafts, all verified: 7-10% faster decode on English text and even on 14 other languages, on an RTX 4060 Laptop.
+    # Two drafts, all verified: 4-12% faster decode on English text and about even on 14 other languages, on an RTX 4060 Laptop.
     # A third draft is slower on those languages. Not measured with several GPUs; mapped experts read more from disk per draft.
     verify_all_drafts = False
-    if ms.arch == "qwen4exp" and moe_strategy == "hybrid" and not mapped and gpus == 1 and preset != "turbo":
+    own_strategy = _extract_flag_arg(extra_args or (), "--moe-strategy", "--moe-backend") or moe_strategy
+    own_mapped = mapped or any(a.split("=")[0] == "--moe-mapped-experts" for a in extra_args or ())
+    if ms.arch == "qwen4exp" and own_strategy == moe_strategy == "hybrid" and not own_mapped and gpus == 1 and preset != "turbo":
         mtp_steps = 2
         verify_all_drafts = use_mtp and _extract_flag_arg(extra_args or (), "--speculative-num-steps", "--spec-num-steps") is None
 

@@ -134,7 +134,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   - Radix prefix caching stays active with `--lora` and isolates cached prefixes per adapter signature so multi-turn agent sessions retain sub-second follow-up Time-To-First-Token (TTFT).
   - Per-request mixing via `"lora": [{"id": 0, "scale": 1.0}]` (or `"lora": []`) stays CUDA-graph capturable.
 - **Three serving presets**:
-  - `--preset standard` (default) — every routed expert, full-precision KV cache, and speculative tokens verified against the model's own output (BF16 KV, native MTP with `K=2` drafts, `K=1` on `offload` or with experts read from disk, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
+  - `--preset standard` (default) — every routed expert, full-precision KV cache, and speculative tokens verified against the model's own output (BF16 KV, native MTP with `K=2` drafts, `K=1` on `offload`, with experts read from disk or on several GPUs, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
   - `--preset fast` — prefers experts already on the GPU (`FREETOKEN_MOE_CACHE_BIAS=0.30`) on hybrid/offload setups, which changes the output: about 3x the KL divergence of `standard` (see [Benchmarks](#benchmarks)). INT8 KV on Inkling ≤ 12 GiB VRAM.
   - `--preset turbo` (**experimental, lossy**) — a stronger cache bias (`0.50`), skipped low-weight experts and looser draft acceptance. Its KL divergence is about 6x that of `standard`, before counting the draft acceptance.
 
@@ -146,18 +146,21 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### 1. Qwen4-35B-A3B — RTX 4060 Laptop (8 GB VRAM, 32 GB RAM)
 
-Qwen4-35B-A3B (`UD-IQ4_XS`, 29.8 GiB) on held-out prompts: 44 chat prompts, 9 of about 4K tokens and 9 of about 16K. Time to first token (TTFT) and decode speed are medians over the prompts, one request at a time, December 2026. KLD is the KL divergence from `llama.cpp` run one token at a time (lower is closer).
+Qwen4-35B-A3B (`UD-IQ4_XS`, 29.8 GiB) on held-out prompts: 44 chat prompts, 9 of about 4K tokens and 9 of about 16K. Time to first token (TTFT) and decode speed are medians over the prompts, one request at a time, December 2026, with a 32K context unless noted. The `ruskin-serve` defaults are medians over two runs; the other rows are one run each. KLD is the KL divergence from `llama.cpp` run one token at a time (lower is closer), on 6,120 positions of WikiText, measured apart from the speeds (`fast` and `turbo` with a 16K context).
 
 | Engine | Chat TTFT / decode | 4K TTFT / decode | 16K TTFT / decode | KLD |
 |---|---:|---:|---:|---:|
 | `llama.cpp`, tuned, MTP¹ | 0.81 s / 65.7 tok/s | 4.34 s / 56.4 tok/s | 16.70 s / 63.0 tok/s | 0.023² |
-| **`ruskin-serve`** (default, `standard`) | **0.26 s / 83.4 tok/s** | **2.02 s / 77.7 tok/s** | **7.65 s / 77.6 tok/s** | 0.031 |
-| `ruskin-serve --preset fast` | 0.27 s / 92.9 tok/s | 1.99 s / 86.4 tok/s | 7.55 s / 87.2 tok/s | 0.088 |
-| `ruskin-serve --preset turbo` (experimental) | 0.26 s / 97.3 tok/s | 1.88 s / 92.0 tok/s | 7.06 s / 97.5 tok/s | 0.173³ |
+| **`ruskin-serve`** (default: `standard`, 128K context) | **0.28 s / 77.1 tok/s** | **2.29 s / 73.0 tok/s** | **8.04 s / 70.0 tok/s** | 0.031 |
+| **`ruskin-serve --max-seq-len 32768`** | **0.26 s / 83.4 tok/s** | **2.02 s / 77.7 tok/s** | **7.65 s / 77.6 tok/s** | 0.031 |
+| `--max-seq-len 32768 --preset fast` | 0.27 s / 92.9 tok/s | 1.99 s / 86.4 tok/s | 7.55 s / 87.2 tok/s | 0.088 |
+| `--max-seq-len 32768 --preset turbo` (experimental) | 0.26 s / 97.3 tok/s | 1.88 s / 92.0 tok/s | 7.06 s / 97.5 tok/s | 0.173³ |
 
 ¹ *`-ngl 99 -cmoe -b 2048 -ub 2048 --moe-cache-mib 2600 --moe-cache-cpu-share 0.75 --spec-type draft-mtp --spec-draft-n-max 3`, the fastest of the settings we tried on separate prompts.*
 ² *`llama.cpp` with batches of 512 against itself one token at a time: rounding alone, so the floor for this test.*
-³ *Leaves out the looser draft acceptance, so the real difference is larger.*
+³ *Leaves out the looser draft acceptance, so the real difference may be larger.*
+
+With the 128K default, the KV cache of Qwen4 stays in host RAM. A shorter context keeps it in VRAM and is about 8% faster here.
 
 For mostly English text, `--speculative-num-steps 3` with a smaller draft head (`--speculative-token-map`) and `--memory-ratio 0.95` reaches 91 tok/s in chat at the KLD of `standard`. It is slower than the default in many other languages.
 
@@ -195,7 +198,7 @@ End-to-end LoRA serving with Ruskin-trained GGUF adapters (`128` output tokens, 
 - **Platforms.** Linux or WSL2 with an NVIDIA GPU (Turing `sm_75` through Blackwell `sm_120`). Prebuilt wheels cover x86_64 with Python 3.11–3.13; other platforms must build from source. Windows native, macOS and AMD ROCm are unsupported. PyTorch is pinned to `2.14.x`.
 - **Supported models only.** Only the architectures listed under *Supported models* above are tested. The other architectures inherited from FreeToken may load, but they are untested here.
 - **Models larger than RAM are slow.** When experts stream from NVMe, decode drops to single-digit tok/s (6.28 tok/s for Qwen3.8-Flash-Next on 32 GB RAM). Qwen3.5-397B cannot be served at interactive speed on an 8 GB VRAM / 32 GB RAM machine, even though Ruskin can train it there.
-- **`--preset standard` matches the GGUF as closely as llama.cpp does, not bit for bit.** The quantized kernels are ggml's, so activations are rounded to int8 inside each matrix product, on both CPU and GPU. `fast` also biases routing toward experts already on the GPU, and `turbo` also prunes low-weight expert misses, so their outputs can differ further from the base model's.
+- **`--preset standard` matches the GGUF closely, not bit for bit.** Its KL divergence from `llama.cpp` is 0.031, where `llama.cpp` with another batch size differs from itself by 0.023. The quantized kernels are ggml's, so activations are rounded to int8 inside each matrix product, on both CPU and GPU. `fast` also biases routing toward experts already on the GPU, and `turbo` also prunes low-weight expert misses, so their outputs can differ further from the base model's.
 - **Routed-expert LoRA costs decode speed on hybrid setups.** Adapters with routed-expert LoRA run on the `offload` or `fused` strategy so every expert gets its exact delta.
 - **First launch is slow.** The first run downloads prebuilt kernel bundles and JIT-compiles some kernels, which can take several minutes (about 6.5 minutes on a Colab L4). Later launches reuse the cache.
 

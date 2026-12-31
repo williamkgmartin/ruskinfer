@@ -311,4 +311,4 @@ fewer. With `offload`, drafts past 3 per step stopped paying off (at 20% and
 | Large cache, `hybrid` slower than `offload` | `--moe-strategy offload` | fetch-count rounding |
 | Hybrid CPU side slow | keep the default `--moe-cpu-threads`; bench with `ruskinfer bench bw --model` at the same thread count | round trip per layer, small-batch CPU kernels |
 | GPU-bound (high hit rate) | `fused` if the experts fit | fewer bytes (quantized dense layers), kernel bandwidth |
-| MTP gains little with `offload` on a small cache | `--moe-strategy hybrid`; keep `--speculative-num-steps` at its default 3 | — |
+| MTP gains little with `offload` on a small cache | `--moe-strategy hybrid`; keep `--speculative-num-steps` at 3 or below | — |

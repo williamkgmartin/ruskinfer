@@ -858,6 +858,10 @@ def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
         assert "3" in p_k3.args or flag[0] in p_k3.args
         assert "2" not in p_k3.args[p_k3.args.index("mtp") :]
         assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_k3.env
+    for flag in (["--moe-strategy", "offload"], ["--moe-backend=offload"], ["--moe-strategy=cpu"], ["--moe-mapped-experts"]):
+        p_own = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", extra_args=flag)  # the user's strategy, not the planner's
+        assert p_own.args[p_own.args.index("--speculative-num-steps") + 1] == "1", flag
+        assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_own.env, flag
     p_off = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", mtp=False)
     assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_off.env
     monkeypatch.setattr("freetoken.ruskin_serve._has_mapped_split", lambda: True)
