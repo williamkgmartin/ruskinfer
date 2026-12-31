@@ -57,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   build-kernel-cache:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || !github.event.inputs.skip_kernel_cache }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || !inputs.skip_kernel_cache }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

@@ -104,7 +104,7 @@ def test_ruskin_serve_planner_scaling(monkeypatch):
     p8 = plan_serve("/m/q4.gguf", hw8, q4, quality="lossless")
     assert "--moe-strategy" in p8.args and p8.args[p8.args.index("--moe-strategy") + 1] == "hybrid"
     assert "--ple-backend" in p8.args and "--embed-weights" in p8.args
-    assert "--speculative-algorithm" in p8.args and p8.args[p8.args.index("--speculative-num-steps") + 1] == "1"
+    assert "--speculative-algorithm" in p8.args and p8.args[p8.args.index("--speculative-num-steps") + 1] == "2"
     assert p8.env["FREETOKEN_PLE_CACHE_MB"] == "256"
 
     p8_fast = plan_serve("/m/q4.gguf", hw8, q4, quality="fast")
@@ -825,8 +825,8 @@ def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
         "/m/q4.gguf", hw8, q4_no_mtp, extra_args=["--speculative-draft-model-path", "/m/mtp-1207.gguf"]
     )
     assert p_side.args[p_side.args.index("--speculative-algorithm") + 1] == "mtp"
-    assert p_side.args[p_side.args.index("--speculative-num-steps") + 1] == "1"
-    assert "mtp=K=1 (draft)" in p_side.summary
+    assert p_side.args[p_side.args.index("--speculative-num-steps") + 1] == "2"
+    assert "mtp=K=2 (draft)" in p_side.summary
 
     p_side_eq = plan_serve("/m/q4.gguf", hw24, q4_no_mtp, extra_args=["--spec-draft-model=/m/mtp-1207.gguf"])
     assert p_side_eq.args[p_side_eq.args.index("--speculative-algorithm") + 1] == "mtp"
@@ -848,10 +848,26 @@ def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
     assert p_dflash.args.count("--spec-num-steps") == 1
     assert "mtp=off" in p_dflash.summary
 
-    # K scaling: hybrid standard -> K=1, resident fused standard -> K=2, turbo -> K=2
+    # K=2 everywhere but on experts mapped from disk; on hybrid the planner also has every draft verified
     p_hyb = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard")
     assert p_hyb.args[p_hyb.args.index("--moe-strategy") + 1] == "hybrid"
-    assert p_hyb.args[p_hyb.args.index("--speculative-num-steps") + 1] == "1"
+    assert p_hyb.args[p_hyb.args.index("--speculative-num-steps") + 1] == "2"
+    assert p_hyb.env["FREETOKEN_SPEC_MIN_CONFIDENCE"] == "0"
+    for flag in (["--spec-num-steps", "3"], ["--speculative-num-steps", "3"], ["--spec-num-steps=3"]):
+        p_k3 = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", extra_args=flag)
+        assert "3" in p_k3.args or flag[0] in p_k3.args
+        assert "2" not in p_k3.args[p_k3.args.index("mtp") :]
+        assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_k3.env
+    for flag in (["--moe-strategy", "offload"], ["--moe-backend=offload"], ["--moe-strategy=cpu"], ["--moe-mapped-experts"]):
+        p_own = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", extra_args=flag)  # the user's strategy, not the planner's
+        assert p_own.args[p_own.args.index("--speculative-num-steps") + 1] == "1", flag
+        assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_own.env, flag
+    p_off = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="standard", mtp=False)
+    assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_off.env
+    monkeypatch.setattr("freetoken.ruskin_serve._has_mapped_split", lambda: True)
+    p_map = plan_serve("/m/q4.gguf", ServeHardware("RTX 4060 Laptop", 8.0, 7.6, 15.0, 11.0), q4_mtp, preset="standard")
+    assert "--moe-mapped-experts" in p_map.args and p_map.args[p_map.args.index("--speculative-num-steps") + 1] == "1"
+    assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_map.env
 
     p_fused = plan_serve("/m/q4.gguf", hw24, q4_mtp, preset="standard")
     assert p_fused.args[p_fused.args.index("--moe-strategy") + 1] == "fused"
@@ -859,6 +875,7 @@ def test_ruskin_serve_qwen4_mtp_sidecar_dflash_and_k_scaling(monkeypatch):
 
     p_turbo = plan_serve("/m/q4.gguf", hw8, q4_mtp, preset="turbo")
     assert p_turbo.args[p_turbo.args.index("--speculative-num-steps") + 1] == "2"
+    assert "FREETOKEN_SPEC_MIN_CONFIDENCE" not in p_turbo.env
 
 
 def test_inkling2_dspark_registry_and_proposer():
