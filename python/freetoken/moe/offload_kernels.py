@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 from flashlib.kernels.slot_cache import lru_ensure
+from freetoken.kernel.prefill_assign import MAX_EXPERTS, prefill_assign_jit
+from freetoken.moe.prefill_prefetch import RESERVED
 from freetoken.utils.torch_utils import is_cuda_oom
 
 
@@ -74,32 +76,101 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     )
 
 
-def ensure_experts_prefill(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
-    """``ensure_experts`` for a prefill's routing: the same LRU decisions, from plain tensor ops.
+class HybridRoutes(NamedTuple):
+    """One layer's routes split between the GPU and the CPU, each [bs, top_k]."""
+
+    gpu_slots: torch.Tensor  # cache slot of each route; a CPU route is -1, or 0 with clamp
+    gpu_w: torch.Tensor  # router weights, 0 for a CPU route
+    cpu_ids: torch.Tensor  # expert ids, -1 for a GPU route
+
+
+# The GPU's expert GEMM per prompt token, in units of one expert's fetch: the CPU computes during it too
+_PREFILL_GPU_TOKEN_COST = float(os.getenv("FREETOKEN_PREFILL_GPU_TOKEN_COST", "0.03"))
+
+
+def ensure_experts_prefill(
+    cache, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor | None = None, clamp: bool = False
+) -> HybridRoutes | None:
+    """The experts a short prompt routes to: which are cached, which the GPU fetches and where, which the CPU computes.
 
     ``lru_ensure`` keeps the whole query in registers and is specialized on its size, so a prompt's
     routes (tokens * top_k) cost a compile of up to minutes per power of two. Here the query is
-    reduced to a mask over this layer's experts first: nothing is compiled, and the cost does not
-    grow with the prompt. Fixed shapes and no host sync, but too many launches for a decode step.
-    The pool must hold at least ``num_experts`` slots. ``lru_stats`` is left alone: it reports decode."""
+    reduced to a count per expert first: one launch, compiled once, whose cost hardly grows with the prompt.
+    The pool must hold at least ``num_experts`` slots. ``lru_stats`` is left alone: it reports decode.
+
+    A prompt visits every layer once and routes to more experts than the cache holds, so evicting the
+    least recently used ones would throw out the experts of the layers still to come. After empty slots, those
+    this prefill filled for its earlier layers go first, and a hit does not become more recent than them.
+
+    With ``weights`` (hybrid) the CPU computes a share of the missing experts instead of the GPU fetching
+    them, and the routes come back split as from :func:`ensure_experts_hybrid`. Fetching an expert costs the
+    same for one token as for all, so the CPU takes those with the fewest tokens, up to the count at which
+    both sides finish together (``cache.prefill_cpu_cost``).
+
+    Experts that ``cache.prefill_prefetch`` fetched for this layer count as cached; the table never lists them."""
+    num_slots = cache.pool_slots(layer_id)
+    assert num_slots >= cache.num_experts, "a prefill may route to every expert of the layer"
+    prefetch = cache.prefill_prefetch
+    early = prefetch.arrive(layer_id) if prefetch is not None else None
+    popularity = prefetch.popularity[layer_id] if prefetch is not None else None
+    position = cache.next_sparse_prefill_position(layer_id)
+    costs = (0, 0, 0)
+    if weights is not None:
+        expert_cost, token_cost = cache.prefill_cpu_cost[layer_id]
+        costs = tuple(round(c * 1024) for c in (expert_cost, token_cost, _PREFILL_GPU_TOKEN_COST * expert_ids.shape[0]))
+    assign = _assign_prefill_kernel if expert_ids.is_cuda and cache.num_experts <= MAX_EXPERTS else _assign_prefill_ops
+    return assign(cache, layer_id, expert_ids, weights, clamp, position, costs, popularity, early)
+
+
+def _assign_prefill_kernel(cache, layer_id, expert_ids, weights, clamp, position, costs, popularity, early) -> HybridRoutes | None:
+    assert expert_ids.dtype == torch.int32 and expert_ids.is_contiguous(), (expert_ids.dtype, expert_ids.stride())
+    id_of_slot, usage = cache.pool_state(layer_id)
+    routes = None
+    if weights is not None:
+        weights = weights.float().contiguous()
+        routes = HybridRoutes(expert_ids, torch.empty_like(weights), torch.empty_like(expert_ids))
+    experts, slots = early if early is not None else (None, None)
+    prefill_assign_jit(cache.num_experts, (
+        expert_ids, weights, routes and routes.gpu_w, routes and routes.cpu_ids,
+        cache.slot_for_id[layer_id], cache.slot_for_id, id_of_slot, usage, cache.step,
+        cache.evict_slots, cache.src_indices, cache.num_indices, popularity, experts, slots,
+        expert_ids.numel(), expert_ids.shape[0], layer_id, cache.num_experts, usage.numel(), position,
+        0 if experts is None else experts.numel(), *costs, RESERVED, int(clamp),
+    ), cache.num_indices)
+    return routes
+
+
+def _assign_prefill_ops(cache, layer_id, expert_ids, weights, clamp, position, costs, popularity, early) -> HybridRoutes | None:
+    """The rules of ``kernel/csrc/jit/prefill_assign.cuh`` as tensor ops: the reference for its test, and the CPU's version."""
     id_of_slot, usage = cache.pool_state(layer_id)
     slot_row = cache.slot_for_id[layer_id]
     num_experts, num_slots = cache.num_experts, id_of_slot.numel()
-    assert num_slots >= num_experts, "a prefill may route to every expert of the layer"
     ids = expert_ids.reshape(-1).long()
     order = torch.arange(num_slots, device=ids.device)
 
-    active = torch.zeros(num_experts, dtype=torch.bool, device=ids.device).index_fill_(0, ids, True)
-    hit = active & (slot_row >= 0)
-    missing = active & (slot_row < 0)
+    tokens = torch.zeros(num_experts, dtype=torch.int32, device=ids.device).index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+    if popularity is not None:
+        popularity.mul_(0.9).add_(tokens.float() / expert_ids.shape[0])
+    hit = (tokens > 0) & (slot_row >= 0)
+    missing = (tokens > 0) & (slot_row < 0)
+    if early is not None:
+        missing[early[0].long()] = False
+    if weights is not None:
+        on_cpu = _prefill_cpu_share(tokens, missing, *costs)
+        missing = missing & ~on_cpu
     num_missing = missing.sum()
     step = cache.step.add_(1)
+    first_step = step - position  # of this prefill's first layer
     # amax with 0 leaves a slot alone, so the experts that are no hit can all point at slot 0
-    usage.scatter_reduce_(0, slot_row.clamp_min(0).long(), torch.where(hit, step, 0), "amax")
+    hit_slots = slot_row.clamp_min(0).long()
+    usage.scatter_reduce_(0, hit_slots, torch.where(hit, first_step - 1, 0), "amax")
 
-    # least-recently-used slots, ties to the lowest; the hits carry this step and so sort last
-    victims = torch.topk(usage * num_slots + order, num_experts, largest=False).indices
+    # empty slots, those filled earlier in this prefill, then the least recently used, ties to the lowest; never this layer's hits
+    age = torch.where(usage == 0, -2, torch.where((usage >= first_step) & (usage < RESERVED), -1, usage)) * num_slots + order
+    age.scatter_reduce_(0, hit_slots, torch.where(hit, torch.iinfo(age.dtype).max, torch.iinfo(age.dtype).min), "amax")
+    victims = torch.topk(age, num_experts, largest=False).indices
     taken = order[:num_experts] < num_missing
+    victims = torch.sort(torch.where(taken, victims, victims + num_slots)).values % num_slots  # the taken ones in slot order
     rows = torch.sort(missing, descending=True, stable=True).indices  # the missing experts in id order, then the rest
     old = id_of_slot[victims]
     # amin with the largest int32 leaves an entry alone: the slots that evict nothing all point at id 0, which may be
@@ -115,15 +186,35 @@ def ensure_experts_prefill(cache, layer_id: int, expert_ids: torch.Tensor) -> No
     cache.evict_slots[:num_experts] = victims.to(torch.int32)
     cache.src_indices[:num_experts] = rows.to(torch.int32)
     cache.num_indices.copy_(num_missing)
-    expert_ids.copy_(slot_row[ids].view_as(expert_ids))
+    slot = slot_row.clone()
+    if early is not None:
+        slot[early[0].long()] = early[1]
+    routes = None
+    if weights is not None:
+        cpu_route = on_cpu[ids].view_as(expert_ids)
+        routes = HybridRoutes(expert_ids, torch.where(cpu_route, 0, weights.float()), torch.where(cpu_route, expert_ids, -1))
+        slot[on_cpu] = -1
+    expert_ids.copy_(slot[ids].view_as(expert_ids))
+    if clamp:
+        expert_ids.clamp_min_(0)
+    return routes
 
 
-class HybridRoutes(NamedTuple):
-    """One layer's routes split between the GPU and the CPU, each [bs, top_k]."""
-
-    gpu_slots: torch.Tensor  # cache slot of each route; a CPU route is -1, or 0 with clamp
-    gpu_w: torch.Tensor  # router weights, 0 for a CPU route
-    cpu_ids: torch.Tensor  # expert ids, -1 for a GPU route
+def _prefill_cpu_share(tokens: torch.Tensor, missing: torch.Tensor, expert_cost: int, token_cost: int, gpu_cost: int) -> torch.Tensor:
+    """The missing experts the CPU computes, as a mask: ``expert_cost`` + ``token_cost`` per token after the first, in 1/1024
+    of one expert's fetch, against 1024 for each expert left to fetch and ``gpu_cost`` for the GPU's own share of the layer."""
+    num_experts = tokens.numel()
+    order = torch.sort(torch.where(missing, tokens, torch.iinfo(tokens.dtype).max), stable=True).indices
+    num_missing = missing.sum()
+    rank = torch.arange(num_experts, device=tokens.device)
+    listed = rank < num_missing
+    cost = torch.where(listed, expert_cost + token_cost * (tokens[order].long() - 1), 0).cumsum(0)
+    rest = (num_missing - rank - 1) * 1024 + gpu_cost
+    slower = torch.where(listed, torch.maximum(cost, rest), torch.iinfo(torch.int64).max)
+    least = slower.min()
+    best = torch.where(slower == least, rank, num_experts).min()
+    take = listed & (rank <= best) & (least < num_missing * 1024 + gpu_cost)
+    return torch.zeros_like(missing).index_put_((order,), take)
 
 
 def ensure_experts_hybrid(

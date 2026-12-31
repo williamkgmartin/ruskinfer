@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """MTPProposer: drafts with the checkpoint's own MTP layer, one draft token per chained forward."""
 
 from __future__ import annotations
@@ -122,6 +123,7 @@ def read_token_map(path: str, vocab_size: int) -> torch.Tensor:
 
 class MTPProposer(Proposer):
     radix_lookahead = True
+    gives_confidence = True
 
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
@@ -276,9 +278,16 @@ class MTPProposer(Proposer):
         with get_global_ctx().forward_batch(batch, kv_cache=self.kv, attn_backend=backend, hide_target_state=True):
             return self.draft.forward_hidden(embeds, prev_hidden)
 
-    def _draft_token(self, hidden: torch.Tensor) -> torch.Tensor:
-        token = self.lm_head.logits(self.draft.head_input(hidden)).argmax(dim=-1)
-        return token if self.hot_ids is None else self.hot_ids[token]
+    def _draft_token(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each row's argmax token and its probability, or 1 if nobody asks for it."""
+        logits = self.lm_head.logits(self.draft.head_input(hidden))
+        if self.with_confidence:
+            top, token = logits.float().log_softmax(dim=-1).max(dim=-1)
+            p = top.exp()
+        else:
+            token = logits.argmax(dim=-1)
+            p = torch.ones_like(token, dtype=torch.float32)
+        return token if self.hot_ids is None else self.hot_ids[token], p
 
     def _view(self, req, cached_len: int, device_len: int) -> _DraftReq:
         return _DraftReq(cached_len, device_len, req.table_idx, getattr(req, "mrope_delta", 0), getattr(req, "mrope_positions_full", None))
@@ -315,19 +324,21 @@ class MTPProposer(Proposer):
 
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
         cs = [r.cached_len for r in reqs]
-        if self.chain_graphs is not None and (drafts := self.chain_graphs.replay(reqs, cs)) is not None:
-            return SpecProposal(drafts)
+        if self.chain_graphs is not None and (replayed := self.chain_graphs.replay(reqs, cs)) is not None:
+            drafts, confidence = replayed
+            return SpecProposal(drafts, confidence=confidence)
         token = self.relay.d1[rows]
         hidden = self.relay.hidden[rows]
-        drafts = [token]
+        drafts, confidence = [token], [self.relay.p1[rows]]
         for j in range(1, self.k):
             # chain step j drafts at position C+j-1 with the previous step's draft hidden standing in for the target's
             views = [self._view(r, c + j - 1, c + j) for r, c in zip(reqs, cs)]
             batch = self._draft_batch(views, "decode", 1, self.chain_backend)
             hidden = self._forward(batch, self.chain_backend, self.draft.embed_tokens.forward(token), hidden)
-            token = self._draft_token(hidden)
+            token, p = self._draft_token(hidden)
             drafts.append(token)
-        return SpecProposal(torch.stack(drafts, dim=1))
+            confidence.append(p)
+        return SpecProposal(torch.stack(drafts, dim=1), confidence=torch.stack(confidence, dim=1))
 
     def feature_sink(self, batch: Batch) -> _PrefillSink | _VerifySink:
         if batch.phase == "verify":
@@ -335,13 +346,13 @@ class MTPProposer(Proposer):
         self._prefill_sink = _PrefillSink([(r.cached_len, r.device_len) for r in batch.reqs])
         return self._prefill_sink
 
-    def _extend_forward(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Draft hiddens of a verify-shaped batch; returns each request's row at its last accepted position and that row's argmax."""
+    def _extend_forward(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Draft hiddens of a verify-shaped batch; returns each request's row at its last accepted position, that row's argmax and its probability."""
         input_ids = get_global_ctx().batch.input_ids
         n = input_ids.shape[0]
         hidden = self.draft.forward_hidden(self.draft.embed_tokens.forward(input_ids), self.verify_hidden[:n])
         picked = hidden[self.picked_rows[: n // (self.k + 1)]]
-        return picked, self._draft_token(picked)
+        return picked, *self._draft_token(picked)
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Redraft positions C..C+k from the target's verify hiddens, then relay each request's row at its last accepted position."""
@@ -361,14 +372,15 @@ class MTPProposer(Proposer):
         self.extend_backend.prepare_metadata(draft)
         graphs = self.extend_graphs
         if graphs is not None and graphs.can_use_cuda_graph(draft) and padded in graphs.graph_map:
-            picked, d1 = graphs.replay(draft)
+            picked, d1, p1 = graphs.replay(draft)
         else:
             with get_global_ctx().forward_batch(draft, kv_cache=self.kv, attn_backend=self.extend_backend, hide_target_state=True):
-                picked, d1 = self._extend_forward()
-            picked, d1 = picked[:bs], d1[:bs]
+                picked, d1, p1 = self._extend_forward()
+            picked, d1, p1 = picked[:bs], d1[:bs], p1[:bs]
         table = make_device_tensor([r.table_idx for r in batch.reqs], torch.int64, self.device)
         self.relay.hidden[table] = picked
         self.relay.d1[table] = d1
+        self.relay.p1[table] = p1
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """Draft the chunk's positions: row p pairs token p+1 with the target hidden at p; a final chunk adds the sampled token's row and relays it."""
@@ -413,4 +425,4 @@ class MTPProposer(Proposer):
             table = make_device_tensor([r for _, r in finals], torch.int64, self.device)
             picked = out[idx]
             self.relay.hidden[table] = picked
-            self.relay.d1[table] = self._draft_token(picked)
+            self.relay.d1[table], self.relay.p1[table] = self._draft_token(picked)

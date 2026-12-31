@@ -35,14 +35,32 @@ The two run in one of two modes:
 
 ### Short prompts
 
-A chunk of at most 384 tokens copies only the experts it routes to that are not
-in the GPU cache yet. Without this, every short prompt pays the copy of the whole
-model's experts. The copy cannot start before the layer's router has run, so there
-is no overlap, and past some length streaming whole layers is faster: between 474
-and 808 tokens on an RTX 4060 Laptop with Qwen4-35B-A3B, the only setup measured.
-`FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` changes the limit (0 always streams). It does
-not apply while some layers are not pinned, or if any slot pool holds less than one
+A short chunk copies only the experts it routes to that are not in the GPU cache
+yet. Without this, every short prompt pays the copy of the whole model's experts.
+The limit is 1,536 tokens where the CPU shares the work (see below) and 384 otherwise.
+On an RTX 4060 Laptop with Qwen4-35B-A3B, the only setup measured, streaming whole
+layers becomes faster at about 2,000 tokens with the CPU's share.
+`FREETOKEN_SPARSE_PREFILL_MAX_TOKENS` sets both limits (0 always streams; with the CPU's share
+at most 4,096). Short chunks
+stream too while some layers are not pinned, or if any slot pool holds less than one
 layer of experts.
+
+Three things keep the copies of a short chunk few and early:
+
+- **Eviction.** A prompt visits every layer once and needs more experts than the cache
+  holds. It replaces the experts it loaded for its own earlier layers first, so those of the
+  layers still to come stay cached.
+- **The CPU's share** (`hybrid`). Copying an expert costs the same for one token as for
+  hundreds, so the CPU computes the missing experts with the fewest tokens, as many as it
+  can finish while the rest are copied. The split comes from the bandwidths that
+  `ruskinfer bench bw` measured, so it needs that profile for every kind of expert layer
+  and no explicit `--moe-hybrid-max-fetch`. It is off if an adapter changes any expert, with
+  `--expert-parallel-size`, and for some models that mix quantized and float experts.
+- **Early copies.** While a layer computes, PCIe would be idle. The experts that recent
+  prompts used most in the next layers are copied then, before the router has run.
+  `FREETOKEN_PREFILL_PREFETCH_PER_TOKEN` sets how many per prompt token and layer
+  (default 0.13, 0 turns it off). Not with `--expert-parallel-size`.
+
 DeepSeek-V4 also loads only the routed experts when a chunk has fewer routes
 (tokens × experts per token) than a layer has experts, whatever the limit is set to.
 
@@ -104,6 +122,16 @@ own stream, next to the layer's kernels on the compute stream:
    per chunk, so a larger chunk gives compute more work to hide it behind,
    until compute catches up with the copy. A larger chunk also needs more
    activation memory, see [Activation memory](#activation-memory).
+   `--max-long-prefill-length` gives long prompts a larger chunk without a
+   smaller expert cache for everything else. While such a prompt is read, the
+   last slots of the cache lend their memory to its activations; those experts
+   are loaded again when next needed. The server logs the chunk and the number
+   of slots, and lowers the chunk if the cache cannot spare enough. With
+   Qwen4-35B-A3B on an RTX 4060 Laptop (8 GB), 8192 over a base of 2048 brings
+   the first token of a 15,000-token prompt from 9.5 s to 7.0 s, and of a
+   4,000-token prompt from 2.5 s to 2.0 s. Needs `offload` or `hybrid` on one
+   NVIDIA GPU, all experts in one quant format, no sliding-window cache, and no
+   DFlash or DSpark.
 2. **Skip experts already on the GPU** (`--moe-prefill-hit-d2d`, CUDA >= 13).
    Experts already in the cache are copied on the GPU and only the misses
    cross PCIe. The gain grows with the share of experts the cache holds, so it

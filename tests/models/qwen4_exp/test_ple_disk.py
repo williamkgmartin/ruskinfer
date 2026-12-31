@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -97,6 +98,65 @@ def test_page_cache_reads_and_shared_heads(tmp_path):
     assert torch.equal(sum(parts).view(-1), want)
     with pytest.raises(RuntimeError, match="PLE share"):
         cached.share(3, 3)
+
+
+def test_start_reads_brings_a_tokens_rows_into_the_page_cache(tmp_path):
+    want_store, _, args = _make_store(tmp_path)
+    store, *_ = _make_store(tmp_path, write=False, page_cache=True)
+    fd = os.open(tmp_path / "ple-table.bin", os.O_RDONLY)
+    os.fsync(fd)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)  # no read-ahead of this descriptor's own
+    emb = _embedding()
+    rows = emb.row_ids(_meta([[7]], [[3, 5]], decode=True)).flatten().tolist()
+    width = args.ngram_head_dim
+
+    def cached():
+        n = 0
+        for row in rows:
+            try:
+                n += os.preadv(fd, [bytearray(width)], row * width, os.RWF_NOWAIT) == width
+            except BlockingIOError:
+                pass
+        return n
+
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        if cached():
+            pytest.skip("this file system keeps the file in memory")
+        run = torch.tensor([3, 5, 7], dtype=torch.int64)
+        store.start_reads(run.data_ptr(), 1)
+        end = time.monotonic() + 10
+        while cached() < len(rows) and time.monotonic() < end:
+            time.sleep(0.01)
+        assert cached() == len(rows)
+    finally:
+        os.close(fd)
+    assert torch.equal(_fill(store, args, (3, 5), [7]), _fill(want_store, args, (3, 5), [7]))
+
+
+@requires_cuda
+def test_a_verify_starts_reading_its_pending_token_before_the_drafts_are_known(tmp_path):
+    disk, _, args = _make_table(tmp_path)
+    started = []
+
+    class Store:
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+        def start_reads(self, addr, n):
+            started.append(ctypes.cast(addr, ctypes.POINTER(ctypes.c_int64))[: n + 2])
+
+    store, disk._store = disk._store, Store()
+    req = SimpleNamespace(input_ids=torch.tensor([3, 4, 7], dtype=torch.int32), device_len=6, cached_len=2)
+    batch = SimpleNamespace(
+        is_decode=False, rows_per_req=4, input_ids=torch.tensor([7, 8, 9, 10], dtype=torch.int32, device="cuda"), reqs=[req], size=1, padded_size=1)
+    disk.host_fill_batch(batch, use_graph=False)
+    assert started == []  # --ple-backend disk reads around the page cache
+    disk._page_cache = True
+    disk.host_fill_batch(batch, use_graph=False)
+    assert started == [[3, 4, 7]]
+    disk.host_fill_batch(_decode_batch([3, 4], 7), use_graph=False)
+    assert len(started) == 1  # a plain decode waits for no drafts
 
 
 def _write_checkpoint(tmp_path, table, n_shards):
@@ -342,6 +402,47 @@ def test_eager_fill_does_not_overwrite_an_in_flight_lookup(tmp_path):
     torch.cuda.synchronize()
     for i, (out, step_ids) in enumerate(zip(got, ids)):
         assert _bitwise_equal(out, oracle.lookup(step_ids)), f"step {i} read another step's rows"
+
+
+@requires_cuda
+def test_prefill_rows_are_read_in_the_background(tmp_path):
+    """``fill`` returns while the reads still run, ``lookup`` waits for them, and a prompt that never reached its lookup,
+    or whose reads failed, does not spoil the next one."""
+    import threading
+
+    disk, oracle, _ = _make_table(tmp_path)
+    emb = _embedding()
+    read, gate = disk._read, threading.Event()
+
+    def slow(*args):
+        assert gate.wait(30)
+        read(*args)
+
+    def fail(*args):
+        raise OSError("read error (injected)")
+
+    def fill(tokens):
+        disk.fill([torch.tensor([EOS, EOS, *tokens])], graph=False)
+        return emb.row_ids(_meta([tokens], [[EOS, EOS]])).cuda()
+
+    disk._read = slow
+    ids = fill([3, 4, 5])  # would deadlock if it waited for the reads
+    assert not disk._eager_pending.done()
+    threading.Timer(0.2, gate.set).start()
+    assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+    fill([6, 7, 8, 9])  # aborted: no lookup
+    ids = fill([11, 12])
+    assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
+
+    disk._read = fail
+    ids = fill([3, 4])
+    with pytest.raises(OSError, match="injected"):
+        disk.lookup(ids)
+    fill([5, 6])  # failed, and no lookup either
+    disk._read = read
+    ids = fill([7, 8])
+    assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids))
 
 
 @requires_cuda

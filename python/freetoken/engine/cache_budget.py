@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Pure GPU-memory budget policy shared by startup auto-sizing and runtime rebuild.
 
 No torch/GPU side effects: every function here is integer/byte arithmetic over already-
@@ -5,6 +6,8 @@ measured quantities, so it is unit-testable without a device.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import torch
 
@@ -91,6 +94,27 @@ def prefill_activation_reserve_bytes(
     needed_headroom = attn_bytes + moe_bytes + graph_overhead
     implicit_headroom = int(max(0.0, 1.0 - memory_ratio) * baseline_free)
     return max(0, needed_headroom - implicit_headroom)
+
+
+def plan_slot_lending(config, baseline_free: int, wanted: int, slot_bytes: int, spare_slots: int) -> tuple[int, int]:
+    """(chunk tokens, expert slots lent to it) for prompts longer than ``max_extend_tokens``: the largest chunk up to ``wanted``
+    whose memory beyond a normal chunk's fits ``spare_slots``. (0, 0) if none is larger than the normal one."""
+    base = config.max_extend_tokens
+
+    def reserve(tokens: int) -> int:
+        view = SimpleNamespace(**{k: getattr(config, k, None) for k in ("model_config", "dtype", "cuda_graph_bs", "cuda_graph_max_bs", "max_running_req")})
+        view.max_extend_tokens = tokens
+        return prefill_activation_reserve_bytes(view, baseline_free, config.memory_ratio)
+
+    tokens = wanted
+    while tokens > base:
+        # a slot more than the bytes need: each bank lends whole 2 MiB pages, less than one page short per bank
+        extra = reserve(tokens) - reserve(base)
+        slots = -(-(extra + (8 << 20)) // slot_bytes) if extra > 0 else 0
+        if slots <= spare_slots:
+            return tokens, slots
+        tokens = (tokens - 1) // 1024 * 1024
+    return 0, 0
 
 
 def net_cache_budget_bytes(

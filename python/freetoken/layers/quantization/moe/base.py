@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """The MoE side: per-layer config, bank descriptions, the kernel ABC and the Method base."""
 
 from __future__ import annotations
@@ -85,6 +86,8 @@ class ExpertView:
     slots: torch.Tensor | None = None
     n: int | None = None
     alphas: tuple[torch.Tensor, torch.Tensor] | None = None
+    # the CPU computes some of the routes: id -1 here, or 0 with weight 0 where the kernel does not skip them
+    partial: bool = False
 
 
 def fused_piece(pieces: dict[str, torch.Tensor], role: str) -> torch.Tensor:
@@ -144,6 +147,10 @@ class MoEKernel(ABC):
     # Hybrid decode hands the GPU a route split with such holes; kernels without this get the holes
     # pointed at slot 0 with weight 0 (slot storage is zero-filled at allocation, so that is exact).
     supports_inactive_slots: ClassVar[bool] = False
+
+    def prefill_skips_inactive(self, cfg: MoEConfig) -> bool:
+        """The same for ``apply`` with ``is_prefill``, which is other code in most kernels."""
+        return False
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         return None

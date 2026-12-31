@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, List
 
 import torch
@@ -12,6 +13,10 @@ from freetoken.engine.spec_protocol import SpecForwardOutput
 
 from .proposer import DraftContext, Proposer, SpecProposal
 from .rejection import reject, reject_with_draft_probs
+
+# A draft is verified only if it and all before it are right with at least this probability, by the draft model's own estimate.
+# Each verified row makes a step longer, mostly by the experts it needs that are not on the GPU. 0 verifies every draft.
+_MIN_CONFIDENCE = float(os.getenv("FREETOKEN_SPEC_MIN_CONFIDENCE", "0.3"))
 
 if TYPE_CHECKING:
     from freetoken.core import Batch, Req
@@ -48,6 +53,8 @@ class SpecRunner:
         self.engine = None
         # the step's drafts, from propose_into to the verify_step of the same batch
         self._proposal: SpecProposal | None = None
+        self._live: torch.Tensor | None = None  # [bs] how many of them the verify looks at; None for all
+        self._live_rows: torch.Tensor | None = None  # the same per row of the verify batch, read by its graph
 
     @classmethod
     def adjust_config(cls, config, override) -> None:
@@ -82,6 +89,17 @@ class SpecRunner:
         """Second construction phase, after the pools and before graph capture."""
         self.engine = engine
         self._host = torch.zeros(self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=True)
+        cache = engine.moe_offload_cache
+        self._live_rows = None
+        # with every expert on the GPU a row costs next to nothing
+        if _MIN_CONFIDENCE > 0 and self.proposer.gives_confidence and cache is not None and (
+            cache.cache_size < cache.num_layers * cache.num_experts
+        ):
+            config = self.config
+            reqs = max(config.max_running_req + 1, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []))
+            self._live_rows = torch.ones(reqs * (self.k + 1), dtype=torch.bool, device=self.device)
+            cache.live_rows = self._live_rows
+        self.proposer.with_confidence = self._live_rows is not None
         pool = engine.linear_state_pool
         states = {s.name: pool.slot_state(s.name) for s in self.config.spec_slot_states} if pool is not None else {}
         self.proposer.attach(DraftContext(
@@ -106,7 +124,18 @@ class SpecRunner:
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
         proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
-        self._proposal = proposal._replace(draft_token_ids=self.engine.agree_tokens(proposal.draft_token_ids))
+        drafts, self._live = proposal.draft_token_ids, None
+        if self._live_rows is None or proposal.confidence is None:
+            drafts = self.engine.agree_tokens(drafts)
+        else:
+            live = (proposal.confidence.cumprod(dim=1) >= _MIN_CONFIDENCE).sum(dim=1, keepdim=True)
+            agreed = self.engine.agree_tokens(torch.cat([drafts, live], dim=1))
+            drafts, self._live = agreed[:, :-1], agreed[:, -1]
+            # row j reads the pending token and j drafts; rows of padding requests are dead but for their first
+            per_req = self._live_rows.view(-1, self.k + 1)
+            per_req[:, 1:] = False
+            per_req[: len(reqs)] = torch.arange(self.k + 1, device=self.device) <= agreed[:, -1:]
+        self._proposal = proposal._replace(draft_token_ids=drafts)
         cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
         token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
 
@@ -119,11 +148,15 @@ class SpecRunner:
         logits = engine.forward_logits(batch)[: bs * width]
         proposal, self._proposal = self._proposal, None
         if proposal.draft_support_probs is not None:
+            assert self._live is None, "sampled drafts have no confidence gate"
             out, emitted = reject_with_draft_probs(
                 logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
             )
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+            if self._live is not None:
+                # the first row not verified is past the last live one, whose own token is the target's
+                emitted = torch.minimum(emitted, self._live)
         verdict = engine.agree_tokens(torch.cat([out, emitted.unsqueeze(1)], dim=1))
         out, emitted = verdict[:, :width], verdict[:, width]
         host = self._host[:bs]

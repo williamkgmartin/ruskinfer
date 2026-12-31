@@ -75,6 +75,9 @@ class GgmlMoEKernel(MoEKernel):
     cpu_format = "gguf"
     supports_inactive_slots = True
 
+    def prefill_skips_inactive(self, cfg: MoEConfig) -> bool:
+        return all(is_quantized(t) for t in expert_types(cfg))  # a float half reads every route's slot
+
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         if not is_quantized(expert_types(cfg)[0]):
             reason = gated_epilogue_reason(cfg)
@@ -116,8 +119,8 @@ class GgmlMoEKernel(MoEKernel):
             return self._apply_float(layer, x, topk_weights, topk_ids, view, gate_up_type, is_prefill=is_prefill)
         assert not layer.apply_router_weight_on_input, "GGUF experts apply the router weights on the output"
         ids = topk_ids.to(torch.int32)
-        # hybrid decode's CPU routes and, under expert parallelism, the other GPUs' routes are -1
-        inactive = (not is_prefill and cfg.decode_target == "hybrid") or getattr(layer, "expert_range", None) is not None
+        # hybrid's CPU routes (decode and short prompts) and, under expert parallelism, the other GPUs' routes are -1
+        inactive = (not is_prefill and cfg.decode_target == "hybrid") or view.partial or getattr(layer, "expert_range", None) is not None
         gate_up = view.tensors["gate_up"]
         # a float half runs on the fused MoE's grouped GEMM, with its config for this layer's shape
         config = None

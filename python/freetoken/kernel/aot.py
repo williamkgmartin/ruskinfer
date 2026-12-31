@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 from __future__ import annotations
 
 import concurrent.futures
@@ -124,6 +125,21 @@ def _fast_index_copy_multi_spec(num_threads: int, blocks_per_bank: int) -> Kerne
     return KernelSpec(name=_make_name("fast_index_copy_multi", *args), build=build)
 
 
+def _prefill_assign_spec(room: int) -> KernelSpec:
+    args = make_cpp_args(room)
+
+    def build(build_directory: pathlib.Path) -> object:
+        return load_jit(
+            "prefill_assign",
+            *args,
+            cuda_files=["prefill_assign.cuh"],
+            cuda_wrappers=[("launch", f"&PrefillAssign<{args}>::run")],
+            build_directory=str(build_directory),
+        )
+
+    return KernelSpec(name=_make_name("prefill_assign", *args), build=build)
+
+
 def _batch_memcpy_spec() -> KernelSpec:
     def build(build_directory: pathlib.Path) -> object:
         return load_jit(
@@ -166,6 +182,7 @@ def default_kernel_specs() -> tuple[KernelSpec, ...]:
     # prefill hit-D2D gather (HBM-bound: wide grid) + its miss-side batch H2D binding.
     specs.append(_fast_index_copy_multi_spec(num_threads=1024, blocks_per_bank=64))
     specs.append(_batch_memcpy_spec())
+    specs.extend(_prefill_assign_spec(room) for room in (256, 512, 1024))
     specs.append(_radix_spec())
     specs.append(_ggml_spec())
 

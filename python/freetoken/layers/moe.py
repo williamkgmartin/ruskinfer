@@ -31,6 +31,24 @@ _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 # missing active experts into the LRU slot cache instead of streaming all num_experts over
 # PCIe and invalidating the 2*num_experts prefill staging slots. Set to 0 to disable.
 _SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "384"))
+# The same limit where the CPU computes a share of the missing experts (hybrid): streaming whole layers catches up later.
+_SHARED_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "1536"))
+
+
+def shared_prefill_max_tokens() -> int:
+    return min(_SHARED_PREFILL_MAX_TOKENS, 4096)  # it sizes the CPU executor's buffers
+
+
+def can_share_prefill(layers, cache: OffloadMoeCache) -> bool:
+    """Whether the CPU can compute a share of short prompts' experts, asked once for the whole model: the layers of one
+    prompt must all load their experts the same way, as streaming writes over slots that the other way uses."""
+    if any(layer.__dict__.get("_expert_lora") is not None or layer.expert_range is not None for layer in layers):
+        return False  # the CPU has no expert LoRA, and one GPU's share of the experts takes the kernel of decode
+    # a GPU kernel that does not skip the CPU's routes reads slot 0 for them, times 0: its content must be of the layer's format
+    one_format = len(set(cache.layer_layout)) == 1
+    return one_format or all(layer.prefill_skips_inactive_slots for layer in layers)
+
+
 # unpinned (locked / mapped) layers' prefill copies only the routed experts; 0 copies whole layers (A/B switch)
 _UNPINNED_SPARSE_PREFILL = os.getenv("FREETOKEN_UNPINNED_SPARSE_PREFILL", "1") != "0"
 
@@ -231,6 +249,10 @@ class OffloadMoELayer(MoELayer):
     def skips_inactive_slots(self) -> bool:
         return self.quant_method.kernel.supports_inactive_slots
 
+    @property
+    def prefill_skips_inactive_slots(self) -> bool:
+        return self.quant_method.kernel.prefill_skips_inactive(self.quant_method.cfg)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -348,6 +370,13 @@ class OffloadMoELayer(MoELayer):
         assert cache is not None
         topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
+        dead = None
+        if cache.live_rows is not None and (batch := get_global_ctx().batch).phase == "verify":
+            # rows behind an unlikely draft: weight 0, and the experts of the request's first row, which it needs anyway
+            dead = ~cache.live_rows[: topk_ids.shape[0], None]
+            first = topk_ids.view(-1, batch.rows_per_req, self.top_k)[:, :1].expand(-1, batch.rows_per_req, -1)
+            topk_ids = torch.where(dead, first.reshape(topk_ids.shape), topk_ids)
+            topk_weights = topk_weights.masked_fill(dead, 0.0)
         if cache.is_cpu_layer(self.layer_id):
             if has_el:
                 raise NotImplementedError(
@@ -355,9 +384,11 @@ class OffloadMoELayer(MoELayer):
                 )
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
+            if dead is not None:
+                topk_ids = topk_ids.masked_fill(dead, -1)  # which the CPU skips
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         if cache.decode_target == "hybrid" and not has_el:
-            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids, dead)
         orig_ids = topk_ids.clone() if has_el else None
         if _MOE_MISS_PRUNE_W > 0.0:
             # flashlib.lru_ensure requires non-negative expert ids; map pruned routes (-1, weight=0)
@@ -396,6 +427,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        dead: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Hybrid decode: GPU computes cache hits + <=K freshly-fetched experts, the CPU
         computes the overflow misses, overlapped, then the partials merge.
@@ -415,6 +447,8 @@ class OffloadMoELayer(MoELayer):
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
         gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+        if dead is not None:
+            cpu_ids = cpu_ids.masked_fill(dead, -1)
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
@@ -423,17 +457,22 @@ class OffloadMoELayer(MoELayer):
             executor.decode_sync(pending) if not _HYBRID_OVERLAP else None
         )
 
-        cache.copy_missing()
-        gpu_routed = self._expert_gemm(
-            cache,
-            hidden_states,
-            gpu_w,
-            gpu_slots,
-            views=cache.pool_bank_views(self.layer_id),
-            n=None,
-            alphas=cache.alphas_for_slots(self.layer_id),
-            is_prefill=False,
-        )
+        try:
+            cache.copy_missing()
+            gpu_routed = self._expert_gemm(
+                cache,
+                hidden_states,
+                gpu_w,
+                gpu_slots,
+                views=cache.pool_bank_views(self.layer_id),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=False,
+            )
+        except BaseException:
+            if _HYBRID_OVERLAP:
+                executor.decode_sync(pending)  # or its late end would release the next step's wait
+            raise
         if not _HYBRID_OVERLAP:
             return gpu_routed + cpu_routed_early
         return executor.decode_sync(pending, add_to=gpu_routed)
@@ -452,29 +491,41 @@ class OffloadMoELayer(MoELayer):
         assert cache is not None
         topk_weights, topk_ids = self._own_routes(topk_weights, topk_ids)
         has_el = self.__dict__.get("_expert_lora") is not None
+        tokens = hidden_states.shape[0]
+        # the same answer for every layer of a prompt, see can_share_prefill
+        shared = (
+            cache.decode_target == "hybrid" and cache.prefill_cpu_cost is not None and tokens <= cache.cpu_executor.max_tokens
+        )
+        assert not (shared and has_el), "the CPU's share of a prompt has no expert LoRA"
         if (
-            _SPARSE_PREFILL_MAX_TOKENS > 0
-            and hidden_states.shape[0] <= _SPARSE_PREFILL_MAX_TOKENS
+            0 < tokens <= (_SHARED_PREFILL_MAX_TOKENS if shared else _SPARSE_PREFILL_MAX_TOKENS)
             and topk_ids.is_cuda
             and cache.device.type == "cuda"
             and cache.decode_target in ("gpu", "hybrid")
             and not cache._unpinned_layers
+            and not cache.slots_lent  # the kernels would hand out slots without memory; streaming leaves those alone
             and min(cache.pool_sizes) >= self.num_experts
             and (self.expert_range is None or topk_ids.numel() <= cache.evict_slots.numel())  # the kernel's limit
         ):
             orig_ids = topk_ids.clone() if has_el else None
-            if self.expert_range is None:
+            pending, executor = None, cache.cpu_executor
+            cache.begin_sparse_prefill(self.layer_id, tokens)
+            if self.expert_range is not None:
+                cache.ensure_active_experts(self.layer_id, topk_ids, topk_weights)
+            elif not shared:
                 cache.ensure_experts_prefill(self.layer_id, topk_ids)
             else:
-                cache.ensure_active_experts(self.layer_id, topk_ids, topk_weights)
-            cache.copy_missing()
-            if has_el:
-                self._cur_expert_ids = orig_ids
+                routes = cache.ensure_experts_prefill(self.layer_id, topk_ids, topk_weights, clamp=not self.prefill_skips_inactive_slots)
+                pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, routes.cpu_ids)
+                topk_weights = routes.gpu_w
             # ensure_experts_prefill rewrote topk_ids to slot ids of this layer's pool, so the
             # prefill kernels' id range is the pool's slot count, not num_experts
             views = cache.pool_bank_views(self.layer_id)
             try:
-                return self._expert_gemm(
+                cache.copy_missing()
+                if has_el:
+                    self._cur_expert_ids = orig_ids
+                out = self._expert_gemm(
                     cache,
                     hidden_states,
                     topk_weights,
@@ -483,10 +534,17 @@ class OffloadMoELayer(MoELayer):
                     n=views[0].shape[0],
                     alphas=cache.alphas_for_slots(self.layer_id),
                     is_prefill=True,
+                    partial=pending is not None,
                 )
+                cache.end_sparse_prefill(self.layer_id)
+            except BaseException:
+                if pending is not None:
+                    executor.decode_sync(pending)  # or its late end would release the next step's wait
+                raise
             finally:
                 if has_el:
                     self._cur_expert_ids = None
+            return out if pending is None else executor.decode_sync(pending, add_to=out)
         step = cache.prefill_step(self.layer_id)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache, step)
@@ -557,12 +615,13 @@ class OffloadMoELayer(MoELayer):
         n: int | None,
         alphas: tuple[torch.Tensor, torch.Tensor] | None,
         is_prefill: bool,
+        partial: bool = False,
     ) -> torch.Tensor:
         from freetoken.moe.legacy_format import canonical_role  # legacy_format imports this package
 
         view = ExpertView(
             {canonical_role(name): t for name, t in zip(cache.bank_schema, views)},
-            slots=None if n is not None else topk_ids, n=n, alphas=alphas,
+            slots=None if n is not None else topk_ids, n=n, alphas=alphas, partial=partial,
         )
         return self.quant_method.apply(
             hidden_states, topk_weights, topk_ids, view, layer=self, is_prefill=is_prefill

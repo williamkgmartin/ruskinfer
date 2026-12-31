@@ -487,6 +487,18 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--max-long-prefill-length",
+        type=int,
+        dest="max_long_extend_tokens",
+        default=ServerArgs.max_long_extend_tokens,
+        help=(
+            "Larger chunk size for prompts that do not fit one --max-prefill-length chunk. The extra activation memory "
+            "is borrowed from the MoE expert cache while such a prompt is read, so the cache is sized for "
+            "--max-prefill-length. Needs --moe-strategy offload or hybrid on one NVIDIA GPU; ignored elsewhere. Default: 0 (off)."
+        ),
+    )
+
+    parser.add_argument(
         "--prefill-batch-min-reqs",
         type=_positive_int,
         default=ServerArgs.prefill_batch_min_reqs,

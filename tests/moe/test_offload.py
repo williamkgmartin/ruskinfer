@@ -1374,29 +1374,52 @@ def test_host_ram_fits_parallel_sizes_subdirectory_shards(tmp_path, monkeypatch)
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("pools", [[32], [40], [200], [96, 32], [32, 96], [64, 40, 33]])
-def test_prefill_lru_makes_the_same_decisions_as_the_kernel(pools):
-    """ensure_experts_prefill replaces flashlib's kernel for prefill: every state tensor and the copy plan must
-    match it over a trace that fills the pools, evicts within and across layers and repeats experts."""
+def test_prefill_eviction_follows_its_rules_between_decode_steps(pools):
+    """Short prompts and decode steps in turn, against a plain simulation of the slots. Decode evicts the least recently
+    used slot. A prompt evicts empty slots, then those it filled itself, then the least recently used, never this layer's hits,
+    and a hit becomes no more recent than the step before the prompt."""
     from freetoken.moe.offload_cache import OffloadMoeCache
 
     L, E = 5, 32
-    split = dict(pool_of_layer=[i % len(pools) for i in range(L)], pool_sizes=pools) if len(pools) > 1 else {}
-    caches = [OffloadMoeCache(num_layers=L, num_experts=E, cache_size=sum(pools), device=torch.device("cuda"), **split) for _ in range(2)]
+    pool_of = [i % len(pools) for i in range(L)]
+    split = dict(pool_of_layer=pool_of, pool_sizes=pools) if len(pools) > 1 else {}
+    cache = OffloadMoeCache(num_layers=L, num_experts=E, cache_size=sum(pools), device=torch.device("cuda"), **split)
+    held = [[None] * n for n in pools]  # (layer, expert) per slot
+    used = [[0] * n for n in pools]
     gen = torch.Generator().manual_seed(0)
-    for i in range(60):
-        layer = int(torch.randint(L, (1,), generator=gen))
-        tokens = (1, 4, 8, 16)[i % 4]
-        spread = (4, E)[(i // 4) % 2]  # few experts with many repeats, or up to all of them
-        ids = torch.randint(spread, (tokens, 4), generator=gen, dtype=torch.int32).cuda()
-        got, want = ids.clone(), ids.clone()
-        caches[0].ensure_experts_prefill(layer, got)
-        caches[1].ensure_experts(layer, want)
-        assert torch.equal(got, want), i
-        for name in ("slot_for_id", "id_of_slot", "usage", "step", "num_indices"):
-            assert torch.equal(getattr(caches[0], name), getattr(caches[1], name)), (i, name)
-        n = int(caches[0].num_indices)
-        for name in ("evict_slots", "src_indices"):
-            assert torch.equal(getattr(caches[0], name)[:n], getattr(caches[1], name)[:n]), (i, name)
+    step = 0
+    for i in range(24):
+        prompt = i % 3 != 2
+        tokens = (1, 4, 16, 60)[i % 4] if prompt else 2
+        first = step + 1
+        for layer in range(L):
+            step += 1
+            slots, last = held[pool_of[layer]], used[pool_of[layer]]
+            ids = torch.randint((6, E)[i % 2], (tokens, 4), generator=gen, dtype=torch.int32)
+            want = sorted(set(ids.flatten().tolist()))
+            hits = [s for s, x in enumerate(slots) if x is not None and x[0] == layer and x[1] in want]
+            missing = [e for e in want if (layer, e) not in slots]
+            for s in hits:
+                last[s] = max(last[s], first - 1) if prompt else step
+
+            def age(s):
+                if prompt:
+                    return (0 if last[s] == 0 else 1 if last[s] >= first else 2, 0 if last[s] >= first else last[s], s)
+                return (last[s], s)
+
+            victims = sorted((s for s in range(len(slots)) if s not in hits), key=age)[: len(missing)]
+            if prompt:
+                victims.sort()  # a prompt fills them in slot order, a decode step oldest first
+            for s, e in zip(victims, missing):
+                slots[s], last[s] = (layer, e), step
+            got = ids.cuda()
+            (cache.ensure_experts_prefill if prompt else cache.ensure_experts)(layer, got)
+            assert got.tolist() == [[slots.index((layer, e)) for e in row] for row in ids.tolist()], (i, layer)
+            n = int(cache.num_indices)
+            assert cache.evict_slots[:n].tolist() == victims and cache.src_indices[:n].tolist() == missing, (i, layer)
+            id_of_slot, usage = cache.pool_state(layer)
+            assert usage.tolist() == last, (i, layer)
+            assert id_of_slot.tolist() == [-1 if x is None else x[0] * E + x[1] for x in slots], (i, layer)
 
 
 def test_prefill_lru_leaves_the_other_pools_alone():
