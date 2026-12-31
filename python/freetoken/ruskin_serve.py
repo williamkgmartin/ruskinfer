@@ -626,6 +626,12 @@ def plan_serve(
         if (gpus > 1 and cached_share >= 0.2) or 0 < hw.cpu_threads < _MIN_HYBRID_THREADS * gpus:
             # few misses, or a CPU too small to help every GPU: hybrid's CPU round trip per layer costs more than fetching them
             moe_strategy = "offload"
+    # Two drafts, all verified: 7-10% faster decode on English text and even on 14 other languages, on an RTX 4060 Laptop.
+    # A third draft is slower on those languages. Not measured with several GPUs; mapped experts read more from disk per draft.
+    verify_all_drafts = False
+    if ms.arch == "qwen4exp" and moe_strategy == "hybrid" and not mapped and gpus == 1 and preset != "turbo":
+        mtp_steps = 2
+        verify_all_drafts = use_mtp and _extract_flag_arg(extra_args or (), "--speculative-num-steps") is None
 
     # Where K and V live, and the default context that allows: 128K where it costs few expert slots, else 64K.
     # Qwen4's sparse attention reads a few thousand tokens per step, so its K/V can stay in host RAM; at 64K and below the
@@ -775,6 +781,8 @@ def plan_serve(
             env["FREETOKEN_SPEC_RELAX_LOGP"] = "0.35"
         if ms.arch == "qwen4exp":
             env["FREETOKEN_QSA_TOPK"] = "1024"
+    if verify_all_drafts:
+        env["FREETOKEN_SPEC_MIN_CONFIDENCE"] = "0"
 
     lora_note = ""
     if lora_paths:
@@ -957,7 +965,7 @@ def _run_serve_main(argv: list[str] | None = None, *, prog: str = "ruskin-serve"
                 print(f"Note     : Kernel cache disabled; JIT-compiling CUDA kernels on first launch (~2-7 min using {nvcc}; cached afterward).", flush=True)
             else:
                 install_hint = (
-                    '`uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*"` or system CUDA 13'
+                    '`uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*" "nvidia-cuda-cccl==13.0.*"` or system CUDA 13'
                     if torch_major == "13"
                     else "system `nvidia-cuda-toolkit` / CUDA 12.x toolkit"
                 )

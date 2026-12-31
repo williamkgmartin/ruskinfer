@@ -274,7 +274,7 @@ included, and yields 3.9 tokens.
 not every expert fits in VRAM, the step looks only at the drafts that are all right with a probability of at least 0.3, by the draft
 model's own estimate. The rows behind them load and compute no experts. The output
 distribution stays the target's; a right draft that was not verified costs the step a
-token. `FREETOKEN_SPEC_MIN_CONFIDENCE` sets the limit, and 0 verifies every draft. The
+token. `FREETOKEN_SPEC_MIN_CONFIDENCE` sets the limit, and 0 verifies every draft; `ruskin-serve` sets 0 with its two drafts for Qwen4 in `hybrid`, where that was faster. The
 acceptance rate the server reports still counts all `k`. Gemma 4's assistant, DFlash and
 DSpark verify every draft.
 

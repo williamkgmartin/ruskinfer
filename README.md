@@ -64,7 +64,7 @@ uv venv && source .venv/bin/activate
 uv pip install --index-url https://download.pytorch.org/whl/cu130 "torch>=2.14,<2.15"
 uv pip install "setuptools>=77" wheel ninja
 # If system nvcc is absent or older than 13.x (`nvcc --version`), install the matching 13.0 pip toolkit:
-uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*"
+uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-nvvm==13.0.*" "nvidia-cuda-crt==13.0.*" "nvidia-cuda-cccl==13.0.*"
 RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation -e ".[accel]"
 ```
 
@@ -126,7 +126,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ## Key Capabilities
 
 - **Native GGUF LoRA serving for Ruskin architectures** (see [docs/LORA.md](docs/LORA.md) for adapted tensor lists):
-  - **Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp`)** — GGUF trunk, 2-way per-layer embedding (PLE) hot-row RAM cache, parallel GGUF expert loader, sparse short-prompt prefill, native Multi-Token Prediction (MTP) speculative decoding for both embedded `nextn` (`blk.40`) and standalone/sidecar `mtp.*` packs (via `--spec-draft-model`, `K=2` on resident GPUs and `turbo`), and full dense + routed-expert LoRA support.
+  - **Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp`)** — GGUF trunk, 2-way per-layer embedding (PLE) hot-row RAM cache, parallel GGUF expert loader, sparse short-prompt prefill, native Multi-Token Prediction (MTP) speculative decoding for both embedded `nextn` (`blk.40`) and standalone/sidecar `mtp.*` packs (via `--spec-draft-model`, `K=2`), and full dense + routed-expert LoRA support.
   - **Inkling 2 Mini (`inkling2_loop`)** — native looped GGUF loader (including NVFP4 per-expert scales and `inkling2` tokenizer), hybrid/offload/resident MoE, INT8/FP8 per-token-head KV cache, DSpark speculative decoding via the `mtp.safetensors` sidecar (auto-discovered next to the GGUF; auto-enabled on resident GPU setups, opt-in via `--mtp` or `--spec-draft-model` on hybrid/offload), and attention + routed-expert LoRA support.
   - **Qwen3.5 / 3.6 / 3-Next / 3-MoE** — full GatedDeltaNet (GDN), attention, shared expert, and routed expert LoRA support.
 - **OpenAI & Anthropic adapter routing with adapter-isolated prefix caching**:
@@ -134,7 +134,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   - Radix prefix caching stays active with `--lora` and isolates cached prefixes per adapter signature so multi-turn agent sessions retain sub-second follow-up Time-To-First-Token (TTFT).
   - Per-request mixing via `"lora": [{"id": 0, "scale": 1.0}]` (or `"lora": []`) stays CUDA-graph capturable.
 - **Three serving presets**:
-  - `--preset standard` (default) — every routed expert, full-precision KV cache, and speculative tokens verified against the model's own output (BF16 KV, native MTP `K=1` on hybrid/offload or `K=2` on resident `fused` GPUs, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
+  - `--preset standard` (default) — every routed expert, full-precision KV cache, and speculative tokens verified against the model's own output (BF16 KV, native MTP with `K=2` drafts, `K=1` on `offload` or with experts read from disk, and Inkling 2 Mini DSpark on resident GPUs when `mtp.safetensors` is present).
   - `--preset fast` — enables mild GPU-cache routing bias (`FREETOKEN_MOE_CACHE_BIAS=0.30`) on hybrid/offload setups with the same verification (and INT8 KV on Inkling ≤ 12 GiB VRAM).
   - `--preset turbo` — maximum decode throughput (`MTP K=2`, stronger cache bias `0.50`, and low-weight expert miss pruning).
 
