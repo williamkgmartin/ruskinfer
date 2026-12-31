@@ -151,7 +151,7 @@ def test_a_verify_step_reports_its_own_rows(cpu_events):
     best = logits.argmax(-1).view(2, 3)
     ids = torch.cat([torch.zeros(2, 1, dtype=torch.int64), best[:, :2]], dim=1)  # every draft is right
     runner = SimpleNamespace(
-        k=2, _host=torch.zeros(3, 4, dtype=torch.int64), feature_sink=lambda b: None,
+        k=2, _live=None, _host=torch.zeros(3, 4, dtype=torch.int64), feature_sink=lambda b: None,
         engine=SimpleNamespace(stream=None, sampler=_sampler(), forward_logits=lambda b: logits, agree_tokens=lambda t: t),
         proposer=SimpleNamespace(post_verify=lambda *a: None), _proposal=SimpleNamespace(draft_support_probs=None),
     )

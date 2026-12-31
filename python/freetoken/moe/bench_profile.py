@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Torch-free reader for the ``ft bench bw`` hardware profile (``benchbw/<gpu-uuid>.json``).
 
 The profile holds one row per MoE layer kind (``layer_kind_key``): the CPU MoE and PCIe gather
@@ -142,6 +143,19 @@ def fetch_fraction(row: dict | None) -> float | None:
     if cpu and pcie:
         return min(1.0, pcie / cpu)
     return None
+
+
+# CPU time of each further token on an expert, as a share of the first token's, which also reads the expert from RAM (43 and 25 us
+# for a 1.7 MB IQ4_XS expert on 5 Zen 3 cores)
+_CPU_TOKEN_COST = float(os.environ.get("FREETOKEN_PREFILL_CPU_TOKEN_COST", "0.58"))
+
+
+def prefill_cpu_cost(fraction: float) -> tuple[float, float]:
+    """The CPU time of one expert of a short prompt, (first token, each further token), in units of its PCIe fetch.
+
+    At the split of ``fetch_fraction`` f both sides take as long: f fetches against 1 - f experts of one token each."""
+    first = fraction / max(1.0 - fraction, 1e-6)
+    return first, first * _CPU_TOKEN_COST
 
 
 def locked_fetch_fraction(row: dict | None) -> float | None:

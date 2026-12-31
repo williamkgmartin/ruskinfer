@@ -1274,11 +1274,14 @@ class Engine:
         # on every rank: the pin budget may leave CPU layers on some of them only
         _disable_unsafe_cpu_moe_graphs(config, self.cpu_moe_executor if _wants_graphs(config) else None, self.dtype, self.tp_cpu_group)
         if decode_target == "hybrid":
-            self._resolve_hybrid_fetch(config, cache)
+            self._resolve_hybrid_fetch(config, cache, layers)
         if locked_fetch:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
         if mapped:
             _set_mapped_budget(config.model_path)
+        elif config.pipeline_size == config.expert_parallel_size == 1 and _is_gguf(config.model_path):
+            # with several processes a slower one may still be loading from these pages
+            _drop_loaded_gguf_pages(config.model_path)
         self.moe_offload_cache = cache
         return cache
 
@@ -1332,7 +1335,7 @@ class Engine:
         min_num_slots = min(num_experts, model_config.num_experts_per_tok * batch)
         return make_pools(self._moe_pool_groups, num_experts, min_num_slots, self._moe_slot_limit)
 
-    def _resolve_hybrid_fetch(self, config: EngineConfig, cache) -> None:
+    def _resolve_hybrid_fetch(self, config: EngineConfig, cache, layers) -> None:
         """Resolve --moe-hybrid-max-fetch -1 (auto) into a bandwidth-matched fetch fraction.
 
         Perfect fetch/compute overlap wants fetched : cpu-computed misses = pcie_bw :
@@ -1344,7 +1347,8 @@ class Engine:
         """
         if config.moe_hybrid_max_fetch >= 0:
             return  # explicit fixed cap
-        from freetoken.moe.bench_profile import fetch_fraction
+        from freetoken.layers.moe import can_share_prefill
+        from freetoken.moe.bench_profile import fetch_fraction, prefill_cpu_cost
 
         cache.hybrid_max_fetch = 1
         layer_rows = self._profile_layer_rows()
@@ -1355,6 +1359,8 @@ class Engine:
         keys, labels, rows = layer_rows
         fractions = [fetch_fraction(rows.get(key)) for key in keys]
         cache.hybrid_fetch_fraction = [f or 0.0 for f in fractions]
+        if all(fractions) and can_share_prefill(layers, cache):
+            cache.prefill_cpu_cost = [prefill_cpu_cost(f) for f in fractions]
         # locked layers fetch the fetch_plan share instead; their own log line lists it
         groups = collections.Counter((labels[l], fractions[l]) for l in range(len(keys)) if l not in cache.locked_hybrid)
         fetched = [f"{f:.1%} on {n} {label} layers" for (label, f), n in groups.items() if f is not None]
@@ -1404,6 +1410,7 @@ class Engine:
         eager warmup forward, and the pinned IO block must be stable for the captured
         nodes.
         """
+        from freetoken.layers.moe import shared_prefill_max_tokens
         from freetoken.moe.cpu_executor import CpuMoeExecutor
 
         sample = layers[0]
@@ -1417,6 +1424,8 @@ class Engine:
         # round a batch up to the largest captured size; cover both.
         max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
         max_tokens *= config.decode_rows_per_req
+        if cache.decode_target == "hybrid":
+            max_tokens = max(max_tokens, shared_prefill_max_tokens())  # short prompts share their misses with the CPU
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
         executor = CpuMoeExecutor(
@@ -2078,26 +2087,43 @@ def _mapped_budget_bytes(reserve: int = 3 * 2**30) -> int:
     return max(2**30, int((room - reserve) * _HOST_SHARE))
 
 
-def _set_mapped_budget(model_path: str) -> None:
-    from freetoken.kernel import _cpu_moe
-    from freetoken.models.gguf.reader import gguf_split_paths
+def _is_gguf(model_path: str) -> bool:
+    from freetoken.models.gguf.reader import gguf_config_source
 
-    # the load left the dense weights' file pages cached and mapped (they live on the GPU now), charged to this cgroup:
-    # unmap each shard's mapping (pages refault on demand) and drop its pages, so the budget below starts from what the
-    # process really holds. POSIX_FADV_DONTNEED alone skips mapped pages.
+    return gguf_config_source(model_path) is not None
+
+
+def _drop_loaded_gguf_pages(model_path: str) -> None:
+    """Give back the page cache of the GGUF tensors that are loaded now, charged to this cgroup: all but the n-gram table's.
+
+    Unmap each shard's mapping first (pages refault on demand): POSIX_FADV_DONTNEED alone skips mapped pages."""
     import ctypes
 
-    from freetoken.models.gguf.reader import _reader
+    from freetoken.models.gguf.reader import _reader, gguf_split_paths
 
     libc = ctypes.CDLL(None, use_errno=True)
     for path in gguf_split_paths(model_path):
-        mm = _reader(path).data
-        libc.madvise(ctypes.c_void_p(mm.ctypes.data), ctypes.c_size_t(mm.nbytes), 4)  # MADV_DONTNEED
+        reader = _reader(path)
+        libc.madvise(ctypes.c_void_p(reader.data.ctypes.data), ctypes.c_size_t(reader.data.nbytes), 4)  # MADV_DONTNEED
+        size = os.path.getsize(path)
+        kept = sorted((int(t.data_offset), int(t.data_offset + t.n_bytes)) for t in reader.tensors if t.name == "per_layer_token_embd.weight")
         fd = os.open(path, os.O_RDONLY)
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            start = 0
+            for lo, hi in [*kept, (size, size)]:
+                if lo > start:  # a length of 0 would mean the rest of the file
+                    os.posix_fadvise(fd, start, lo - start, os.POSIX_FADV_DONTNEED)
+                start = hi
         finally:
             os.close(fd)
+
+
+def _set_mapped_budget(model_path: str) -> None:
+    from freetoken.kernel import _cpu_moe
+
+    # the load left the dense weights' file pages cached and mapped (they live on the GPU now): the budget below starts
+    # from what the process really holds
+    _drop_loaded_gguf_pages(model_path)
     budget = _mapped_budget_bytes()
     _cpu_moe.mapped_set_budget(budget)
     logger.info_rank0(f"--moe-mapped-experts: {budget / 2**30:.1f} GiB of mapped experts kept resident, read and dropped whole (LRU)")

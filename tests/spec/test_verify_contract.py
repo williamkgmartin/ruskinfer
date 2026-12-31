@@ -60,6 +60,8 @@ dump_prefix, norm_ones = kwargs.pop("dump_prefix", ""), kwargs.pop("norm_ones", 
 family = kwargs.pop("family", "")
 dtype = getattr(torch, kwargs.pop("dtype", "float16"))
 draft_graphs = kwargs.pop("draft_graphs", True)
+gated = kwargs.pop("gated", False)
+live_seen = []
 if not draft_graphs:
     # the eager twin's subprocess: capture is a no-op, so every proposal runs the eager draft
     SharedKVMTPProposer.capture_graphs = lambda self, bs_list, pool: None
@@ -313,6 +315,8 @@ class OracleProposer(Proposer):
         # the engine refuses a hybrid SWA target before the case exercises anything
         return SharedKVMTPProposer.target_may_be_windowed(config)
 
+    gives_confidence = gated
+
     def __init__(self, config, target_model):
         super().__init__(config, target_model)
         self.reference = json.load(open(reference))
@@ -332,7 +336,13 @@ class OracleProposer(Proposer):
                 want[wrong] = (want[wrong] + 1) % 1000
             drafts.append(want)
         self.steps += 1
-        return SpecProposal(torch.tensor(drafts, dtype=torch.int64, device=rows.device))
+        confidence = None
+        if gated:
+            # every number of live rows, against every place of the wrong draft
+            live = self.steps // (self.k + 1) % (self.k + 1)
+            confidence = torch.tensor([[1.0] * live + [0.0] * (self.k - live)] * len(reqs), device=rows.device)
+            live_seen.append(live)
+        return SpecProposal(torch.tensor(drafts, dtype=torch.int64, device=rows.device), confidence=confidence)
 
 
 def fan_in_scaled(tensor):
@@ -398,7 +408,7 @@ def create_model_with_ple_rows(*args, **kwargs):
 E.create_model = create_model_with_ple_rows
 if reference != "-":
     PROPOSERS.register("oracle")("__main__:OracleProposer")
-llm = LLM(model_path=model, dtype=dtype, use_dummy_weight=use_dummy_weight, max_running_req=4, **kwargs)
+llm = LLM(model_path=model, dtype=dtype, use_dummy_weight=use_dummy_weight, max_running_req=kwargs.pop("max_running_req", 4), **kwargs)
 prompts = [llm.tokenizer.encode(p) for p in prompt_texts]
 penalties = (0.0, 0.6, 0.0)
 params = [SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True, presence_penalty=p, frequency_penalty=p)
@@ -415,7 +425,8 @@ json.dump({"outputs": [r["token_ids"] for r in res], "top3": [[u, i, *t] for (u,
            "prompt_lens": [len(p) for p in prompts], "penalties": list(penalties),
            "evict": evict, "state_evict": state_evict, "proposals": proposals,
            "draft_graphs": sorted(graphs_of.graphs) if graphs_of is not None else [],
-           "draft_graph_replays": draft_graph_replays,
+           "draft_graph_replays": draft_graph_replays, "live": live_seen,
+           "gate": getattr(llm.engine.spec, "_live_rows", None) is not None,
            "draft": {"head_calls": draft["head_calls"], "reads": sorted(draft["reads"].items())}}, open(out, "w"))
 """
 
@@ -645,7 +656,7 @@ def plain_runs(tmp_path_factory):
     def get(family, backend, graphs, kwargs):
         # the prompts, the dummy-weight knobs and the eviction interval change the reference
         variant = json.dumps({k: kwargs.get(k) for k in ("prompts", "norm_ones")}, sort_keys=True)
-        variant += os.environ.get("FREETOKEN_SWA_EVICTION_INTERVAL", "")
+        variant += os.environ.get("FREETOKEN_SWA_EVICTION_INTERVAL", "") + kwargs["moe_strategy"]
         key = (family, backend, graphs, variant)
         if key not in runs:
             root = tmp_path_factory.mktemp(f"plain-{family}-{backend}-{graphs}")
@@ -658,6 +669,8 @@ def plain_runs(tmp_path_factory):
 
 @pytest.mark.parametrize("family, backend, algorithm, graphs", [
     *[(f, b, "oracle", g) for f, b in [("qwen3_5", "fa"), ("qwen3_5", "triton"), ("qwen4_exp", "qsa_sparse")] for g in (True, False)],
+    # most experts off the GPU, where drafts of low confidence are not verified
+    *[("qwen4_exp", "qsa_sparse", "gated", g) for g in (True, False)],
     # the draft side once per family, with graphs
     ("qwen3_5", "triton", "dflash", True), ("qwen4_exp", "qsa_sparse", "dflash", True),
     ("qwen3_5", "triton", "mtp", True),
@@ -672,6 +685,10 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
         pytest.importorskip("sgl_kernel")
     # resident experts take the model dtype
     kwargs = {"attention_backend": backend, "cuda_graph_max_bs": 4 if graphs else 0, "moe_strategy": "fused", "family": family}
+    if algorithm == "gated":
+        # 20 of the 32 experts, whose kernels take bf16; two requests of 4 rows route to 16 at most
+        kwargs |= {"moe_strategy": "offload", "moe_cache_size": 20, "dtype": "bfloat16", "max_running_req": 2}
+        kwargs["cuda_graph_max_bs"] = min(2, kwargs["cuda_graph_max_bs"])
     if family == "gemma4":
         kwargs["norm_ones"] = True
     if family == "inkling2":
@@ -702,6 +719,8 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
         eager_run = {"draft_graphs": False}
     else:
         eager_run = {}
+    if algorithm == "gated":
+        algorithm, extra = "oracle", {"gated": True}
     spec = _run(model, str(tmp_path / "spec.json"), decode, speculative_algorithm=algorithm, speculative_num_steps=K,
                 **eager_run, **draft, **extra, **kwargs)
     if algorithm == "mtp" and family == "gemma4":
@@ -793,6 +812,8 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
         random_ids = [t for call in rand["proposals"][:1] for _, _, _, drafts, _ in call for t in drafts]
         assert len(identity_ids) == len(random_ids) > 0, (identity_ids, random_ids)
         assert any(a != b for a, b in zip(identity_ids, random_ids)), (identity_ids, random_ids)
+    if extra.get("gated"):
+        assert spec["gate"] and set(spec["live"]) == set(range(K + 1)), spec["live"]
     compared = [(spec, "spec")]
     if algorithm == "mtp" and family == "gemma4":
         compared.append((rand, "random"))

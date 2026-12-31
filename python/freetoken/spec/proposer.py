@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """The draft side of speculative decoding: what every proposer declares and implements, and the engine state it may touch."""
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ class SpecProposal(NamedTuple):
     draft_token_ids: torch.Tensor                       # [bs, k] int64 target-vocab ids
     draft_support_ids: torch.Tensor | None = None       # [bs, k, K] the token ids where q can be nonzero
     draft_support_probs: torch.Tensor | None = None     # [bs, k, K] fp32 q over them, summing to 1
+    confidence: torch.Tensor | None = None              # [bs, k] fp32 the draft's own probability of each argmax
 
 
 class DraftContext(NamedTuple):
@@ -49,6 +51,9 @@ class Proposer:
 
     # True: the draft's KV slot i depends on token i+1, so the prefix cache keys position i by (t_i, t_{i+1})
     radix_lookahead: ClassVar[bool] = False
+    # True: ``propose`` returns the drafts' confidence while ``with_confidence`` is set
+    gives_confidence: ClassVar[bool] = False
+    with_confidence: bool = False  # set by SpecRunner.attach, before the proposer's own
 
     @classmethod
     def adjust_config(cls, config, override) -> None:

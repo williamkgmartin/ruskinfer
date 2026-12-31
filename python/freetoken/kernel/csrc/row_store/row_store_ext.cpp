@@ -279,6 +279,11 @@ class TableFile {
 #endif
   }
 
+  // Have the kernel read the bytes into the page cache; returns before they are there. A no-op under direct I/O.
+  void start_read(int64_t off, int64_t len) const {
+    if (cached_) posix_fadvise(fd_, off, len, POSIX_FADV_WILLNEED);
+  }
+
   int native_fd() const { return fd_; }
   int64_t size() const { return size_; }
 
@@ -664,6 +669,11 @@ class RowStore {
   }
 
  protected:
+  void start_row(int64_t row_id) const {
+    const Extent &ext = extents_[row_id / rows_per_extent_];
+    ext.file->start_read(ext.base + (row_id % rows_per_extent_) * row_stride_, row_bytes_);
+  }
+
   // Queue dst on this fill's pending batch; duplicate rows fan out from one read.
   void request_row(int64_t row_id, uint8_t *dst) {
     if (num_sets_ > 0) {
@@ -801,7 +811,7 @@ class PleStore final : public RowStore {
   }
 
   // Row ids for the token at w[2] with context (w[0], w[1]); mirrors NGramEmbedding.row_ids incl. the eos barrier.
-  void hash_rows(const int64_t *w, int64_t *rows) {
+  void hash_rows(const int64_t *w, int64_t *rows) const {
     const int64_t prev1 = w[1];
     const int64_t prev2 = prev1 == eos_ ? eos_ : w[0];
     const int64_t bigram = wrap_mul(w[2], mult_[0]) ^ wrap_mul(prev1, mult_[1]);
@@ -826,6 +836,16 @@ class PleStore final : public RowStore {
         else
           std::memset(dst, 0, (size_t)row_bytes());
       }
+    }
+  }
+
+  // Start reading the rows of a run (as in stage()) that a later stage() will ask for. Touches no fill state.
+  void start_reads(uintptr_t tokens_addr, int64_t n) const {
+    const int64_t *tokens = reinterpret_cast<const int64_t *>(tokens_addr);
+    std::vector<int64_t> rows(sizes_.size());
+    for (int64_t i = 0; i < n; i++) {
+      hash_rows(tokens + i, rows.data());
+      for (size_t h = share_rank_; h < rows.size(); h += share_size_) start_row(rows[h]);
     }
   }
 
@@ -874,6 +894,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("head_vocab_sizes"), py::arg("head_offsets"), py::arg("eos_token_id"),
            py::arg("use_io_uring") = true, py::arg("cache_mb") = 0, py::arg("page_cache") = false)
       .def("share", &PleStore::share, py::arg("rank"), py::arg("size"))
+      .def("start_reads", &PleStore::start_reads, py::arg("tokens_addr"), py::arg("n"),
+           py::call_guard<py::gil_scoped_release>())
       .def("stage", &PleStore::stage, py::arg("tokens_addr"), py::arg("n"),
            py::arg("staging_addr"), py::call_guard<py::gil_scoped_release>());
   m.def("memop_write", &memop_write, py::arg("stream"), py::arg("addr"), py::arg("value"));

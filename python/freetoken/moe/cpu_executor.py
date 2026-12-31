@@ -1,3 +1,4 @@
+# Modified by William Martin (2026) for ruskinfer (Apache-2.0).
 """Python wrapper around the ``_cpu_moe`` C++ executor (--moe-strategy cpu).
 
 Owns the persistent CPU worker pool and one pinned IO block of ``max_tokens`` rows that
@@ -738,8 +739,9 @@ class CpuMoeExecutor:
             ids = topk_ids.to(torch.int32).contiguous()
             w = topk_weights.to(torch.float32).contiguous()
             assert x.shape == (bs, self.H) and ids.shape == w.shape == (bs, self.top_k), (x.shape, ids.shape, w.shape)
+            out = torch.empty_like(x)  # first: if it raised after the launch, nobody would wait for the CPU
             self._ext.flag_publish(stream, x.data_ptr(), ids.data_ptr(), w.data_ptr(), layer_id, bs)
-            return (bs, torch.empty_like(x), True)
+            return (bs, out, True)
 
         # D2H: ship this step's activations + routing to pinned host memory.
         io = self._io
