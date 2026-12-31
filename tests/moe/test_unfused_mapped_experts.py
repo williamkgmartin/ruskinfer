@@ -538,6 +538,7 @@ def test_mapped_lru_tracks_evicts_and_refaults_unfused_banks(tmp_path):
 
         # Expert 0 warm: 3 hits, 0 misses
         ex_map.decode(0, x, w, torch.tensor([[0]], dtype=torch.int32, device=device))
+        torch.cuda.synchronize()  # decode returns before the CPU has read the expert
         s2 = _cpu_moe.mapped_stats()
         assert s2["hits"] - s1["hits"] == 3 and s2["misses"] - s1["misses"] == 0
 
