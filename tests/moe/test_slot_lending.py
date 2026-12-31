@@ -1,6 +1,8 @@
 """Expert slots that lend their memory to long prompt chunks."""
 
 import contextlib
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +44,24 @@ def test_a_lent_tail_frees_memory_and_returns_at_its_address():
     buffer.free()
     buffer.free()
     assert torch.cuda.mem_get_info()[0] - before == 65 * PAGE
+
+
+@needs_gpu
+def test_a_new_buffer_can_be_lent_at_once():
+    """Its zero-fill must not still be running: writing to unmapped memory breaks the CUDA context, so this has its own process."""
+    code = f"""
+import time, torch
+from freetoken.kernel.lendable import PAGE, LendableBuffer
+torch.zeros(1 << 20, device="cuda").fill_(1)  # loads the fill kernel, so that the next one starts immediately
+torch.cuda.synchronize()
+buffer = LendableBuffer({1000 * PAGE}, PAGE, torch.device("cuda"))
+buffer.lend()
+time.sleep(0.2)
+buffer.restore()
+torch.cuda.synchronize()
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
 
 
 @needs_gpu
